@@ -2474,16 +2474,31 @@ pub fn optimize_circuit(
                 && matches!(cfg.strategy, SearchStrategy::HillClimb | SearchStrategy::Hybrid);
             let mut drc_known_valid = false;
             if cfg.enforce_drc && cur_eval.drc_errors == 0 {
-                let local_bad = check_vers
-                    .iter()
-                    .any(|&v| has_drc_error_local(&current, v, &touched_buf));
-                if local_bad && strict_verified {
-                    undo_rollback(&mut current, &mut undo);
-                    r_evals += 1;
-                    stale_steps += 1;
-                    continue;
+                // Wave 19 Perf P2.3: Pure repeater delay-only mutations on an already DRC-valid circuit cannot break DRC!
+                let pure_repeater_delay_edit = !undo.is_empty()
+                    && undo.iter().all(|(p, orig)| {
+                        matches!(
+                            (orig.as_ref(), current.blocks.get(p)),
+                            (
+                                Some(Block::Repeater { facing: f0, .. }),
+                                Some(Block::Repeater { facing: f1, delay: d1, .. })
+                            ) if f0 == f1 && (1..=4).contains(d1)
+                        )
+                    });
+                if pure_repeater_delay_edit {
+                    drc_known_valid = true;
+                } else {
+                    let local_bad = check_vers
+                        .iter()
+                        .any(|&v| has_drc_error_local(&current, v, &touched_buf));
+                    if local_bad && strict_verified {
+                        undo_rollback(&mut current, &mut undo);
+                        r_evals += 1;
+                        stale_steps += 1;
+                        continue;
+                    }
+                    drc_known_valid = !local_bad;
                 }
-                drc_known_valid = !local_bad;
             }
             let cand_eval = evaluate_candidate_fast(
                 &current,

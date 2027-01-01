@@ -479,6 +479,25 @@ impl<T> DenseGrid3D<T> {
         Some((idx, [-sx, 1, sx, -1, sy, -sy]))
     }
 
+    /// Single-check margin-1 index returning `(idx, deltas, has_margin2)` with ZERO duplicate bounds math!
+    #[inline]
+    pub fn interior_idx_1_or_2(&self, pos: Pos) -> Option<(usize, [isize; 6], bool)> {
+        let dx = pos.x - self.min_x;
+        let dy = pos.y - self.min_y;
+        let dz = pos.z - self.min_z;
+        let sxi = self.sx as i32;
+        let syi = self.sy as i32;
+        let szi = self.sz as i32;
+        if dx < 1 || dy < 1 || dz < 1 || dx >= sxi - 1 || dy >= syi - 1 || dz >= szi - 1 {
+            return None;
+        }
+        let m2 = dx >= 2 && dy >= 2 && dz >= 2 && dx < sxi - 2 && dy < syi - 2 && dz < szi - 2;
+        let idx = (dy as usize) * self.stride_y + (dz as usize) * self.sx + (dx as usize);
+        let sx = self.sx as isize;
+        let sy = self.stride_y as isize;
+        Some((idx, [-sx, 1, sx, -1, sy, -sy], m2))
+    }
+
     /// Re-anchor bounds and fill with `val`, reusing the existing `Vec` allocation whenever possible.
     #[inline]
     pub fn reset_bounds_fill(&mut self, min: Pos, max: Pos, val: T)
@@ -893,6 +912,26 @@ impl PosBitSet {
         }
     }
 
+    /// Direct flat-index bounds-checked insert (`O(1)` bit op without 3D->1D stride math!).
+    #[inline(always)]
+    pub fn try_insert_idx(&mut self, idx: usize) -> Option<bool> {
+        if idx < self.total_bits {
+            Some(self.insert_idx(idx))
+        } else {
+            None
+        }
+    }
+
+    /// Direct flat-index bounds-checked remove (`O(1)` bit op without 3D->1D stride math!).
+    #[inline(always)]
+    pub fn try_remove_idx(&mut self, idx: usize) -> bool {
+        if idx < self.total_bits {
+            self.remove_idx(idx)
+        } else {
+            false
+        }
+    }
+
     /// Bounds-distinguishing insert: returns `Some(true)` if newly set, `Some(false)` if already
     /// set, or `None` if `pos` is out of bounds (allowing fallback to a sparse overflow set).
     #[inline]
@@ -1164,7 +1203,7 @@ impl PowerScratch {
     }
 
     /// Mark `pos` as dirty/targeted with its cached flat `fast_grid` cell index (`u32::MAX` if OOB).
-    /// Eliminates redundant 3D bounds/stride recomputation during target evaluation!
+    /// Wave 19 Perf P0.4: Uses direct `flat_idx` bit ops when `dirty_bits` matches `fast_grid` bounds!
     #[inline]
     pub fn mark_target_idx(&mut self, pos: Pos, flat_idx: u32) -> bool {
         if !self.using_dirty_bits {
@@ -1181,15 +1220,26 @@ impl PowerScratch {
                     self.dirty_bits = PosBitSet::from_bounds(b);
                 }
             }
-            for &(existing, _) in &self.sorted_targets_idx {
-                if self.dirty_bits.try_insert(existing).is_none() {
+            for &(existing, eidx) in &self.sorted_targets_idx {
+                let ins = if eidx != u32::MAX && self.dirty_bits.bit_capacity() > (eidx as usize) {
+                    debug_assert_eq!(self.dirty_bits.index_of(existing), Some(eidx as usize));
+                    self.dirty_bits.try_insert_idx(eidx as usize)
+                } else {
+                    self.dirty_bits.try_insert(existing)
+                };
+                if ins.is_none() {
                     self.dirty_overflow.insert(existing);
                 }
             }
         }
-        let inserted = match self.dirty_bits.try_insert(pos) {
-            Some(is_new) => is_new,
-            None => self.dirty_overflow.insert(pos),
+        let inserted = if flat_idx != u32::MAX && self.dirty_bits.bit_capacity() > (flat_idx as usize) {
+            debug_assert_eq!(self.dirty_bits.index_of(pos), Some(flat_idx as usize));
+            self.dirty_bits.insert_idx(flat_idx as usize)
+        } else {
+            match self.dirty_bits.try_insert(pos) {
+                Some(is_new) => is_new,
+                None => self.dirty_overflow.insert(pos),
+            }
         };
         if inserted {
             self.sorted_targets_idx.push((pos, flat_idx));
@@ -1201,8 +1251,13 @@ impl PowerScratch {
     #[inline]
     pub fn clear_targets_idx(&mut self) {
         if self.using_dirty_bits {
-            for &(p, _) in &self.sorted_targets_idx {
-                let _ = self.dirty_bits.remove(p);
+            let cap = self.dirty_bits.bit_capacity();
+            for &(p, fidx) in &self.sorted_targets_idx {
+                if fidx != u32::MAX && (fidx as usize) < cap {
+                    let _ = self.dirty_bits.remove_idx(fidx as usize);
+                } else {
+                    let _ = self.dirty_bits.remove(p);
+                }
             }
             if !self.dirty_overflow.is_empty() {
                 self.dirty_overflow.clear();

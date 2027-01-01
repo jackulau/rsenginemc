@@ -309,6 +309,11 @@
       <button data-mobile="compare-file"><span>Compare file (3D Diff)</span><code>Diff</code></button>
       <button data-mobile="chunk-borders"><span>16x16 chunk borders</span><code>F3+G</code></button>
       <button data-mobile="import"><span>Import / Quick drop</span><code>files</code></button>
+      <button data-mobile="import-mca"><span>Import .mca Region</span><code>Anvil</code></button>
+      <button data-mobile="crop-bounds"><span>Crop to Non-Air Bounds</span><code>Trim</code></button>
+      <button data-mobile="rotate-cw"><span>Rotate 90 CW</span><code>Rot</code></button>
+      <button data-mobile="mirror-x"><span>Mirror X</span><code>Flip X</code></button>
+      <button data-mobile="mirror-z"><span>Mirror Z</span><code>Flip Z</code></button>
       <button data-mobile="export-litematic"><span>Export .litematic</span><code>Litematica</code></button>
       <button data-mobile="export-schem"><span>Export .schem</span><code>WorldEdit</code></button>
       <button data-mobile="export-mcstructure"><span>Export .mcstructure</span><code>Bedrock</code></button>
@@ -458,7 +463,11 @@
 
     <div class="selection-pill" id="selectionPill" hidden role="status" aria-live="polite">
       <span id="selPillText" class="sel-pill-text mono">Block (0,0,0)</span>
-      <button id="btnSelPillInspect" class="sm" title="Open Block Inspector">Inspect</button>
+      <button id="btnSelPillFlip" class="sm sel-act-ctx" hidden title="Toggle lever / button / lamp state">Flip</button>
+      <button id="btnSelPillDelay" class="sm sel-act-ctx mono" hidden title="Cycle repeater delay 1t-4t">1t-4t</button>
+      <button id="btnSelPillMode" class="sm sel-act-ctx" hidden title="Toggle comparator Compare / Subtract">Sub/Cmp</button>
+      <button id="btnSelPillRot" class="sm sel-act-ctx" hidden title="Rotate block 90 deg">Rot 90</button>
+      <button id="btnSelPillInspect" class="sm" title="Open Block Inspector">Details</button>
       <button id="btnSelPillTrace" class="sm" title="Trace causal links">Trace</button>
       <button id="btnSelPillPick" class="sm" title="Equip this block on hotbar">Pick</button>
       <button id="btnSelPillClose" class="ghost icon-only sel-pill-close" aria-label="Dismiss selection bar"><svg class="i i-sm"><use href="#i-x" /></svg></button>
@@ -532,7 +541,7 @@
     <div class="drop-overlay" id="dropOverlay">
       <div class="drop-title" id="dropTitle">Drop build to open &amp; test</div>
       <div class="drop-sub" id="dropSub">Hold Shift to merge into current world · Drop .zip datapacks or .zip/.jar Minecraft texture packs</div>
-      <code>.litematic  .schem  .schematic  .nbt  .mcstructure  .mcfunction  .json  .zip/.jar</code>
+      <code>.litematic  .schem  .schematic  .nbt  .mca  .mcstructure  .mcfunction  .json  .zip/.jar</code>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -600,11 +609,20 @@
 
     <div class="dock-waveform" id="waveformWrap" hidden>
       <div class="wave-head">
-        <span id="waveMeta" class="meta mono">0 signals</span>
+        <div class="row compact">
+          <span id="waveMeta" class="meta mono">0 signals</span>
+          <span id="waveVcdDiffPill" class="vcd-diff-pill mono" hidden>PASS · 0 Mismatches</span>
+          <button id="btnWaveDiffPrev" class="sm mono" hidden title="Jump to previous VCD mismatch">Prev</button>
+          <button id="btnWaveDiffNext" class="sm mono" hidden title="Jump to next VCD mismatch">Next</button>
+        </div>
         <div class="wave-actions">
+          <button id="btnWaveLoadVcd" class="sm mono" title="Load IEEE 1364 golden .vcd waveform overlay">Load VCD</button>
+          <button id="btnWaveReplayVcd" class="sm mono" disabled title="Replay loaded golden VCD input transitions into live simulation">Replay Inputs</button>
+          <button id="btnWaveClearVcd" class="sm" hidden title="Clear golden VCD overlay">Clear VCD</button>
+          <input type="file" id="vcdFileInput" accept=".vcd,text/plain" hidden />
           <button id="btnWavePhases" class="sm" aria-pressed="true" title="Toggle sub-tick phase pips (P1-P5)">Phases</button>
           <button id="btnWaveCapture" class="sm" title="Capture missing ticks into waveform">Capture</button>
-          <button id="btnWaveVcd" class="sm mono" title="Export IEEE 1364 Value Change Dump (.vcd)">VCD</button>
+          <button id="btnWaveVcd" class="sm mono" title="Export IEEE 1364 Value Change Dump (.vcd)">Export VCD</button>
           <button id="btnWaveClearPins" class="sm" title="Clear all pinned block channels">Clear pins</button>
         </div>
       </div>
@@ -771,6 +789,14 @@
               <span id="profBudgetText" class="mono prof-budget-val">0.00 / 50 ms</span>
             </div>
             <div class="prof-budget-track"><div id="profBudgetFill" class="prof-budget-fill" style="width:0%"></div></div>
+            <div class="prof-spark-wrap">
+              <canvas id="profSparkCanvas" class="prof-spark-canvas" width="280" height="68" aria-label="60-tick MSPT, Entity Count, and WebGL Draw Calls sparkline"></canvas>
+              <div class="prof-spark-legend mono">
+                <span class="spark-leg mspt">MSPT (50ms cap)</span>
+                <span class="spark-leg dc">Draw Calls</span>
+                <span class="spark-leg ent">Entities</span>
+              </div>
+            </div>
           </div>
           <div class="prof-stats-grid mono">
             <div class="prof-stat"><span>Calls</span><strong id="profDrawCalls">0</strong></div>
@@ -1493,9 +1519,34 @@
     <div class="row equal">
       <button id="btnDropOpenFile" class="primary"><svg class="i i-sm"><use href="#i-open" /></svg><span>Open file</span></button>
       <button id="btnDropMergeFile"><span>Merge file</span></button>
+      <button id="btnDropOpenMca"><span>Import .mca</span></button>
       <button id="btnDropLoadPack"><span>Texture pack</span></button>
     </div>
-    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mcstructure</code>, <code>.mcfunction</code>, <code>.json</code>, <code>.zip</code> datapacks, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
+    <p class="hint">Supports <code>.litematic</code>, <code>.schem</code>, <code>.schematic</code>, <code>.nbt</code>, <code>.mca</code> Anvil regions, <code>.mcstructure</code>, <code>.mcfunction</code>, <code>.json</code>, <code>.zip</code> datapacks, or <code>.zip</code>/<code>.jar</code> resource packs. On desktop you can also drag and drop files anywhere onto the viewport.</p>
+    <div id="mcaCropPanel" class="mca-crop-panel" hidden>
+      <div class="row between">
+        <strong id="mcaCropTitle" class="mono">Anvil Region (.mca)</strong>
+        <span id="mcaCropMeta" class="meta mono">0 chunks</span>
+      </div>
+      <div class="mca-crop-layout">
+        <canvas id="mcaChunkCanvas" class="mca-chunk-canvas" width="224" height="224" title="Click a highlighted chunk to center the crop bounds"></canvas>
+        <div class="mca-crop-fields mono">
+          <label><span>Min X</span><input type="number" id="mcaMinX" value="0" /></label>
+          <label><span>Max X</span><input type="number" id="mcaMaxX" value="15" /></label>
+          <label><span>Min Y</span><input type="number" id="mcaMinY" value="-64" /></label>
+          <label><span>Max Y</span><input type="number" id="mcaMaxY" value="319" /></label>
+          <label><span>Min Z</span><input type="number" id="mcaMinZ" value="0" /></label>
+          <label><span>Max Z</span><input type="number" id="mcaMaxZ" value="15" /></label>
+        </div>
+      </div>
+      <div class="row between">
+        <span class="hint mono" id="mcaCropSelectionHint">Click chunk on map to set 16x16 crop</span>
+        <div class="row compact">
+          <button type="button" id="btnMcaCancel" class="sm">Cancel</button>
+          <button type="button" id="btnMcaImportCrop" class="sm primary">Import Cropped Region</button>
+        </div>
+      </div>
+    </div>
     <label class="stack">
       <span class="hint">Or paste RSEngineMC JSON or <code>.mcfunction</code> commands directly:</span>
       <textarea id="quickPasteInput" class="mono" rows="6" placeholder="setblock 0 0 0 minecraft:smooth_stone&#10;setblock 0 1 0 minecraft:redstone_wire" spellcheck="false"></textarea>

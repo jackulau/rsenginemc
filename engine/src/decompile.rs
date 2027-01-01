@@ -2230,6 +2230,14 @@ fn emit_dsl(c: &Circuit) -> String {
                     "b.add_entity(\"end_crystal\", {}, show_bottom={})",
                     pos_s, py_bool(*show_bottom)
                 ),
+                EntityKind::AreaEffectCloud { effect, radius, duration, is_dragon_breath, .. } => format!(
+                    "b.add_entity(\"area_effect_cloud\", {}, effect=\"{}\", radius={:.2}, duration={}, is_dragon_breath={})",
+                    pos_s, py_escape(effect), radius, duration, py_bool(*is_dragon_breath)
+                ),
+                EntityKind::EvokerFangs { warmup, life, owner_id } => format!(
+                    "b.add_entity(\"evoker_fangs\", {}, warmup={}, life={}, owner_id={})",
+                    pos_s, warmup, life, owner_id
+                ),
             };
             out.push_str(&line);
             out.push('\n');

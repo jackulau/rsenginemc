@@ -193,6 +193,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: false,
+                has_evoker_and_totem: false,
+                totem_grants_fire_resistance: false,
+                has_bees: false,
+                has_goat_horns: false,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: false,
+                has_pufferfish: false,
             },
             MinecraftVersion::Java1_5 => VersionRules {
                 version: self,
@@ -256,6 +265,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: false,
+                has_evoker_and_totem: false,
+                totem_grants_fire_resistance: false,
+                has_bees: false,
+                has_goat_horns: false,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: false,
+                has_pufferfish: false,
             },
             MinecraftVersion::Java1_8 => VersionRules {
                 version: self,
@@ -319,6 +337,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: false,
+                has_evoker_and_totem: false,
+                totem_grants_fire_resistance: false,
+                has_bees: false,
+                has_goat_horns: false,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: false,
+                has_pufferfish: false,
             },
             MinecraftVersion::Java1_11 => VersionRules {
                 version: self,
@@ -382,6 +409,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: true,
+                has_evoker_and_totem: true,
+                totem_grants_fire_resistance: false,
+                has_bees: false,
+                has_goat_horns: false,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: false,
+                has_pufferfish: false,
             },
             MinecraftVersion::Java1_13 => VersionRules {
                 version: self,
@@ -445,6 +481,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: false,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: true,
+                has_evoker_and_totem: true,
+                totem_grants_fire_resistance: false,
+                has_bees: true,
+                has_goat_horns: false,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: false,
+                has_pufferfish: true,
             },
             MinecraftVersion::Java1_16 => VersionRules {
                 version: self,
@@ -508,6 +553,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: true,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: true,
+                has_evoker_and_totem: true,
+                totem_grants_fire_resistance: true,
+                has_bees: true,
+                has_goat_horns: false,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: false,
+                has_pufferfish: true,
             },
             MinecraftVersion::Java1_18 => VersionRules {
                 version: self,
@@ -571,6 +625,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: true,
                 has_sniffer: false,
                 has_underwater_tnt: false,
+                has_lingering_potion: true,
+                has_evoker_and_totem: true,
+                totem_grants_fire_resistance: true,
+                has_bees: true,
+                has_goat_horns: true,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: true,
+                has_pufferfish: true,
             },
             MinecraftVersion::Java1_21
             | MinecraftVersion::Java1_21_4
@@ -637,6 +700,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: !matches!(self, MinecraftVersion::Java26_1), // Java 1.16–1.21.4: angry ZP environmental deaths drop XP & gold_ingot; Java 26.1 (25w02a): requires direct player hit!
                 has_sniffer: true,
                 has_underwater_tnt: false,
+                has_lingering_potion: true,
+                has_evoker_and_totem: true,
+                totem_grants_fire_resistance: true,
+                has_bees: true,
+                has_goat_horns: true,
+                bedrock_potion_cauldron: false,
+                bedrock_iron_golem_rules: false,
+                has_chiseled_bookshelf: true,
+                has_pufferfish: true,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
                 version: self,
@@ -700,6 +772,15 @@ impl MinecraftVersion {
                 zombified_piglin_angry_xp_drop: true,
                 has_sniffer: true,
                 has_underwater_tnt: true, // Bedrock Education/Chemistry `underwater_tnt` destroys submerged blocks without Sand!
+                has_lingering_potion: true,
+                has_evoker_and_totem: true,
+                totem_grants_fire_resistance: true,
+                has_bees: true,
+                has_goat_horns: true,
+                bedrock_potion_cauldron: true,  // Bedrock-exclusive Potion Cauldrons & 16/32/64 tipped arrow dipping!
+                bedrock_iron_golem_rules: true, // Bedrock: >=10 villagers, >=20 beds, >=75% worked (no Java 3-villager panic shortcut)!
+                has_chiseled_bookshelf: true,
+                has_pufferfish: true,
             },
         }
     }
@@ -820,4 +901,22 @@ pub struct VersionRules {
     pub has_sniffer: bool,
     /// True on Bedrock 1.21: `underwater_tnt` explodes underwater destroying blocks without Sand capping.
     pub has_underwater_tnt: bool,
+    /// True in Java 1.9/1.11+ & Bedrock 1.21: Lingering Potions, Dragon Breath `AreaEffectCloud` & status-Creeper clouds.
+    pub has_lingering_potion: bool,
+    /// True in Java 1.11+ & Bedrock 1.21: Evoker Fangs/Vex/Wololo & Totem of Undying resurrection.
+    pub has_evoker_and_totem: bool,
+    /// True in Java 1.16+ & Bedrock 1.21: Totem of Undying grants Fire Resistance I (800 GT) in addition to Regen II & Absorption II.
+    pub totem_grants_fire_resistance: bool,
+    /// True in Java 1.15 (`Java1_13+`) & Bedrock 1.21: Bees, nectar crop growth & campfire beehive pacification.
+    pub has_bees: bool,
+    /// True in Java 1.19 (`Java1_18+`) & Bedrock 1.21: Goat ramming & `#snaps_goat_horn` drops.
+    pub has_goat_horns: bool,
+    /// True ONLY on Bedrock 1.21: Potion storage inside cauldrons, cross-potion fizz evaporation & 16/32/64 tipped arrow dipping!
+    pub bedrock_potion_cauldron: bool,
+    /// True ONLY on Bedrock 1.21: Iron Golems require >=10 villagers, >=20 valid beds, >=75% worked (no Java 3-villager panic shortcut).
+    pub bedrock_iron_golem_rules: bool,
+    /// True in Java 1.20 (`Java1_18+`) & Bedrock 1.21: Chiseled Bookshelf slot-indexed `1..=6` comparator readout.
+    pub has_chiseled_bookshelf: bool,
+    /// True in Java 1.13+ & Bedrock 1.21: Pufferfish 3-stage proximity hitbox expansion & sting.
+    pub has_pufferfish: bool,
 }

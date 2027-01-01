@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -13,10 +15,13 @@ from .client import RedstoneEngine
 from .dsl import (
     align_to_chunk,
     analyze_redstone_nets,
+    analyze_timing_paths,
     apply_mcfunction_patch,
+    check_piston_push_chains,
     circuit_bom,
     circuit_footprint,
     crop_circuit,
+    detect_combinational_loops,
     diff_bom,
     diff_mcfunction_patch,
     diff_waveforms,
@@ -28,6 +33,7 @@ from .dsl import (
     replace_blocks,
     rotate_circuit,
     translate_circuit,
+    vcd_to_actions,
 )
 from .export import (
     DEFAULT_STUDIO_URL,
@@ -42,10 +48,13 @@ from .mcp_server import RedstoneMcpServer, batch_test_files, format_batch_junit_
 from .schematics import (
     export_litematic,
     extract_region_mca,
+    inject_region_mca,
+    inspect_region_mca,
     inspect_schematic,
     load_any_schematic,
     save_mcstructure,
     save_structure_nbt,
+    write_region_mca,
 )
 from .visualizer import (
     render_chunk_footprint_svg,
@@ -54,6 +63,7 @@ from .visualizer import (
     render_html_viewer,
     render_isometric_svg,
     render_netlist_svg,
+    render_waveform_diff_svg,
     render_wiring_schematic_svg,
 )
 
@@ -326,8 +336,8 @@ def main(argv: list[str] | None = None) -> None:
     p_wf.add_argument("--no-subticks", action="store_true")
     p_wf.add_argument("--json", dest="as_json", action="store_true")
 
-    p_svg = sub.add_parser("render-svg", help="Render a vector isometric/orthographic SVG, 2x2 contact sheet, or 3x2 6-view verification sheet")
-    p_svg.add_argument("target", help="Template name or path to schematic/circuit")
+    p_svg = sub.add_parser("render-svg", help="Render a vector isometric/orthographic SVG, 2x2 contact sheet, 3x2 6-view sheet, netlist, footprint, or VCD waveform diff")
+    p_svg.add_argument("target", nargs="?", default=None, help="Template name or path to schematic/circuit (optional when --vcd-diff is used)")
     p_svg.add_argument("--out", "--out-svg", dest="out_svg", default=None, help="Output .svg path (prints SVG to stdout if omitted)")
     p_svg.add_argument("--gt", type=int, default=None)
     p_svg.add_argument("--actions", default=None)
@@ -342,6 +352,11 @@ def main(argv: list[str] | None = None) -> None:
     p_svg.add_argument("--bundle", action="store_true", help="Render a 2x2 multi-angle contact-sheet SVG")
     p_svg.add_argument("--six-view", action="store_true", help="Render a 3x2 6-view orthographic + isometric verification sheet SVG")
     p_svg.add_argument("--wiring-schematic", action="store_true", help="Render an EDA-style 2D redstone wiring schematic SVG")
+    p_svg.add_argument("--netlist", action="store_true", help="Render a flat-CAD redstone netlist DAG SVG")
+    p_svg.add_argument("--footprint", action="store_true", help="Render a flat-CAD 16x16 chunk footprint SVG")
+    p_svg.add_argument("--timing-overlay", action="store_true", help="Overlay Static Timing Analysis (STA) critical path & skew badges on wiring/netlist SVG")
+    p_svg.add_argument("--vcd-diff", nargs=2, default=None, metavar=("EXPECTED", "ACTUAL"), help="Render waveform diff SVG comparing EXPECTED and ACTUAL .vcd files")
+    p_svg.add_argument("--tol-gt", type=int, default=0, help="GT timing tolerance for --vcd-diff (default 0)")
     p_svg.add_argument("--version", default=None)
     p_svg.add_argument("--world-seed", type=int, default=None)
     p_svg.add_argument("--width", type=int, default=720)
@@ -528,6 +543,45 @@ def main(argv: list[str] | None = None) -> None:
     p_exreg.add_argument("--no-normalize", action="store_true", help="Preserve raw world coordinates instead of normalizing min corner to (0,0,0)")
     p_exreg.add_argument("--json", dest="as_json", action="store_true")
 
+    p_ireg = sub.add_parser(
+        "inspect-region",
+        help="Fast Anvil .mca region inspector reporting populated chunks, DataVersion, Y-section ranges, and block-entity/entity counts",
+    )
+    p_ireg.add_argument("path", help="Path to .mca file, region/ directory, or Minecraft world directory")
+    p_ireg.add_argument("--json", dest="as_json", action="store_true")
+
+    p_inj = sub.add_parser(
+        "inject-region",
+        help="Inject a schematic or circuit into a Java 1.21.4 Anvil world/region .mca directory (preserving existing chunks by default)",
+    )
+    p_inj.add_argument("target", help="Template name or path to schematic/circuit")
+    p_inj.add_argument("world_dir", help="Destination world folder, region/ folder, or single .mca file")
+    p_inj.add_argument("--origin", nargs=3, type=int, default=[0, 64, 0], metavar=("X", "Y", "Z"), help="World placement origin (default 0 64 0)")
+    p_inj.add_argument("--overwrite", action="store_true", help="Overwrite touched chunks instead of merging with existing blocks")
+    p_inj.add_argument("--data-version", type=int, default=4189, help="Minecraft DataVersion (default 4189 for Java 1.21.4)")
+    p_inj.add_argument("--json", dest="as_json", action="store_true")
+
+    p_sta = sub.add_parser(
+        "timing",
+        help="Run Java 1.21.4 Static Timing Analysis (STA): critical path GT, per-output arrival range, slack, and reconvergent skew warnings",
+    )
+    p_sta.add_argument("target", help="Template name or path to schematic/circuit")
+    p_sta.add_argument("--target-gt", type=int, default=None, help="Optional maximum allowed critical path budget in GT")
+    p_sta.add_argument("--json", dest="as_json", action="store_true")
+
+    p_watch = sub.add_parser(
+        "watch",
+        help="Watch a circuit/schematic file or directory via os.stat().st_mtime_ns and re-run static netlist/STA/DRC checks on change",
+    )
+    p_watch.add_argument("path", help="Path to schematic/circuit file or directory to watch")
+    p_watch.add_argument("--interval", type=float, default=0.25, help="Polling interval in seconds (default 0.25)")
+    p_watch.add_argument("--target-gt", type=int, default=None, help="Optional STA critical path GT budget")
+    p_watch.add_argument("--check-loops", action="store_true", help="Flag combinational loops")
+    p_watch.add_argument("--check-push-chains", action="store_true", help="Flag piston push-chain violations")
+    p_watch.add_argument("--once", action="store_true", help="Run a single inspection pass and exit")
+    p_watch.add_argument("--max-iters", type=int, default=None, help="Maximum polling iterations before exiting")
+    p_watch.add_argument("--json", dest="as_json", action="store_true")
+
     p_find = sub.add_parser(
         "find",
         help="Query blocks (and optionally entities) in a circuit or schematic by kind/glob and properties",
@@ -682,6 +736,9 @@ def main(argv: list[str] | None = None) -> None:
     p_tdir.add_argument("--trials-suffix", default=".trials.json", help="Sidecar trials file suffix (default '.trials.json')")
     p_tdir.add_argument("--max-threads", type=int, default=8, help="Parallel worker threads per trial batch (default 8)")
     p_tdir.add_argument("--fail-fast", dest="fail_fast", action="store_true", help="Stop immediately on first failing file")
+    p_tdir.add_argument("--check-loops", dest="check_loops", action="store_true", help="Fail files containing combinational loops")
+    p_tdir.add_argument("--check-push-chains", dest="check_push_chains", action="store_true", help="Fail files containing piston push-chain violations")
+    p_tdir.add_argument("--max-critical-path-gt", dest="max_critical_path_gt", type=int, default=None, help="Fail files whose STA critical path exceeds N GT")
     p_tdir.add_argument("--json", dest="out_json", nargs="?", const="-", default=None, metavar="OUT_JSON", help="Print JSON to stdout or write JSON report to OUT_JSON")
     p_tdir.add_argument("--junit-xml", dest="junit_xml", default=None, metavar="OUT_XML", help="Write JUnit XML CI report to OUT_XML")
 
@@ -792,6 +849,173 @@ def main(argv: list[str] | None = None) -> None:
                 f"inventories={rep_reg['inventories']}, entities={rep_reg['entities']})"
                 + (f" -> {saved_path} ({out_fmt})" if saved_path else "")
             )
+        return
+
+    if args.cmd == "inspect-region":
+        rep_ir = inspect_region_mca(args.path)
+        if args.as_json:
+            print(json.dumps(rep_ir, indent=2))
+        else:
+            print(
+                f"Anvil Region [{Path(rep_ir['path']).name}] chunks={rep_ir['chunk_count']} "
+                f"DataVersion={rep_ir['data_version']} y_sections={rep_ir['y_section_range']} "
+                f"block_entities={rep_ir['block_entity_count']} entities={rep_ir['entity_count']} "
+                f"({rep_ir['elapsed_ms']:.2f} ms)"
+            )
+            for ch_row in rep_ir.get("chunks") or []:
+                print(
+                    f"  chunk ({ch_row['cx']}, {ch_row['cz']}) y_sec={ch_row['y_section_range']} "
+                    f"be={ch_row['block_entity_count']} ent={ch_row['entity_count']} "
+                    f"sectors={ch_row['sector_count']}@{ch_row['sector_offset']}"
+                )
+        return
+
+    if args.cmd == "inject-region":
+        tp_inj = Path(args.target)
+        if tp_inj.exists() and tp_inj.is_file():
+            c_inj = load_any_schematic(tp_inj)
+            rep_inj = inject_region_mca(
+                c_inj,
+                args.world_dir,
+                origin=(int(args.origin[0]), int(args.origin[1]), int(args.origin[2])),
+                preserve_existing=not bool(args.overwrite),
+                data_version=int(args.data_version),
+            )
+            if args.as_json:
+                print(json.dumps(rep_inj, indent=2))
+            else:
+                print(
+                    f"Injected {rep_inj['block_count']} block(s), {rep_inj['block_entity_count']} BE(s), "
+                    f"{rep_inj['entity_count']} entity(s) at origin={rep_inj['origin']} -> "
+                    f"{len(rep_inj['files_written'])} file(s), {len(rep_inj['chunks_written'])} chunk(s)"
+                )
+            return
+
+    if args.cmd == "timing":
+        tp_sta = Path(args.target)
+        if tp_sta.exists() and tp_sta.is_file():
+            c_sta = load_any_schematic(tp_sta)
+            rep_sta = analyze_timing_paths(c_sta, target_gt=args.target_gt)
+            if args.as_json:
+                print(json.dumps(rep_sta, indent=2))
+            else:
+                print(rep_sta["summary"])
+                for oname_s, max_gt_s in sorted((rep_sta.get("max_arrival_gt") or {}).items()):
+                    min_gt_s = (rep_sta.get("min_arrival_gt") or {}).get(oname_s, max_gt_s)
+                    print(f"  output {oname_s}: min={min_gt_s} GT max={max_gt_s} GT")
+                for sw_s in rep_sta.get("reconvergent_skew_warnings") or []:
+                    print(f"  [SKEW] {sw_s['message']}")
+            if args.target_gt is not None and not rep_sta.get("meets_timing", True):
+                sys.exit(1)
+            return
+
+    if args.cmd == "watch":
+        wp = Path(args.path)
+        if not wp.exists():
+            raise FileNotFoundError(f"Watch path not found: {wp}")
+        watch_exts = {".json", ".litematic", ".schem", ".schematic", ".mcstructure", ".nbt", ".mcfunction", ".zip"}
+
+        def _scan_mtimes() -> dict[Path, int]:
+            if wp.is_file():
+                return {wp: os.stat(wp).st_mtime_ns}
+            found: dict[Path, int] = {}
+            for fp in sorted(wp.rglob("*")):
+                if fp.is_file() and fp.suffix.lower() in watch_exts and not fp.name.endswith((".trials.json", ".spec.json")):
+                    try:
+                        found[fp] = os.stat(fp).st_mtime_ns
+                    except OSError:
+                        pass
+            return found
+
+        def _check_file(fp: Path) -> dict:
+            c_w = load_any_schematic(fp)
+            sta_w = analyze_timing_paths(c_w, target_gt=args.target_gt)
+            nets_w = analyze_redstone_nets(c_w)
+            ok_w = True
+            failures_w: list[str] = []
+            if args.target_gt is not None and not sta_w.get("meets_timing", True):
+                ok_w = False
+                failures_w.append(f"critical_path={sta_w['critical_path_gt']} GT > target={args.target_gt} GT")
+            loops_w = detect_combinational_loops(c_w) if args.check_loops else None
+            if loops_w is not None and loops_w.get("has_loops"):
+                ok_w = False
+                failures_w.append(f"{loops_w['loop_count']} loop(s)")
+            push_w = check_piston_push_chains(c_w) if args.check_push_chains else None
+            if push_w is not None and int(push_w.get("violation_count", 0)) > 0:
+                ok_w = False
+                failures_w.append(f"{push_w['violation_count']} push violation(s)")
+            return {
+                "file": str(fp.resolve()),
+                "name": fp.name,
+                "passed": ok_w,
+                "blocks": len(c_w.get("blocks") or []),
+                "critical_path_gt": int(sta_w.get("critical_path_gt", 0)),
+                "skew_warnings": int(sta_w.get("skew_warning_count", 0)),
+                "dead_wires": int((nets_w.get("stats") or {}).get("dead_wire_count", 0)),
+                "loops": int(loops_w["loop_count"]) if loops_w is not None else None,
+                "push_violations": int(push_w["violation_count"]) if push_w is not None else None,
+                "failures": failures_w,
+            }
+
+        prev_mtimes: dict[Path, int] = {}
+        iters = 0
+        max_iters = 1 if args.once else args.max_iters
+        interval = max(0.01, float(args.interval))
+        try:
+            while True:
+                cur_mtimes = _scan_mtimes()
+                changed = [fp for fp, mt in cur_mtimes.items() if prev_mtimes.get(fp) != mt]
+                if changed or iters == 0:
+                    batch_rows = [_check_file(fp) for fp in (changed if changed else sorted(cur_mtimes.keys()))]
+                    if args.as_json:
+                        print(json.dumps({"iteration": iters + 1, "checked": batch_rows}, indent=2), flush=True)
+                    else:
+                        for row in batch_rows:
+                            st = "PASS" if row["passed"] else "FAIL"
+                            extra = f" | FAIL: {', '.join(row['failures'])}" if row["failures"] else ""
+                            print(
+                                f"[watch #{iters + 1}] [{st}] {row['name']} blocks={row['blocks']} "
+                                f"crit={row['critical_path_gt']} GT skew={row['skew_warnings']} dead_wires={row['dead_wires']}{extra}",
+                                flush=True,
+                            )
+                prev_mtimes = cur_mtimes
+                iters += 1
+                if max_iters is not None and iters >= int(max_iters):
+                    break
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            pass
+        return
+
+    if args.cmd == "render-svg" and args.vcd_diff:
+        exp_p, act_p = args.vcd_diff[0], args.vcd_diff[1]
+        svg_vd = render_waveform_diff_svg(
+            exp_p,
+            act_p,
+            tol_gt=int(args.tol_gt),
+            width=max(int(args.width), 820),
+        )
+        saved_vd = None
+        if args.out_svg:
+            out_vp = Path(args.out_svg)
+            out_vp.parent.mkdir(parents=True, exist_ok=True)
+            out_vp.write_text(svg_vd, encoding="utf-8")
+            saved_vd = str(out_vp.resolve())
+        rep_vd = {
+            "expected": str(exp_p),
+            "actual": str(act_p),
+            "tol_gt": int(args.tol_gt),
+            "svg_bytes": len(svg_vd.encode("utf-8")),
+            "saved_to": saved_vd,
+        }
+        if not saved_vd:
+            rep_vd["svg"] = svg_vd
+        if args.as_json:
+            print(json.dumps(rep_vd, indent=2))
+        elif saved_vd:
+            print(f"Rendered waveform diff SVG ({rep_vd['svg_bytes']} bytes) -> {saved_vd}")
+        else:
+            print(svg_vd)
         return
 
     if args.cmd == "diff-vcd":
@@ -1271,16 +1495,39 @@ def main(argv: list[str] | None = None) -> None:
                 if rep.get("saved_vcd"):
                     print(f"Saved waveform VCD ({rep['vcd_bytes']} bytes) -> {rep['saved_vcd']}")
         elif args.cmd == "render-svg":
+            if not args.target:
+                raise ValueError("render-svg requires a target schematic/template unless --vcd-diff EXPECTED ACTUAL is used.")
             c = load_target(args.target)
             mcp = RedstoneMcpServer(mode="code", engine=eng)
             acts = _parse_json_arg(args.actions, None)
-            if args.wiring_schematic:
+            timing_arg = True if args.timing_overlay else None
+            if args.netlist:
+                rep = mcp._rs_api.viz.netlist_svg(
+                    c,
+                    width=max(args.width, 720),
+                    height=max(args.height, 440),
+                    timing=timing_arg,
+                    output_path=args.out_svg,
+                    attach=False,
+                )
+            elif args.footprint:
+                rep = mcp._rs_api.viz.chunk_footprint_svg(
+                    c,
+                    world_seed=int(args.world_seed or 0),
+                    width=max(args.width, 640),
+                    height=max(args.height, 420),
+                    version=args.version,
+                    output_path=args.out_svg,
+                    attach=False,
+                )
+            elif args.wiring_schematic or args.timing_overlay:
                 rep = mcp._rs_api.viz.wiring_schematic(
                     c,
                     gt=args.gt,
                     actions=acts,
                     width=max(args.width, 960),
                     height=max(args.height, 560),
+                    timing=timing_arg,
                     version=args.version,
                     world_seed=args.world_seed,
                     output_path=args.out_svg,
@@ -2242,6 +2489,37 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"Generated offline HTML engineering report ({len(html_text.encode('utf-8'))} bytes) -> {saved_to}")
             else:
                 print(html_text, end="")
+        elif args.cmd == "inject-region":
+            c_inj = load_target(args.target)
+            rep_inj = inject_region_mca(
+                c_inj,
+                args.world_dir,
+                origin=(int(args.origin[0]), int(args.origin[1]), int(args.origin[2])),
+                preserve_existing=not bool(args.overwrite),
+                data_version=int(args.data_version),
+            )
+            if args.as_json:
+                print(json.dumps(rep_inj, indent=2))
+            else:
+                print(
+                    f"Injected {rep_inj['block_count']} block(s), {rep_inj['block_entity_count']} BE(s), "
+                    f"{rep_inj['entity_count']} entity(s) at origin={rep_inj['origin']} -> "
+                    f"{len(rep_inj['files_written'])} file(s), {len(rep_inj['chunks_written'])} chunk(s)"
+                )
+        elif args.cmd == "timing":
+            c_sta = load_target(args.target)
+            rep_sta = analyze_timing_paths(c_sta, target_gt=args.target_gt)
+            if args.as_json:
+                print(json.dumps(rep_sta, indent=2))
+            else:
+                print(rep_sta["summary"])
+                for oname_s, max_gt_s in sorted((rep_sta.get("max_arrival_gt") or {}).items()):
+                    min_gt_s = (rep_sta.get("min_arrival_gt") or {}).get(oname_s, max_gt_s)
+                    print(f"  output {oname_s}: min={min_gt_s} GT max={max_gt_s} GT")
+                for sw_s in rep_sta.get("reconvergent_skew_warnings") or []:
+                    print(f"  [SKEW] {sw_s['message']}")
+            if args.target_gt is not None and not rep_sta.get("meets_timing", True):
+                sys.exit(1)
         elif args.cmd == "test-dir":
             rep = batch_test_files(
                 args.target,
@@ -2254,6 +2532,9 @@ def main(argv: list[str] | None = None) -> None:
                 trials_suffix=args.trials_suffix,
                 max_threads=int(args.max_threads),
                 fail_fast=bool(args.fail_fast),
+                disallow_loops=bool(args.check_loops),
+                max_push_violations=0 if args.check_push_chains else None,
+                max_critical_path_gt=int(args.max_critical_path_gt) if args.max_critical_path_gt is not None else None,
             )
             if args.junit_xml:
                 xp = Path(args.junit_xml)

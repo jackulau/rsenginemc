@@ -165,6 +165,7 @@ pub const FC_BIT_HONEY_STICKY: u64 = 1u64 << 40;
 pub const FC_BIT_DEPENDENT: u64 = 1u64 << 41;
 pub const FC_BIT_SYNC_DIRTY: u64 = 1u64 << 42;
 pub const FC_BIT_TIMELINE_DIRTY: u64 = 1u64 << 43;
+pub const FC_BIT_ANALOG: u64 = 1u64 << 44;
 pub const FC_PRESERVE_META_MASK: u64 = FC_BIT_SYNC_DIRTY | FC_BIT_TIMELINE_DIRTY;
 pub const FC_ENV_CHECK_MASK: u64 = FC_BIT_SLIME
     | FC_BIT_WATER
@@ -498,7 +499,7 @@ impl FastCell {
                 *power & 15,
                 if *calibrated { FC_BIT_B0 } else { 0 },
                 0,
-                FC_BIT_COLLIDABLE,
+                FC_BIT_COLLIDABLE | FC_BIT_ANALOG,
             ),
             Block::Tnt => Self::pack(FC_TNT, 0, 0, 0, 0, FC_BIT_REACTIVE | FULL_SOLID_BASE | MOVABLE_PULLABLE),
             Block::Hopper { facing, locked, .. } => Self::pack(
@@ -510,6 +511,7 @@ impl FastCell {
                 FC_BIT_REACTIVE
                     | FC_BIT_COLLIDABLE
                     | FC_BIT_STURDY_TOP
+                    | FC_BIT_ANALOG
                     | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
             ),
             Block::Dropper { facing, triggered, .. } => Self::pack(
@@ -521,6 +523,7 @@ impl FastCell {
                 FC_BIT_COND
                     | FC_BIT_REACTIVE
                     | FULL_SOLID_BASE
+                    | FC_BIT_ANALOG
                     | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
             ),
             Block::Dispenser { facing, triggered, .. } => Self::pack(
@@ -532,6 +535,7 @@ impl FastCell {
                 FC_BIT_COND
                     | FC_BIT_REACTIVE
                     | FULL_SOLID_BASE
+                    | FC_BIT_ANALOG
                     | if rules.movable_tile_entities { MOVABLE_PULLABLE } else { 0 },
             ),
             Block::Trapdoor { .. } => {
@@ -598,7 +602,7 @@ impl FastCell {
                 Self::pack(FC_STATIC, 0, 0, 0, 0, f)
             }
             Block::Container { kind, items, .. } => {
-                let mut f = FC_BIT_COLLIDABLE | FC_BIT_STURDY_TOP;
+                let mut f = FC_BIT_COLLIDABLE | FC_BIT_STURDY_TOP | FC_BIT_ANALOG;
                 if kind.is_conductor() {
                     f |= FC_BIT_COND;
                 }
@@ -679,6 +683,72 @@ impl FastCell {
                 }
                 if blk.support_dir().is_some() {
                     flags |= FC_BIT_DEPENDENT;
+                }
+                // Wave 19 Perf: O(1) first-byte filter covering 100% of `Block::analog_output()` custom IDs!
+                let maybe_analog = match id.as_bytes().first().copied().unwrap_or(0) {
+                    b'b' => matches!(id.as_str(), "barrel" | "beehive" | "bee_nest" | "blast_furnace" | "brewing_stand")
+                        || id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake")
+                        || id.ends_with("_shelf"),
+                    b'c' => matches!(
+                        id.as_str(),
+                        "chest"
+                            | "copper_chest"
+                            | "copper_golem_statue"
+                            | "crafter"
+                            | "composter"
+                            | "cauldron"
+                            | "cake"
+                            | "candle_cake"
+                            | "chiseled_bookshelf"
+                            | "creaking_heart"
+                            | "calibrated_sculk_sensor"
+                            | "command_block"
+                            | "chain_command_block"
+                    ) || id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake")
+                        || id.ends_with("_copper_chest")
+                        || id.ends_with("_shelf"),
+                    b'd' => matches!(id.as_str(), "dropper" | "dispenser" | "decorated_pot") || id.ends_with("_shelf"),
+                    b'e' => id == "end_portal_frame"
+                        || id.ends_with("_copper_chest")
+                        || id.ends_with("copper_golem_statue"),
+                    b'f' => id == "furnace",
+                    b'h' => id == "hopper",
+                    b'j' => id == "jukebox" || id.ends_with("_shelf"),
+                    b'l' => matches!(id.as_str(), "lectern" | "lava_cauldron")
+                        || id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake"),
+                    b'm' => id.ends_with("_shelf") || id.ends_with("_shulker_box") || id.ends_with("_candle_cake"),
+                    b'o' => id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake")
+                        || id.ends_with("_copper_chest")
+                        || id.ends_with("copper_golem_statue")
+                        || id.ends_with("_shelf"),
+                    b'p' => matches!(id.as_str(), "potion_cauldron" | "powder_snow_cauldron")
+                        || id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake")
+                        || id.ends_with("_shelf"),
+                    b'r' => matches!(id.as_str(), "respawn_anchor" | "repeating_command_block")
+                        || id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake"),
+                    b's' => matches!(id.as_str(), "shulker_box" | "smoker" | "shelf" | "sculk_sensor")
+                        || id.ends_with("_shelf"),
+                    b't' => id == "trapped_chest",
+                    b'w' => id == "water_cauldron"
+                        || id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake")
+                        || id.ends_with("_copper_chest")
+                        || id.ends_with("copper_golem_statue")
+                        || id.ends_with("_shelf"),
+                    _ => id.ends_with("_shulker_box")
+                        || id.ends_with("_candle_cake")
+                        || id.ends_with("_copper_chest")
+                        || id.ends_with("copper_golem_statue")
+                        || id.ends_with("_shelf"),
+                };
+                if maybe_analog {
+                    flags |= FC_BIT_ANALOG;
                 }
                 let is_open_trap = id.ends_with("_trapdoor")
                     && props.get("open").map(String::as_str) == Some("true");
@@ -874,6 +944,11 @@ impl FastCell {
     }
 
     #[inline(always)]
+    pub const fn has_analog(self) -> bool {
+        (self.0 & FC_BIT_ANALOG) != 0
+    }
+
+    #[inline(always)]
     pub const fn is_reactive(self) -> bool {
         (self.0 & FC_BIT_REACTIVE) != 0
     }
@@ -1021,7 +1096,8 @@ impl FastCell {
                 Some(dir_from_dust == f || dir_from_dust == f.opposite())
             }
             FC_OBSERVER => Some(dir_from_dust == self.dir()),
-            FC_SCULK => Some(!(self.b0() && dir_from_dust == self.dir().opposite())),
+            // Wave 19 Bug #2: Match `block_connects_to_dust_v` — both Sculk & Calibrated Sculk connect dust on all 4 horizontal sides!
+            FC_SCULK => Some(true),
             FC_PISTON => Some(rules.dust_redirects_into_pistons),
             _ => None,
         }
@@ -2630,6 +2706,12 @@ pub fn torch_support_powered_cached(
         Block::Piston { facing, .. } if rules.soft_inversion_piston_torch => {
             component_power_cached(blocks, support_pos, Some(*facing), rules, dust_masks) > 0
         }
+        // Wave 19 Bug #3: Match `torch_support_powered_v` — playing Jukebox powers attached Redstone Torches OFF!
+        Block::Custom { id, props, .. }
+            if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") =>
+        {
+            true
+        }
         b if b.is_conductor_in(rules) => weak_power_of_block_cached(blocks, support_pos, rules, dust_masks) > 0,
         _ => false,
     }
@@ -2723,6 +2805,62 @@ pub fn strong_power_of_block_fast(view: FastBlockView<'_>, pos: Pos) -> u8 {
 }
 
 #[inline]
+fn weak_power_at_idx(
+    view: FastBlockView<'_>,
+    cells: &[FastCell],
+    idx: usize,
+    pos: Pos,
+    deltas: [isize; 6],
+    dust_masks: &PointingCache,
+) -> u8 {
+    let mut best = 0u8;
+    const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
+    for (di, &d) in DIRS.iter().enumerate() {
+        let nc = cells[(idx as isize + deltas[di]) as usize];
+        if nc.is_air() {
+            continue;
+        }
+        let p = if nc.tag() == FC_FALLBACK {
+            emitted_strong_power(view.blocks, pos.offset(d), d.opposite())
+        } else {
+            emitted_strong_power_cell(nc, pos, d.opposite(), view.blocks)
+        };
+        if p > best {
+            best = p;
+            if best == 15 {
+                return 15;
+            }
+        }
+    }
+    if view.has_dust {
+        let up_c = cells[(idx as isize + deltas[4]) as usize];
+        if up_c.tag() == FC_DUST {
+            best = best.max(up_c.sig());
+            if best == 15 {
+                return 15;
+            }
+        }
+        const HDIRS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
+        for (di, &d) in HDIRS.iter().enumerate() {
+            let nc = cells[(idx as isize + deltas[di]) as usize];
+            if nc.tag() == FC_DUST {
+                let power = nc.sig();
+                if power > best {
+                    let npos = pos.offset(d);
+                    let mask = dust_masks
+                        .get(&npos)
+                        .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
+                    if (mask & dir_bit(d.opposite())) != 0 {
+                        best = power;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[inline]
 pub fn weak_power_of_block_fast(
     view: FastBlockView<'_>,
     pos: Pos,
@@ -2734,51 +2872,7 @@ pub fn weak_power_of_block_fast(
             if !cells[idx].is_conductor() {
                 return 0;
             }
-            let mut best = 0u8;
-            const DIRS: [Dir; 6] = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up, Dir::Down];
-            for (di, &d) in DIRS.iter().enumerate() {
-                let nc = cells[(idx as isize + deltas[di]) as usize];
-                if nc.is_air() {
-                    continue;
-                }
-                let p = if nc.tag() == FC_FALLBACK {
-                    emitted_strong_power(view.blocks, pos.offset(d), d.opposite())
-                } else {
-                    emitted_strong_power_cell(nc, pos, d.opposite(), view.blocks)
-                };
-                if p > best {
-                    best = p;
-                    if best == 15 {
-                        return 15;
-                    }
-                }
-            }
-            if view.has_dust {
-                let up_c = cells[(idx as isize + deltas[4]) as usize];
-                if up_c.tag() == FC_DUST {
-                    best = best.max(up_c.sig());
-                    if best == 15 {
-                        return 15;
-                    }
-                }
-                const HDIRS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
-                for (di, &d) in HDIRS.iter().enumerate() {
-                    let nc = cells[(idx as isize + deltas[di]) as usize];
-                    if nc.tag() == FC_DUST {
-                        let power = nc.sig();
-                        if power > best {
-                            let npos = pos.offset(d);
-                            let mask = dust_masks
-                                .get(&npos)
-                                .unwrap_or_else(|| dust_pointing_mask_v(view.blocks, npos, view.rules));
-                            if (mask & dir_bit(d.opposite())) != 0 {
-                                best = power;
-                            }
-                        }
-                    }
-                }
-            }
-            return best;
+            return weak_power_at_idx(view, cells, idx, pos, deltas, dust_masks);
         }
     }
     if !view.cell(pos).is_conductor() {
@@ -2818,7 +2912,7 @@ pub fn component_power_fast(
     dust_masks: &PointingCache,
 ) -> u8 {
     let interior = if view.grid_valid {
-        view.grid.interior_idx(pos, 1)
+        view.grid.interior_idx_1_or_2(pos)
     } else {
         None
     };
@@ -2829,10 +2923,11 @@ pub fn component_power_fast(
         if Some(d) == skip_dir {
             continue;
         }
-        let nc = if let Some((idx, deltas)) = interior {
-            cells[(idx as isize + deltas[di]) as usize]
+        let (nc, m2_idx) = if let Some((idx, deltas, m2)) = interior {
+            let nidx = (idx as isize + deltas[di]) as usize;
+            (cells[nidx], if m2 { Some((nidx, deltas)) } else { None })
         } else {
-            view.cell(pos.offset(d))
+            (view.cell(pos.offset(d)), None)
         };
         let p = match nc.tag() {
             FC_AIR => 0,
@@ -2861,11 +2956,22 @@ pub fn component_power_fast(
             FC_COMPARATOR if nc.dir() == d.opposite() => nc.sig(),
             FC_OBSERVER if nc.b0() && nc.dir().opposite() == d.opposite() => 15,
             FC_RAIL if nc.sub() == 2 && nc.b0() => 15,
-            FC_TARGET => nc.sig().max(weak_power_of_block_fast(view, pos.offset(d), dust_masks)),
+            FC_TARGET => {
+                let wp = if let Some((nidx, deltas)) = m2_idx {
+                    weak_power_at_idx(view, cells, nidx, pos.offset(d), deltas, dust_masks)
+                } else {
+                    weak_power_of_block_fast(view, pos.offset(d), dust_masks)
+                };
+                nc.sig().max(wp)
+            }
             FC_FALLBACK => power_from_neighbor_to_component_v(view.blocks, pos, d, view.rules),
             _ => {
                 if nc.is_conductor() {
-                    weak_power_of_block_fast(view, pos.offset(d), dust_masks)
+                    if let Some((nidx, deltas)) = m2_idx {
+                        weak_power_at_idx(view, cells, nidx, pos.offset(d), deltas, dust_masks)
+                    } else {
+                        weak_power_of_block_fast(view, pos.offset(d), dust_masks)
+                    }
                 } else {
                     0
                 }
@@ -3760,6 +3866,158 @@ pub fn comparator_desired_output_full_v(
     }
 }
 
+/// Wave 19 Perf P0.3: L1-resident `FastCell` comparator evaluation avoiding BTreeMap lookups on sides,
+/// non-container rears, and skipping entity scans when `has_minecart`/`has_item_frame` are false!
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn comparator_desired_output_fast(
+    view: FastBlockView<'_>,
+    inventories: Option<&BTreeMap<Pos, Inventory>>,
+    entities: Option<&[Entity]>,
+    has_minecart: bool,
+    has_item_frame: bool,
+    dust_masks: &PointingCache,
+    pos: Pos,
+    facing: Dir,
+    mode: ComparatorMode,
+) -> u8 {
+    if !view.grid_valid {
+        return comparator_desired_output_full_v(
+            view.blocks,
+            inventories,
+            entities,
+            pos,
+            facing,
+            mode,
+            view.rules,
+        );
+    }
+
+    let rear_dir = facing.opposite();
+    let rear_pos = pos.offset(rear_dir);
+    let rear_c = view.cell(rear_pos);
+    let rtag = rear_c.tag();
+
+    let rear = if rtag == FC_RAIL && rear_c.sub() == 2 && has_minecart {
+        if let Some(a) = detector_rail_analog_signal(view.blocks, entities, rear_pos) {
+            a
+        } else {
+            diode_rear_signal_fast(view, pos, facing, dust_masks)
+        }
+    } else if rtag == FC_BULB {
+        if rear_c.b0() { 15 } else { 0 }
+    } else if rear_c.has_analog() {
+        if let Some(a) = block_analog_with_double_chest(view.blocks, inventories, rear_pos, view.rules) {
+            a
+        } else {
+            diode_rear_signal_fast(view, pos, facing, dust_masks)
+        }
+    } else {
+        let direct = diode_rear_signal_fast(view, pos, facing, dust_masks);
+        if rear_c.is_conductor()
+            && (!view.rules.comparator_through_solid_override_15 || direct < 15)
+        {
+            let behind_pos = rear_pos.offset(rear_dir);
+            let behind_c = view.cell(behind_pos);
+            let btag = behind_c.tag();
+            let blk_sig = if btag == FC_RAIL && behind_c.sub() == 2 && has_minecart {
+                detector_rail_analog_signal(view.blocks, entities, behind_pos)
+            } else if btag == FC_BULB {
+                Some(if behind_c.b0() { 15 } else { 0 })
+            } else if behind_c.has_analog() {
+                block_analog_with_double_chest(view.blocks, inventories, behind_pos, view.rules)
+            } else {
+                None
+            };
+            if let Some(sig) = blk_sig {
+                sig
+            } else if has_item_frame {
+                let frame_sig = entities.and_then(|ents| {
+                    let mut found: Option<u8> = None;
+                    let mut count = 0usize;
+                    for e in ents {
+                        if let EntityKind::ItemFrame {
+                            facing: ff,
+                            has_item,
+                            rotation,
+                            ..
+                        } = &e.kind
+                        {
+                            if e.alive && e.block_pos() == behind_pos && *ff == rear_dir {
+                                count += 1;
+                                if count == 1 {
+                                    found = Some(if *has_item { 1 + (*rotation % 8) } else { 0 });
+                                } else {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    if count == 1 { found } else { None }
+                });
+                frame_sig.unwrap_or(direct)
+            } else {
+                direct
+            }
+        } else {
+            direct
+        }
+    };
+
+    // Fast-grid side signal (zero BTreeMap lookups unless FC_FALLBACK!)
+    let mut side = 0u8;
+    for side_dir in [facing.rotate_ccw(), facing.rotate_cw()] {
+        let side_pos = pos.offset(side_dir);
+        let sc = view.cell(side_pos);
+        let p = match sc.tag() {
+            FC_AIR | FC_STATIC => 0,
+            FC_DUST => sc.sig(),
+            FC_RBLOCK if view.rules.comparator_side_redstone_block => 15,
+            FC_REPEATER if sc.b0() && sc.dir() == side_dir.opposite() => 15,
+            FC_COMPARATOR if sc.dir() == side_dir.opposite() => sc.sig(),
+            FC_FALLBACK => match get_block(view.blocks, side_pos) {
+                Block::Custom { id, props, .. } if id == "redstone_wire" => {
+                    props.get("power").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+                }
+                Block::Custom { id, .. }
+                    if id == "redstone_block" && view.rules.comparator_side_redstone_block =>
+                {
+                    15
+                }
+                Block::Custom { id, props, .. } if id == "repeater" => {
+                    let f2 = props.get("facing").and_then(|s| Dir::from_str(s)).unwrap_or(Dir::North);
+                    let pow = props.get("powered").map(String::as_str) == Some("true");
+                    if pow && f2 == side_dir.opposite() { 15 } else { 0 }
+                }
+                Block::Custom { id, props, .. } if id == "comparator" => {
+                    let f2 = props.get("facing").and_then(|s| Dir::from_str(s)).unwrap_or(Dir::North);
+                    if f2 == side_dir.opposite() {
+                        props.get("output").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(15)
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if p > side {
+            side = p;
+        }
+    }
+
+    match mode {
+        ComparatorMode::Compare => {
+            if rear >= side {
+                rear
+            } else {
+                0
+            }
+        }
+        ComparatorMode::Subtract => rear.saturating_sub(side),
+    }
+}
+
 pub fn comparator_desired_output_inv_v(
     blocks: &BTreeMap<Pos, Block>,
     inventories: Option<&BTreeMap<Pos, Inventory>>,
@@ -3917,6 +4175,7 @@ pub fn recompute_all_rails_ordered_rails_v(
         } else {
             0u64
         };
+        let prev_direct_mask = direct_mask;
         for (i, r) in rails.iter().enumerate() {
             if incremental {
                 let mut near = false;
@@ -3947,6 +4206,10 @@ pub fn recompute_all_rails_ordered_rails_v(
         if let Some((m, valid)) = cached_direct_mask {
             *m = direct_mask;
             *valid = true;
+        }
+        // Wave 19 Perf P0.5: When incremental direct_mask is unchanged, final_mask and every rail state are guaranteed unchanged!
+        if incremental && direct_mask == prev_direct_mask {
+            return;
         }
         let mut final_mask = direct_mask;
         let mut dm = direct_mask;
@@ -4971,14 +5234,15 @@ fn add_branch_line_fast(
     line[0] = origin;
     let mut line_len = 1usize;
     let mut back = origin;
-    loop {
-        let prev = back.offset(move_dir.opposite());
+    let mut back_c = origin_c;
+    let opp_dir = move_dir.opposite();
+    while back_c.is_sticky_block() {
+        let prev = back.offset(opp_dir);
         if prev == piston_pos {
             break;
         }
-        let back_c = view.cell(back);
         let prev_c = view.cell(prev);
-        if !back_c.is_sticky_block() || !back_c.sticks_to(prev_c) {
+        if !back_c.sticks_to(prev_c) {
             break;
         }
         if out.to_move_arr[..*to_move_len].contains(&prev) {
@@ -4990,6 +5254,7 @@ fn add_branch_line_fast(
         line[line_len] = prev;
         line_len += 1;
         back = prev;
+        back_c = prev_c;
     }
 
     for idx in (0..line_len).rev() {

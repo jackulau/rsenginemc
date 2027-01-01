@@ -3045,3 +3045,193 @@ body.slice-hud-open .draft-banner {
     bottom: 204px;
   }
 }
+
+/* Wave 19 Flat-CAD UX: VCD Diff Pill, Profiler Dual Sparkline, Mob Effect/Armor/Pose Pills & Quick Actions, .mca Crop Picker & Mobile Selection Pill */
+.vcd-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid rgba(34, 197, 94, 0.5);
+  background: rgba(34, 197, 94, 0.14);
+  color: var(--pass);
+  white-space: nowrap;
+}
+.vcd-diff-pill.is-diff {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--fail);
+}
+.wave-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.wave-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.prof-spark-wrap {
+  margin-top: 6px;
+  padding: 5px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.prof-spark-canvas {
+  display: block;
+  width: 100%;
+  height: 68px;
+}
+.prof-spark-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 9.5px;
+  color: var(--text-2);
+}
+.spark-leg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.spark-leg::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
+}
+.spark-leg.mspt::before { background: #38bdf8; }
+.spark-leg.dc::before { background: #f59e0b; }
+.spark-leg.ent::before { background: #a78bfa; }
+
+.ent-badge.eff { color: #38bdf8; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.11); }
+.ent-badge.eff-neg { color: #f87171; border-color: rgba(248, 113, 113, 0.48); background: rgba(248, 113, 113, 0.12); }
+.ent-badge.eff-pos { color: #4ade80; border-color: rgba(74, 222, 128, 0.45); background: rgba(74, 222, 128, 0.11); }
+.ent-badge.armor { color: #cbd5e1; border-color: rgba(148, 163, 184, 0.5); background: rgba(148, 163, 184, 0.12); }
+.ent-badge.pose { color: #fbbf24; border-color: rgba(251, 191, 36, 0.48); background: rgba(251, 191, 36, 0.12); }
+.ent-badge.air { color: #67e8f9; border-color: rgba(103, 232, 249, 0.48); background: rgba(103, 232, 249, 0.12); }
+[data-theme="light"] .ent-badge.eff { color: #0369a1; }
+[data-theme="light"] .ent-badge.eff-neg { color: #b91c1c; }
+[data-theme="light"] .ent-badge.eff-pos { color: #15803d; }
+[data-theme="light"] .ent-badge.armor { color: #334155; }
+[data-theme="light"] .ent-badge.pose { color: #a16207; }
+[data-theme="light"] .ent-badge.air { color: #0e7490; }
+
+.ent-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 4px;
+}
+.ent-act-btn {
+  height: 20px;
+  padding: 0 6px;
+  font: 600 9.5px/1 var(--mono);
+  background: var(--chrome);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.ent-act-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mca-crop-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.mca-crop-layout {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.mca-chunk-canvas {
+  width: 192px;
+  height: 192px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #0b0f14;
+  image-rendering: pixelated;
+  cursor: crosshair;
+  flex: none;
+}
+.mca-crop-fields {
+  flex: 1 1 140px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.mca-crop-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10px;
+  color: var(--text-2);
+}
+.mca-crop-fields input {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 5px;
+  font: 11px/1 var(--mono);
+}
+
+.selection-pill {
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+}
+@media (max-width: 560px) {
+  .selection-pill {
+    left: 8px;
+    right: 88px;
+    transform: none;
+    width: auto;
+    max-width: calc(100vw - 96px);
+    overflow-x: auto;
+    overflow-y: hidden;
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 4px 6px;
+    scrollbar-width: none;
+  }
+  .viewport-wrap:has(.build-banner:not([hidden])) .selection-pill,
+  .viewport-wrap:has(.region-bar:not([hidden])) .selection-pill,
+  .viewport-wrap:has(.slice-hud:not([hidden])) .selection-pill {
+    right: 8px;
+    max-width: calc(100vw - 16px);
+  }
+  .selection-pill::-webkit-scrollbar { display: none; }
+  .selection-pill .sel-pill-text {
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 0 1 auto;
+  }
+  .selection-pill button.sm {
+    flex: none;
+    padding: 0 6px;
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+  .mca-chunk-canvas {
+    width: 160px;
+    height: 160px;
+  }
+}

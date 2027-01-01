@@ -888,7 +888,8 @@ fn stamp_opacity_border(opacity: &mut [u8], gx: usize, gy: usize, gz: usize) {
 
 /// Run exact 16-bucket decreasing-light BFS on a 1-voxel sentinel-padded flat 3D `Vec<u8>` buffer.
 /// Stores compact 4-byte `u32` flat indices (2x denser L1 buckets) with ZERO bounds checks or bit unpacking!
-fn run_light_bfs_padded_mask(
+/// Wave 19 Perf P1.2: Monomorphized `TRACK_TOUCHED` + branchless `op.max(1)` (handles `op >= 15` with zero branch!).
+fn run_light_bfs_padded_mask_inner<const TRACK_TOUCHED: bool>(
     light: &mut [u8],
     opacity: &[u8],
     buckets: &mut [Vec<u32>; 16],
@@ -908,7 +909,7 @@ fn run_light_bfs_padded_mask(
             }
 
             #[inline(always)]
-            fn relax(
+            fn relax<const TRACK_TOUCHED: bool>(
                 vi: usize,
                 lvl_u8: u8,
                 light: &mut [u8],
@@ -917,16 +918,14 @@ fn run_light_bfs_padded_mask(
                 active_mask: &mut u16,
                 touched: &mut Option<&mut Vec<u32>>,
             ) {
-                let op = opacity[vi];
-                if op >= 15 {
-                    return;
-                }
-                let atten = if op == 0 { 1 } else { op };
+                let atten = opacity[vi].max(1);
                 let nl = lvl_u8.saturating_sub(atten);
                 if nl > light[vi] {
-                    if let Some(t) = touched.as_deref_mut() {
-                        if light[vi] == 0 {
-                            t.push(vi as u32);
+                    if TRACK_TOUCHED {
+                        if let Some(t) = touched.as_deref_mut() {
+                            if light[vi] == 0 {
+                                t.push(vi as u32);
+                            }
                         }
                     }
                     light[vi] = nl;
@@ -937,13 +936,30 @@ fn run_light_bfs_padded_mask(
                 }
             }
 
-            relax(u - 1, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
-            relax(u + 1, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
-            relax(u - stride_z, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
-            relax(u + stride_z, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
-            relax(u - stride_y, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
-            relax(u + stride_y, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax::<TRACK_TOUCHED>(u - 1, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax::<TRACK_TOUCHED>(u + 1, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax::<TRACK_TOUCHED>(u - stride_z, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax::<TRACK_TOUCHED>(u + stride_z, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax::<TRACK_TOUCHED>(u - stride_y, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
+            relax::<TRACK_TOUCHED>(u + stride_y, lvl_u8, light, opacity, buckets, &mut active_mask, &mut touched);
         }
+    }
+}
+
+#[inline]
+fn run_light_bfs_padded_mask(
+    light: &mut [u8],
+    opacity: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    stride_z: usize,
+    stride_y: usize,
+    active_mask: u16,
+    touched: Option<&mut Vec<u32>>,
+) {
+    if touched.is_some() {
+        run_light_bfs_padded_mask_inner::<true>(light, opacity, buckets, stride_z, stride_y, active_mask, touched);
+    } else {
+        run_light_bfs_padded_mask_inner::<false>(light, opacity, buckets, stride_z, stride_y, active_mask, None);
     }
 }
 
@@ -988,17 +1004,20 @@ fn fill_sky_light_and_bfs_padded(
         col_sky.resize(cols, 15u8);
     }
 
-    let mut any_dark = false;
+    let mut highest_dark_ly: usize = 0;
     for ly in (1..=sy).rev() {
         let y = min_y + (ly - 1) as i32;
         if let Some(fy) = light_floor_y {
             if y < fy {
                 sky_light[stride_y_g..(ly + 1) * stride_y_g].fill(0);
-                any_dark = true;
+                if highest_dark_ly == 0 {
+                    highest_dark_ly = ly;
+                }
                 break;
             }
         }
         let y_off = ly * stride_y_g;
+        let mut layer_dark = false;
         for dz in 0..sz {
             let row_off = y_off + (dz + 1) * gx + 1;
             let col_off = dz * sx;
@@ -1010,6 +1029,7 @@ fn fill_sky_light_and_bfs_padded(
                 let op = op_row[dx];
                 if s == 0 {
                     sky_row[dx] = 0;
+                    layer_dark = true;
                     continue;
                 }
                 if op == 0 {
@@ -1017,45 +1037,183 @@ fn fill_sky_light_and_bfs_padded(
                 } else if op >= 15 {
                     cs_row[dx] = 0;
                     sky_row[dx] = 0;
-                    any_dark = true;
+                    layer_dark = true;
                 } else {
                     s = s.saturating_sub(op);
                     cs_row[dx] = s;
                     sky_row[dx] = s;
                     if s < 14 {
-                        any_dark = true;
+                        layer_dark = true;
                     }
                 }
             }
         }
+        if layer_dark && highest_dark_ly == 0 {
+            highest_dark_ly = ly;
+        }
     }
 
-    if !any_dark {
+    if highest_dark_ly == 0 {
         return;
     }
 
-    // Sequential cache-friendly direct-relax pass feeding `active_mask` straight into `run_light_bfs_padded_mask`!
+    // Wave 19 Perf P1.2: Contiguous flat-3D SIMD 16-voxel skip across ALL dark layers at once!
+    // Sentinel border cells have `opacity == 15`, so `vop < 15` is automatically FALSE on all borders,
+    // unlocking full 16-wide SSE2/simd128 throughput even on narrow `sx < 16` farms (like `creeper_trapdoor_farm`, sx=11)!
     let mut active_mask: u16 = 0;
-    for ly in 1..=sy {
-        let y_off = ly * stride_y_g;
-        for lz in 1..=sz {
-            let row_start = y_off + lz * gx + 1;
-            for idx in row_start..(row_start + sx) {
-                let cur = sky_light[idx];
-                if cur >= 14 {
-                    continue;
+    let mut idx = stride_y_g + gx + 1;
+    let scan_end = highest_dark_ly * stride_y_g + sz * gx + sx + 1;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let v1 = _mm_set1_epi8(1);
+        let v14 = _mm_set1_epi8(14);
+        let v15 = _mm_set1_epi8(15);
+        let sky_ptr = sky_light.as_ptr();
+        let op_ptr = opacity.as_ptr();
+        while idx + 16 <= scan_end {
+            let vcur = _mm_loadu_si128(sky_ptr.add(idx) as *const __m128i);
+            let vop = _mm_loadu_si128(op_ptr.add(idx) as *const __m128i);
+            let need = _mm_and_si128(_mm_cmplt_epi8(vcur, v14), _mm_cmplt_epi8(vop, v15));
+            if _mm_movemask_epi8(need) == 0 {
+                idx += 16;
+                continue;
+            }
+            let b0 = _mm_max_epu8(
+                _mm_loadu_si128(sky_ptr.add(idx - 1) as *const __m128i),
+                _mm_loadu_si128(sky_ptr.add(idx + 1) as *const __m128i),
+            );
+            let b1 = _mm_max_epu8(
+                _mm_loadu_si128(sky_ptr.add(idx - gx) as *const __m128i),
+                _mm_loadu_si128(sky_ptr.add(idx + gx) as *const __m128i),
+            );
+            let b2 = _mm_max_epu8(
+                _mm_loadu_si128(sky_ptr.add(idx - stride_y_g) as *const __m128i),
+                _mm_loadu_si128(sky_ptr.add(idx + stride_y_g) as *const __m128i),
+            );
+            let vbest = _mm_max_epu8(_mm_max_epu8(b0, b1), b2);
+            let vatten = _mm_max_epu8(vop, v1);
+            let vnl = _mm_subs_epu8(vbest, vatten);
+            let imp = _mm_movemask_epi8(_mm_and_si128(need, _mm_cmpgt_epi8(vnl, vcur))) as u32;
+            if imp == 0 {
+                idx += 16;
+                continue;
+            }
+            let first = imp.trailing_zeros() as usize;
+            let chunk_end = idx + 16;
+            let mut j = idx + first;
+            while j < chunk_end {
+                let cur = sky_light[j];
+                if cur < 14 {
+                    let op = opacity[j];
+                    if op < 15 {
+                        let best = sky_light[j - 1]
+                            .max(sky_light[j + 1])
+                            .max(sky_light[j - gx])
+                            .max(sky_light[j + gx])
+                            .max(sky_light[j - stride_y_g])
+                            .max(sky_light[j + stride_y_g]);
+                        let atten = op.max(1);
+                        if best > atten {
+                            let nl = best - atten;
+                            if nl > cur {
+                                sky_light[j] = nl;
+                                if nl > 1 {
+                                    buckets[nl as usize].push(j as u32);
+                                    active_mask |= 1u16 << nl;
+                                }
+                            }
+                        }
+                    }
                 }
-                let op = opacity[idx];
-                if op >= 15 {
-                    continue;
+                j += 1;
+            }
+            idx = chunk_end;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let v1 = u8x16_splat(1);
+        let v14 = u8x16_splat(14);
+        let v15 = u8x16_splat(15);
+        let sky_ptr = sky_light.as_ptr();
+        let op_ptr = opacity.as_ptr();
+        while idx + 16 <= scan_end {
+            let vcur = unsafe { v128_load(sky_ptr.add(idx) as *const v128) };
+            let vop = unsafe { v128_load(op_ptr.add(idx) as *const v128) };
+            let need = v128_and(u8x16_lt(vcur, v14), u8x16_lt(vop, v15));
+            if u8x16_bitmask(need) == 0 {
+                idx += 16;
+                continue;
+            }
+            let b0 = u8x16_max(
+                unsafe { v128_load(sky_ptr.add(idx - 1) as *const v128) },
+                unsafe { v128_load(sky_ptr.add(idx + 1) as *const v128) },
+            );
+            let b1 = u8x16_max(
+                unsafe { v128_load(sky_ptr.add(idx - gx) as *const v128) },
+                unsafe { v128_load(sky_ptr.add(idx + gx) as *const v128) },
+            );
+            let b2 = u8x16_max(
+                unsafe { v128_load(sky_ptr.add(idx - stride_y_g) as *const v128) },
+                unsafe { v128_load(sky_ptr.add(idx + stride_y_g) as *const v128) },
+            );
+            let vbest = u8x16_max(u8x16_max(b0, b1), b2);
+            let vatten = u8x16_max(vop, v1);
+            let vnl = u8x16_sub_sat(vbest, vatten);
+            let imp = u8x16_bitmask(v128_and(need, u8x16_gt(vnl, vcur))) as u32;
+            if imp == 0 {
+                idx += 16;
+                continue;
+            }
+            let first = imp.trailing_zeros() as usize;
+            let chunk_end = idx + 16;
+            let mut j = idx + first;
+            while j < chunk_end {
+                let cur = sky_light[j];
+                if cur < 14 {
+                    let op = opacity[j];
+                    if op < 15 {
+                        let best = sky_light[j - 1]
+                            .max(sky_light[j + 1])
+                            .max(sky_light[j - gx])
+                            .max(sky_light[j + gx])
+                            .max(sky_light[j - stride_y_g])
+                            .max(sky_light[j + stride_y_g]);
+                        let atten = op.max(1);
+                        if best > atten {
+                            let nl = best - atten;
+                            if nl > cur {
+                                sky_light[j] = nl;
+                                if nl > 1 {
+                                    buckets[nl as usize].push(j as u32);
+                                    active_mask |= 1u16 << nl;
+                                }
+                            }
+                        }
+                    }
                 }
+                j += 1;
+            }
+            idx = chunk_end;
+        }
+    }
+
+    while idx < scan_end {
+        let cur = sky_light[idx];
+        if cur < 14 {
+            let op = opacity[idx];
+            if op < 15 {
                 let best = sky_light[idx - 1]
                     .max(sky_light[idx + 1])
                     .max(sky_light[idx - gx])
                     .max(sky_light[idx + gx])
                     .max(sky_light[idx - stride_y_g])
                     .max(sky_light[idx + stride_y_g]);
-                let atten = if op == 0 { 1 } else { op };
+                let atten = op.max(1);
                 if best > atten {
                     let nl = best - atten;
                     if nl > cur {
@@ -1068,9 +1226,10 @@ fn fill_sky_light_and_bfs_padded(
                 }
             }
         }
+        idx += 1;
     }
     if active_mask != 0 {
-        run_light_bfs_padded_mask(sky_light, opacity, buckets, gx, stride_y_g, active_mask, None);
+        run_light_bfs_padded_mask_inner::<false>(sky_light, opacity, buckets, gx, stride_y_g, active_mask, None);
     }
 }
 
@@ -1877,14 +2036,29 @@ fn encode_cell_flags(blk: &Block) -> u8 {
     f
 }
 
-#[inline]
-fn decode_overhead(code: u8) -> Option<f64> {
-    match code & CF_OVERHEAD_MASK {
-        0 => None,
-        2 => Some(0.5),
-        3 => Some(0.8125),
-        _ => Some(0.0),
+/// Wave 19 Perf P1.3: Integer-16th vertical clearance LUT (exact `1/16 = 0.0625` in IEEE-754 f64, zero float branches!).
+#[inline(always)]
+fn clearance_16ths_at(flags: &[u8], idx0: usize, dy: usize, sy: usize, stride_y: usize) -> u8 {
+    const OH16: [u8; 4] = [0, 0, 8, 13];
+    if dy + 1 < sy {
+        let c1 = flags[idx0 + stride_y] & CF_OVERHEAD_MASK;
+        if c1 != 0 {
+            return 16 + OH16[c1 as usize];
+        }
+        if dy + 2 < sy {
+            let c2 = flags[idx0 + 2 * stride_y] & CF_OVERHEAD_MASK;
+            if c2 != 0 {
+                return 32 + OH16[c2 as usize];
+            }
+            if dy + 3 < sy {
+                let c3 = flags[idx0 + 3 * stride_y] & CF_OVERHEAD_MASK;
+                if c3 != 0 {
+                    return 48 + OH16[c3 as usize];
+                }
+            }
+        }
     }
+    64
 }
 
 const PB_DAYLIGHT: u16 = 1 << 0;
@@ -1918,7 +2092,8 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
         }
         Block::Leaves { .. } => (1, 0, 1 | CF_SPIDER_BLOCK, 0),
         Block::DaylightDetector { .. } => (0, 0, encode_cell_flags(blk), PB_DAYLIGHT),
-        Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, encode_cell_flags(blk), PB_LAVA),
+        Block::Fluid { kind: FluidKind::Water, .. } => (water_opacity, 0, 1 | CF_SPIDER_BLOCK, 0),
+        Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, 1 | CF_SPIDER_BLOCK, PB_LAVA),
         Block::CopperBulb { .. }
         | Block::Container { kind: ContainerKind::CopperChest, .. } => {
             let pb = if unwaxed_copper_stage(blk).is_some() { PB_COPPER } else { 0 };
@@ -2177,6 +2352,7 @@ struct FastSpawnStats {
 /// `evaluate_spawn_proof` and `evaluate_mob_farm` for high-speed hill-climbing.
 struct FastSpawnScratch {
     opacity: Vec<u8>,
+    opacity_template: Vec<u8>,
     block_light: Vec<u8>,
     sky_light: Vec<u8>,
     grid_dims: (usize, usize, usize),
@@ -2202,6 +2378,7 @@ impl Default for FastSpawnScratch {
     fn default() -> Self {
         Self {
             opacity: Vec::new(),
+            opacity_template: Vec::new(),
             block_light: Vec::new(),
             sky_light: Vec::new(),
             grid_dims: (0, 0, 0),
@@ -2295,7 +2472,7 @@ fn evaluate_spawns_fast(
         let mut sc = cell.borrow_mut();
         let sc = &mut *sc;
         let use_sparse_clear = total > 8192 && blocks.len().saturating_mul(12) < total;
-        if sc.grid_dims == (gx, gy, gz) && sc.opacity.len() == total && sc.flags.len() == total {
+        if sc.grid_dims == (gx, gy, gz) && sc.opacity.len() == total && sc.flags.len() == total && sc.opacity_template.len() == total {
             if !sc.touched_block_idx.is_empty() {
                 for &ti in &sc.touched_block_idx {
                     let u = ti as usize;
@@ -2304,14 +2481,16 @@ fn evaluate_spawns_fast(
                 }
                 sc.touched_block_idx.clear();
             } else {
-                sc.opacity.fill(0);
-                stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+                sc.opacity.copy_from_slice(&sc.opacity_template);
                 sc.flags.fill(CF_AIR_DEFAULT);
             }
         } else {
+            sc.opacity_template.clear();
+            sc.opacity_template.resize(total, 0);
+            stamp_opacity_border(&mut sc.opacity_template, gx, gy, gz);
             sc.opacity.clear();
             sc.opacity.resize(total, 0);
-            stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+            sc.opacity.copy_from_slice(&sc.opacity_template);
             sc.flags.clear();
             sc.flags.resize(total, CF_AIR_DEFAULT);
             sc.grid_dims = (gx, gy, gz);
@@ -2461,27 +2640,7 @@ fn evaluate_spawns_fast(
                 continue;
             }
 
-            let clearance = if dy + 1 < sy {
-                if let Some(h1) = decode_overhead(flags[idx0 + stride_y]) {
-                    1.0 + h1
-                } else if dy + 2 < sy {
-                    if let Some(h2) = decode_overhead(flags[idx0 + 2 * stride_y]) {
-                        2.0 + h2
-                    } else if dy + 3 < sy {
-                        if let Some(h3) = decode_overhead(flags[idx0 + 3 * stride_y]) {
-                            3.0 + h3
-                        } else {
-                            4.0
-                        }
-                    } else {
-                        4.0
-                    }
-                } else {
-                    4.0
-                }
-            } else {
-                4.0
-            };
+            let clearance = (clearance_16ths_at(flags, idx0, dy, sy, stride_y) as f64) * 0.0625;
 
             let spider_blocked = (flags[idx0 - 1]
                 | flags[idx0 + 1]
@@ -3852,7 +4011,7 @@ pub fn analyze_conduits(
                         || blocks.get(&p).map(|b| {
                             b.is_water()
                                 || matches!(b, Block::BubbleColumn { .. })
-                                || matches!(b, Block::Custom { props, .. } if props.get("waterlogged").map(String::as_str) == Some("true"))
+                                || matches!(b, Block::Custom { id, props, .. } if matches!(id.as_str(), "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass") || props.get("waterlogged").map(String::as_str) == Some("true"))
                         }).unwrap_or(false);
                     if !is_w {
                         water_cube_ok = false;
@@ -4114,7 +4273,7 @@ pub fn analyze_world_logic(
         // Wave 18 Perf P4.1: Sparse-clear ONLY large sparse grids (> 8 KB); small L1-resident grids use single SIMD fill!
         let sc = &mut *sc;
         let use_sparse_clear = total > 8192 && sc.raw_blocks.len().saturating_mul(12) < total;
-        if sc.grid_dims == (gx, gy, gz) && sc.opacity.len() == total && sc.flags.len() == total {
+        if sc.grid_dims == (gx, gy, gz) && sc.opacity.len() == total && sc.flags.len() == total && sc.opacity_template.len() == total {
             if !sc.touched_block_idx.is_empty() {
                 for &ti in &sc.touched_block_idx {
                     let u = ti as usize;
@@ -4123,14 +4282,16 @@ pub fn analyze_world_logic(
                 }
                 sc.touched_block_idx.clear();
             } else {
-                sc.opacity.fill(0);
-                stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+                sc.opacity.copy_from_slice(&sc.opacity_template);
                 sc.flags.fill(CF_AIR_DEFAULT);
             }
         } else {
+            sc.opacity_template.clear();
+            sc.opacity_template.resize(total, 0);
+            stamp_opacity_border(&mut sc.opacity_template, gx, gy, gz);
             sc.opacity.clear();
             sc.opacity.resize(total, 0);
-            stamp_opacity_border(&mut sc.opacity, gx, gy, gz);
+            sc.opacity.copy_from_slice(&sc.opacity_template);
             sc.flags.clear();
             sc.flags.resize(total, CF_AIR_DEFAULT);
             sc.grid_dims = (gx, gy, gz);
@@ -4333,27 +4494,7 @@ pub fn analyze_world_logic(
                 continue;
             }
 
-            let clearance = if dy + 1 < sy {
-                if let Some(h1) = decode_overhead(flags[idx0 + stride_y]) {
-                    1.0 + h1
-                } else if dy + 2 < sy {
-                    if let Some(h2) = decode_overhead(flags[idx0 + 2 * stride_y]) {
-                        2.0 + h2
-                    } else if dy + 3 < sy {
-                        if let Some(h3) = decode_overhead(flags[idx0 + 3 * stride_y]) {
-                            3.0 + h3
-                        } else {
-                            4.0
-                        }
-                    } else {
-                        4.0
-                    }
-                } else {
-                    4.0
-                }
-            } else {
-                4.0
-            };
+            let clearance = (clearance_16ths_at(flags, idx0, dy, sy, stride_y) as f64) * 0.0625;
 
             let spider_blocked = (flags[idx0 - 1]
                 | flags[idx0 + 1]

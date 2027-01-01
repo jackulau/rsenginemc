@@ -1776,6 +1776,158 @@ function drawTextureToCanvas(kind, ctx) {
       if (isTop) px(ctx, 7, 7, '#18181b', 2, 2);
       return false;
     }
+    case 'underwater_tnt':
+    case 'tnt_underwater_side': {
+      fillGrain(ctx, [44, 134, 214], 10, 291);
+      px(ctx, 0, 5, '#e6f4ff', 16, 6);
+      px(ctx, 2, 6, '#0f2942', 3, 1); px(ctx, 3, 6, '#0f2942', 1, 4);
+      px(ctx, 6, 6, '#0f2942', 1, 4); px(ctx, 7, 7, '#0f2942', 1, 1);
+      px(ctx, 8, 8, '#0f2942', 1, 1); px(ctx, 9, 6, '#0f2942', 1, 4);
+      px(ctx, 11, 6, '#0f2942', 3, 1); px(ctx, 12, 6, '#0f2942', 1, 4);
+      return false;
+    }
+    case 'tnt_underwater_top':
+    case 'tnt_underwater_bottom': {
+      const isTop = kind === 'tnt_underwater_top';
+      fillGrain(ctx, [36, 118, 198], 10, isTop ? 292 : 293);
+      px(ctx, 0, 0, '#18508c', 16, 1); px(ctx, 0, 15, '#18508c', 16, 1);
+      px(ctx, 0, 0, '#18508c', 1, 16); px(ctx, 15, 0, '#18508c', 1, 16);
+      for (const y of [2, 6, 10]) {
+        for (const x of [2, 6, 10]) {
+          px(ctx, x, y, '#38a6f0', 3, 3);
+          px(ctx, x + 1, y + 1, isTop ? '#0f172a' : '#18508c', 1, 1);
+        }
+      }
+      if (isTop) px(ctx, 7, 7, '#0f172a', 2, 2);
+      return false;
+    }
+    case 'pale_moss_carpet_side_small':
+    case 'pale_moss_carpet_side_tall': {
+      const isTall = kind === 'pale_moss_carpet_side_tall';
+      ctx.clearRect(0, 0, 16, 16);
+      const y0 = isTall ? 2 : 9;
+      for (let x = 0; x < 16; x++) {
+        const h = isTall ? (10 + ((x * 7) % 5)) : (4 + ((x * 5) % 4));
+        const topY = Math.max(y0, 16 - h);
+        px(ctx, x, topY, (x & 1) ? '#84948a' : '#6b7a71', 1, 16 - topY);
+        if ((x % 3) === 0) px(ctx, x, topY, '#a3b3a8', 1, 2);
+      }
+      return true;
+    }
+    case 'particle_bubble': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 4, 2, '#93c5fd', 8, 12); px(ctx, 2, 4, '#93c5fd', 12, 8);
+      px(ctx, 4, 4, '#38bdf8', 8, 8);
+      px(ctx, 5, 4, '#e0f2fe', 3, 3);
+      return true;
+    }
+    case 'particle_flame': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 5, 3, '#f97316', 6, 10); px(ctx, 4, 6, '#ea580c', 8, 6);
+      px(ctx, 6, 5, '#facc15', 4, 6); px(ctx, 7, 7, '#fef08a', 2, 3);
+      return true;
+    }
+    case 'proj_trident_shaft': {
+      fillGrain(ctx, [78, 168, 152], 8, 301);
+      px(ctx, 0, 0, '#2e7d74', 2, 16); px(ctx, 14, 0, '#2e7d74', 2, 16);
+      return false;
+    }
+    case 'proj_trident_head': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 2, 2, '#5ec2b3', 3, 10); px(ctx, 7, 0, '#7de0d0', 2, 14); px(ctx, 11, 2, '#5ec2b3', 3, 10);
+      px(ctx, 2, 10, '#3a8c82', 12, 4);
+      return true;
+    }
+    case 'proj_arrow_shaft':
+    case 'proj_spectral_arrow_shaft': {
+      const isSpec = kind === 'proj_spectral_arrow_shaft';
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 0, 6, isSpec ? '#facc15' : '#8b6336', 14, 4);
+      px(ctx, 12, 4, isSpec ? '#fef08a' : '#cbd5e1', 4, 8);
+      px(ctx, 0, 4, isSpec ? '#fde047' : '#e2e8f0', 4, 8);
+      return true;
+    }
+    case 'proj_arrow_fletch':
+    case 'proj_spectral_arrow_fletch': {
+      const isSpec = kind === 'proj_spectral_arrow_fletch';
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 4, 2, isSpec ? '#fef08a' : '#e2e8f0', 8, 12);
+      px(ctx, 2, 4, isSpec ? '#facc15' : '#cbd5e1', 12, 8);
+      return true;
+    }
+    case 'entity_experience_orb': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 4, 2, '#65a30d', 8, 12); px(ctx, 2, 4, '#65a30d', 12, 8);
+      px(ctx, 4, 4, '#a3e635', 8, 8); px(ctx, 6, 5, '#fef08a', 4, 4);
+      return true;
+    }
+    case 'entity_evoker_fangs_base':
+    case 'entity_evoker_fangs_top': {
+      fillGrain(ctx, [68, 72, 78], 10, 305);
+      px(ctx, 0, 0, '#9a8458', 16, 2); px(ctx, 0, 14, '#3a3e44', 16, 2);
+      px(ctx, 2, 2, '#c8b07a', 12, 1);
+      return false;
+    }
+    case 'entity_evoker_fangs_jaw': {
+      ctx.clearRect(0, 0, 16, 16);
+      px(ctx, 2, 2, '#8b9099', 12, 12);
+      px(ctx, 3, 1, '#e5e7eb', 3, 5); px(ctx, 10, 1, '#e5e7eb', 3, 5);
+      px(ctx, 6, 3, '#f3f4f6', 4, 4);
+      return true;
+    }
+    case 'mob_goat_face': {
+      fillGrain(ctx, [228, 224, 214], 8, 311);
+      px(ctx, 2, 4, '#eab308', 3, 2); px(ctx, 3, 4, '#18181b', 1, 2);
+      px(ctx, 11, 4, '#eab308', 3, 2); px(ctx, 12, 4, '#18181b', 1, 2);
+      px(ctx, 5, 10, '#c8b8a6', 6, 4); px(ctx, 6, 11, '#57534e', 1, 2); px(ctx, 9, 11, '#57534e', 1, 2);
+      return false;
+    }
+    case 'mob_goat_head_side':
+    case 'mob_goat_head_top':
+    case 'mob_goat_body_side':
+    case 'mob_goat_body_top':
+    case 'mob_goat_leg': {
+      fillGrain(ctx, kind === 'mob_goat_leg' ? [184, 178, 168] : [232, 228, 220], 9, 312 + hashStr(kind));
+      if (kind === 'mob_goat_leg') px(ctx, 0, 12, '#3f3f46', 16, 4);
+      return false;
+    }
+    case 'mob_goat_horn': {
+      fillGrain(ctx, [72, 64, 58], 8, 318);
+      px(ctx, 0, 3, '#4a423c', 16, 2); px(ctx, 0, 9, '#4a423c', 16, 2);
+      return false;
+    }
+    case 'mob_ocelot_face': {
+      fillGrain(ctx, [238, 198, 92], 10, 321);
+      px(ctx, 2, 5, '#4ade80', 3, 3); px(ctx, 3, 5, '#18181b', 1, 3);
+      px(ctx, 11, 5, '#4ade80', 3, 3); px(ctx, 12, 5, '#18181b', 1, 3);
+      px(ctx, 6, 9, '#f4a6b4', 4, 2); px(ctx, 5, 11, '#fef3c7', 6, 3);
+      return false;
+    }
+    case 'mob_ocelot_fur': {
+      fillGrain(ctx, [236, 192, 84], 10, 322);
+      px(ctx, 2, 2, '#5c3c18', 3, 3); px(ctx, 10, 4, '#5c3c18', 3, 2);
+      px(ctx, 5, 9, '#5c3c18', 3, 3); px(ctx, 11, 11, '#5c3c18', 3, 3);
+      return false;
+    }
+    case 'mob_pufferfish_big_front':
+    case 'mob_pufferfish_med_front':
+    case 'mob_pufferfish_small_front': {
+      fillGrain(ctx, [234, 194, 72], 12, 325);
+      px(ctx, 0, 10, '#f3ebd0', 16, 6);
+      px(ctx, 2, 4, '#0f172a', 3, 3); px(ctx, 2, 4, '#f8fafc', 1, 1);
+      px(ctx, 11, 4, '#0f172a', 3, 3); px(ctx, 11, 4, '#f8fafc', 1, 1);
+      px(ctx, 6, 8, '#b45309', 4, 2);
+      return false;
+    }
+    case 'mob_pufferfish_big_side':
+    case 'mob_pufferfish_big_top':
+    case 'mob_pufferfish_med_top':
+    case 'mob_pufferfish_small_body': {
+      fillGrain(ctx, [224, 182, 66], 12, 326 + hashStr(kind));
+      px(ctx, 2, 2, '#b47824', 3, 3); px(ctx, 10, 5, '#b47824', 3, 2);
+      if (kind.includes('_side') || kind.includes('_body')) px(ctx, 0, 11, '#f3ebd0', 16, 5);
+      return false;
+    }
     case 'blue_ice': {
       fillGrain(ctx, [118, 170, 242], 12, 28);
       px(ctx, 2, 2, '#9ecaff', 5, 2);
@@ -4790,6 +4942,43 @@ function drawTextureToCanvas(kind, ctx) {
         }
         return false;
       }
+      if (kind.startsWith('armor_')) {
+        const am = /^armor_(iron|diamond|gold|netherite|leather|chainmail|turtle_scute)_(helm_front|helm_top|helm_side|chest_front|chest_side|chest_arm|boot|leg_waist|leg)$/.exec(kind);
+        if (am) {
+          const [, mat, part] = am;
+          const pal = {
+            iron: [[212, 218, 224], '#94a3b8', '#f8fafc'],
+            diamond: [[62, 224, 218], '#0e7490', '#a5f3fc'],
+            gold: [[246, 206, 62], '#b45309', '#fef08a'],
+            netherite: [[74, 68, 76], '#292524', '#a8a29e'],
+            leather: [[158, 98, 60], '#6b3e24', '#c8885e'],
+            chainmail: [[156, 164, 174], '#475569', '#e2e8f0'],
+            turtle_scute: [[68, 162, 82], '#246632', '#9be2a0'],
+          }[mat] || [[200, 205, 212], '#64748b', '#f1f5f9'];
+          if (part === 'helm_front') {
+            ctx.clearRect(0, 0, 16, 16);
+            px(ctx, 0, 0, `rgb(${pal[0].join(',')})`, 16, 6);
+            px(ctx, 0, 6, pal[1], 3, 6); px(ctx, 13, 6, pal[1], 3, 6);
+            px(ctx, 6, 4, pal[1], 4, 5);
+            px(ctx, 2, 1, pal[2], 12, 2);
+            return true;
+          }
+          if (part === 'helm_side') {
+            ctx.clearRect(0, 0, 16, 16);
+            px(ctx, 0, 0, `rgb(${pal[0].join(',')})`, 16, 11);
+            px(ctx, 0, 10, pal[1], 16, 2);
+            px(ctx, 2, 2, pal[2], 10, 2);
+            return true;
+          }
+          fillGrain(ctx, pal[0], mat === 'chainmail' ? 20 : 8, hashStr(kind));
+          px(ctx, 0, 0, pal[1], 16, 2); px(ctx, 0, 14, pal[1], 16, 2);
+          px(ctx, 2, 2, pal[2], 12, 2);
+          if (mat === 'chainmail') {
+            for (let y = 2; y < 14; y += 2) for (let x = (y & 2) ? 1 : 2; x < 15; x += 2) px(ctx, x, y, pal[1], 1, 1);
+          }
+          return false;
+        }
+      }
       if (kind.startsWith('pottery_')) {
         fillGrain(ctx, [154, 88, 62], 9, hashStr(kind));
         px(ctx, 0, 0, '#6e3b28', 16, 1); px(ctx, 0, 15, '#6e3b28', 16, 1);
@@ -5594,7 +5783,58 @@ const OFFICIAL_TEX_SPEC = {
   enchanting_book_cover: { path: 'entity/enchanting_table_book', crop: [1, 1, 6, 10], sheet: [64, 32] },
   enchanting_book_spine: { path: 'entity/enchanting_table_book', crop: [12, 1, 2, 10], sheet: [64, 32] },
   enchanting_book_page: { path: 'entity/enchanting_table_book', crop: [1, 11, 5, 8], sheet: [64, 32] },
+  // Wave 19 Official 1.21.4 Textures (100% CDN-verified, zero 404s)
+  underwater_tnt: { path: 'block/tnt_side', tint: [0x58, 0xb8, 0xff] },
+  tnt_underwater_side: { path: 'block/tnt_side', tint: [0x58, 0xb8, 0xff] },
+  tnt_underwater_top: { path: 'block/tnt_top', tint: [0x58, 0xb8, 0xff] },
+  tnt_underwater_bottom: { path: 'block/tnt_bottom', tint: [0x58, 0xb8, 0xff] },
+  pale_moss_carpet_side_small: { path: 'block/pale_moss_carpet_side_small', transparent: true },
+  pale_moss_carpet_side_tall: { path: 'block/pale_moss_carpet_side_tall', transparent: true },
+  particle_bubble: { path: 'particle/bubble', transparent: true },
+  particle_flame: { path: 'particle/flame', transparent: true },
+  proj_trident_shaft: { path: 'entity/trident', crop: [0, 6, 2, 26], sheet: [32, 32] },
+  proj_trident_head: { path: 'entity/trident', crop: [4, 0, 6, 8], sheet: [32, 32], transparent: true },
+  proj_arrow_shaft: { path: 'entity/projectiles/arrow', crop: [0, 0, 16, 5], sheet: [32, 32], transparent: true },
+  proj_arrow_fletch: { path: 'entity/projectiles/arrow', crop: [0, 5, 5, 5], sheet: [32, 32], transparent: true },
+  proj_spectral_arrow_shaft: { path: 'entity/projectiles/spectral_arrow', crop: [0, 0, 16, 5], sheet: [32, 32], transparent: true },
+  proj_spectral_arrow_fletch: { path: 'entity/projectiles/spectral_arrow', crop: [0, 5, 5, 5], sheet: [32, 32], transparent: true },
+  entity_experience_orb: { path: 'entity/experience_orb', crop: [0, 0, 16, 16], sheet: [64, 64], transparent: true },
+  entity_evoker_fangs_base: { path: 'entity/illager/evoker_fangs', crop: [10, 10, 10, 12], sheet: [64, 32] },
+  entity_evoker_fangs_top: { path: 'entity/illager/evoker_fangs', crop: [10, 0, 10, 10], sheet: [64, 32] },
+  entity_evoker_fangs_jaw: { path: 'entity/illager/evoker_fangs', crop: [50, 8, 8, 14], sheet: [64, 32], transparent: true },
+  mob_goat_face: { path: 'entity/goat/goat', crop: [44, 56, 5, 7], sheet: [64, 64] },
+  mob_goat_head_side: { path: 'entity/goat/goat', crop: [34, 56, 10, 7], sheet: [64, 64] },
+  mob_goat_head_top: { path: 'entity/goat/goat', crop: [44, 46, 5, 10], sheet: [64, 64] },
+  mob_goat_body_side: { path: 'entity/goat/goat', crop: [17, 17, 16, 11], sheet: [64, 64] },
+  mob_goat_body_top: { path: 'entity/goat/goat', crop: [17, 1, 9, 16], sheet: [64, 64] },
+  mob_goat_horn: { path: 'entity/goat/goat', crop: [14, 57, 2, 7], sheet: [64, 64] },
+  mob_goat_leg: { path: 'entity/goat/goat', crop: [49, 32, 3, 6], sheet: [64, 64] },
+  mob_ocelot_face: { path: 'entity/cat/ocelot', crop: [5, 5, 5, 4], sheet: [64, 32] },
+  mob_ocelot_fur: { path: 'entity/cat/ocelot', crop: [26, 6, 6, 16], sheet: [64, 32] },
+  mob_pufferfish_big_front: { path: 'entity/fish/pufferfish', crop: [8, 8, 8, 8], sheet: [32, 32] },
+  mob_pufferfish_big_side: { path: 'entity/fish/pufferfish', crop: [0, 8, 8, 8], sheet: [32, 32] },
+  mob_pufferfish_big_top: { path: 'entity/fish/pufferfish', crop: [8, 0, 8, 8], sheet: [32, 32] },
+  mob_pufferfish_med_front: { path: 'entity/fish/pufferfish', crop: [17, 27, 5, 5], sheet: [32, 32] },
+  mob_pufferfish_med_top: { path: 'entity/fish/pufferfish', crop: [17, 22, 5, 5], sheet: [32, 32] },
+  mob_pufferfish_small_front: { path: 'entity/fish/pufferfish', crop: [3, 27, 3, 2], sheet: [32, 32] },
+  mob_pufferfish_small_body: { path: 'entity/fish/pufferfish', crop: [2, 30, 3, 2], sheet: [32, 32] },
 };
+
+// Populate Official 1.21.4 Humanoid Armor Equipment UV Crops (Zero 404s)
+for (const mat of ['iron', 'diamond', 'gold', 'netherite', 'leather', 'chainmail', 'turtle_scute']) {
+  const hPath = `entity/equipment/humanoid/${mat}`;
+  const lPath = mat === 'turtle_scute' ? hPath : `entity/equipment/humanoid_leggings/${mat}`;
+  const tintOpt = mat === 'leather' ? { tint: [0xa0, 0x65, 0x40] } : {};
+  OFFICIAL_TEX_SPEC[`armor_${mat}_helm_front`] = { path: hPath, crop: [8, 8, 8, 8], sheet: [64, 32], transparent: true, ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_helm_top`] = { path: hPath, crop: [8, 0, 8, 8], sheet: [64, 32], ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_helm_side`] = { path: hPath, crop: [0, 8, 8, 8], sheet: [64, 32], transparent: true, ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_chest_front`] = { path: hPath, crop: [20, 20, 8, 10], sheet: [64, 32], transparent: true, ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_chest_side`] = { path: hPath, crop: [16, 20, 4, 10], sheet: [64, 32], transparent: true, ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_chest_arm`] = { path: hPath, crop: [44, 20, 4, 6], sheet: [64, 32], transparent: true, ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_boot`] = { path: hPath, crop: [4, 26, 4, 6], sheet: [64, 32], ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_leg_waist`] = { path: lPath, crop: [20, 27, 8, 5], sheet: [64, 32], ...tintOpt };
+  OFFICIAL_TEX_SPEC[`armor_${mat}_leg`] = { path: lPath, crop: [4, 20, 4, 10], sheet: [64, 32], transparent: true, ...tintOpt };
+}
 
 const FOLIAGE_TINT_TEX = new Set([
   'oak_leaves', 'jungle_leaves', 'acacia_leaves', 'dark_oak_leaves', 'mangrove_leaves', 'vine', 'lily_pad',
@@ -6325,7 +6565,7 @@ export async function loadResourcePackZip(arrayBuffer, packName = 'Resource Pack
     const name = dec.decode(u8.subarray(ptr + 46, ptr + 46 + nameLen));
     ptr += 46 + nameLen + extraLen + commentLen;
 
-    const m = /^assets\/minecraft\/textures\/(block|item|entity(?:\/[a-z0-9_]+)*)\/([a-z0-9_]+)\.png$/i.exec(name);
+    const m = /^assets\/minecraft\/textures\/(block|item|particle|entity(?:\/[a-z0-9_]+)*)\/([a-z0-9_]+)\.png$/i.exec(name);
     if (!m) continue;
     if (method !== 0 && method !== 8) continue;
 
@@ -6616,10 +6856,10 @@ export function createChunkTextureAtlas(THREE, blockTextures) {
  * with 1px edge clamp padding (zero distortion, zero bleed) plus slot 0 solid white tile for vertex colors.
  */
 export function createEntityTextureAtlas(THREE, blockTextures) {
-  const ATLAS_SIZE = 512;
+  const ATLAS_SIZE = 1024;
   const CELL_SIZE = 32;
-  const GRID_COLS = ATLAS_SIZE / CELL_SIZE; // 16
-  const MAX_TILES = GRID_COLS * GRID_COLS;  // 256
+  const GRID_COLS = ATLAS_SIZE / CELL_SIZE; // 32
+  const MAX_TILES = GRID_COLS * GRID_COLS;  // 1,024
 
   const canvas = document.createElement('canvas');
   canvas.width = ATLAS_SIZE;

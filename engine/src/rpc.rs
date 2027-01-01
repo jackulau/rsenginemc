@@ -724,6 +724,137 @@ impl RpcState {
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
+            "timeline_launch_lingering" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let action = params.get("action").and_then(Json::as_str).unwrap_or("throw");
+                let kind = params.get("kind").and_then(Json::as_str).unwrap_or("lingering_potion");
+                let pos = vec3_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let vel = params
+                    .get("vel")
+                    .map(vec3_from_json)
+                    .transpose()?
+                    .unwrap_or([0.0, -0.3, 0.0]);
+                let potion = params.get("potion").and_then(Json::as_str).unwrap_or("poison");
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (eid, harvested, rad_after) = tl.sim.launch_lingering(action, kind, pos, vel, potion)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("entity_id", match eid { Some(id) => Json::Num(id as f64), None => Json::Null });
+                o.insert("harvested_item", match harvested { Some(s) => Json::Str(s), None => Json::Null });
+                o.insert("cloud_radius_after", match rad_after { Some(r) => Json::Num(r), None => Json::Null });
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_interact_cauldron" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let action = params.get("action").and_then(Json::as_str).ok_or("missing 'action'")?;
+                let potion = params.get("potion").and_then(Json::as_str);
+                let arrow_count = params.get("arrow_count").and_then(Json::as_u64).unwrap_or(16).clamp(1, 64) as u8;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (allowed, ckind, level, pot_out, evap, ret_item, ret_cnt, ss) =
+                    tl.sim.interact_cauldron(pos, action, potion, arrow_count)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("allowed_in_version", Json::Bool(allowed));
+                o.insert("cauldron_kind", Json::Str(ckind));
+                o.insert("level", Json::Num(level as f64));
+                o.insert("potion", match pot_out { Some(p) => Json::Str(p), None => Json::Null });
+                o.insert("evaporated", Json::Bool(evap));
+                o.insert("returned_item", match ret_item { Some(s) => Json::Str(s), None => Json::Null });
+                o.insert("returned_count", Json::Num(ret_cnt as f64));
+                o.insert("comparator_signal", Json::Num(ss as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_harvest_beehive" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let tool = params.get("tool").and_then(Json::as_str).unwrap_or("shears");
+                let source = params.get("source").and_then(Json::as_str).unwrap_or("player");
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (pacified, cpos, lvl_after, h_item, h_cnt, angered) = tl.sim.harvest_beehive(pos, tool, source)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("pacified", Json::Bool(pacified));
+                o.insert("campfire_pos", match cpos { Some(p) => pos_to_json(p), None => Json::Null });
+                o.insert("honey_level_after", Json::Num(lvl_after as f64));
+                o.insert("harvested_item", Json::Str(h_item));
+                o.insert("harvested_count", Json::Num(h_cnt as f64));
+                o.insert("angered_bees", Json::Num(angered as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_interact_bookshelf" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let slot = params.get("slot").and_then(Json::as_u64).map(|v| v.min(5) as u8);
+                let book = params.get("book").and_then(Json::as_str);
+                let l_act = params.get("lectern_action").and_then(Json::as_str);
+                let page = params.get("page").and_then(Json::as_u64).map(|v| v.min(65535) as u16);
+                let total_pages = params.get("total_pages").and_then(Json::as_u64).map(|v| v.min(65535) as u16);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (bkind, act, sl, last_sl, pg, tp, item, ss, pulsed) =
+                    tl.sim.interact_bookshelf(pos, slot, book, l_act, page, total_pages)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("block_kind", Json::Str(bkind));
+                o.insert("action", Json::Str(act));
+                o.insert("slot", match sl { Some(v) => Json::Num(v as f64), None => Json::Null });
+                o.insert("last_interacted_slot", match last_sl { Some(v) => Json::Num(v as f64), None => Json::Null });
+                o.insert("page", match pg { Some(v) => Json::Num(v as f64), None => Json::Null });
+                o.insert("total_pages", match tp { Some(v) => Json::Num(v as f64), None => Json::Null });
+                o.insert("item", match item { Some(s) => Json::Str(s), None => Json::Null });
+                o.insert("comparator_signal", Json::Num(ss as f64));
+                o.insert("pulsed_2gt", Json::Bool(pulsed));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_trigger_mob_combat" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let action = params.get("action").and_then(Json::as_str).ok_or("missing 'action'")?;
+                let target_pos = match params.get("target_pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(vec3_from_json(v)?),
+                    _ => None,
+                };
+                let spell = params.get("spell").and_then(Json::as_str);
+                let det_stun = params.get("deterministic_stun").and_then(Json::as_bool).unwrap_or(true);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (spawned_ids, stun_ticks, roar_ticks, offhand) =
+                    tl.sim.trigger_mob_combat(eid, action, target_pos, spell, det_stun)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("spawned_ids", Json::Arr(spawned_ids.into_iter().map(|id| Json::Num(id as f64)).collect()));
+                o.insert("stun_ticks", Json::Num(stun_ticks as f64));
+                o.insert("roar_ticks", Json::Num(roar_ticks as f64));
+                o.insert("offhand_item", match offhand { Some(s) => Json::Str(s), None => Json::Null });
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
             "timeline_campfire_add_item" => (|| -> Result<Json, String> {
                 let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
                 let pos = pos_from_json(params.get("pos").ok_or("missing 'pos'")?)?;

@@ -371,6 +371,440 @@ class TimelineSession:
     def compost_item(self, pos: Sequence[int], item: str) -> Dict[str, Any]:
         return self._engine.timeline_compost_item(self._tid(), pos, item)
 
+    # --- Wave 15-18 TimelineSession parity helpers ---
+
+    def strike_lightning(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_strike_lightning(self._tid(), pos)
+
+    def give_allay_item(self, entity_id: int, item: Optional[str] = None) -> Dict[str, Any]:
+        return self._engine.timeline_give_allay_item(self._tid(), entity_id, item=item)
+
+    def detonate_creeper(self, entity_id: int) -> Dict[str, Any]:
+        return self._engine.timeline_detonate_creeper(self._tid(), entity_id)
+
+    def interact_redstone_ore(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_interact_redstone_ore(self._tid(), pos)
+
+    def interact_bed(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_interact_bed(self._tid(), pos)
+
+    def interact_respawn_anchor(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_interact_respawn_anchor(self._tid(), pos)
+
+    def interact_dragon_egg(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_interact_dragon_egg(self._tid(), pos)
+
+    def set_boat_input(self, entity_id: int, thrust: Sequence[float]) -> Dict[str, Any]:
+        return self._engine.timeline_set_boat_input(self._tid(), entity_id, thrust)
+
+    def interact_vault(
+        self,
+        pos: Sequence[int],
+        player: str = "steve",
+        key_item: str = "trial_key",
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_interact_vault(self._tid(), pos, player=player, key_item=key_item)
+
+    def cure_villager(self, entity_id: int, fast_ticks: Optional[int] = None) -> Dict[str, Any]:
+        return self._engine.timeline_cure_villager(self._tid(), entity_id, fast_ticks=fast_ticks)
+
+    def apply_ominous_bottle(self, amplifier: int = 0) -> Dict[str, Any]:
+        return self._engine.timeline_apply_ominous_bottle(self._tid(), amplifier=amplifier)
+
+    def ring_bell(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_ring_bell(self._tid(), pos)
+
+    def reel_fishing_bobber(self, entity_id: int) -> Dict[str, Any]:
+        return self._engine.timeline_reel_fishing_bobber(self._tid(), entity_id)
+
+    def damage_mob(self, entity_id: int, amount: float = 1.0) -> Dict[str, Any]:
+        return self._engine.timeline_damage_mob(self._tid(), entity_id, amount=amount)
+
+    def ignite_block(self, pos: Sequence[int], item: str = "flint_and_steel") -> Dict[str, Any]:
+        return self._engine.timeline_ignite_block(self._tid(), pos, item=item)
+
+    def repair_iron_golem(self, entity_id: int) -> Dict[str, Any]:
+        return self._engine.timeline_repair_iron_golem(self._tid(), entity_id)
+
+    def equip_mob(
+        self,
+        entity_id: int,
+        item: str,
+        frost_walker_level: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_equip_mob(
+            self._tid(), entity_id, item, frost_walker_level=frost_walker_level
+        )
+
+    def set_mob_immunity(self, entity_id: int, immune_to_zombification: bool = True) -> Dict[str, Any]:
+        return self._engine.timeline_set_mob_immunity(
+            self._tid(), entity_id, immune_to_zombification=immune_to_zombification
+        )
+
+    def throw_potion(
+        self,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        potion: str = "water",
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_throw_potion(self._tid(), pos, vel, potion=potion)
+
+    def campfire_add_item(self, pos: Sequence[int], item: str) -> Dict[str, Any]:
+        return self._engine.timeline_campfire_add_item(self._tid(), pos, item)
+
+    def extinguish_campfire(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_extinguish_campfire(self._tid(), pos)
+
+    def insert_ender_eye(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_insert_ender_eye(self._tid(), pos)
+
+    def break_tripwire(self, pos: Sequence[int], with_shears: bool = False) -> Dict[str, Any]:
+        return self._engine.timeline_break_tripwire(self._tid(), pos, with_shears=with_shears)
+
+    def villager_trade(
+        self,
+        entity_id: int,
+        base_price: int = 32,
+        price_multiplier: float = 0.2,
+        execute: bool = True,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_villager_trade(
+            self._tid(),
+            entity_id,
+            base_price=base_price,
+            price_multiplier=price_multiplier,
+            execute=execute,
+        )
+
+    def set_spawner_mob(
+        self,
+        pos: Sequence[int],
+        mob: str,
+        delay: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_set_spawner_mob(self._tid(), pos, mob, delay=delay)
+
+    def scrape_copper(self, pos: Sequence[int]) -> Dict[str, Any]:
+        return self._engine.timeline_scrape_copper(self._tid(), pos)
+
+    def brush_armadillo(self, entity_id: int, brush_durability: int = 64) -> Dict[str, Any]:
+        return self._engine.timeline_brush_armadillo(
+            self._tid(), entity_id, brush_durability=brush_durability
+        )
+
+    def reflect_fireball(
+        self,
+        entity_id: int,
+        dir: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_reflect_fireball(self._tid(), entity_id, dir=dir)
+
+    def interact_piglin_trigger(
+        self,
+        pos: Sequence[int],
+        action: str = "open_container",
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_interact_piglin_trigger(self._tid(), pos, action=action)
+
+    # --- Wave 19 TimelineSession RPC helpers ---
+
+    def launch_lingering(
+        self,
+        action: str = "throw",
+        kind: str = "lingering_potion",
+        pos: Sequence[float] = (0.5, 1.0, 0.5),
+        vel: Optional[Sequence[float]] = None,
+        potion: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_launch_lingering(
+            self._tid(), action=action, kind=kind, pos=pos, vel=vel, potion=potion
+        )
+
+    def interact_cauldron(
+        self,
+        pos: Sequence[int],
+        action: str = "fill",
+        potion: Optional[str] = None,
+        arrow_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_interact_cauldron(
+            self._tid(), pos=pos, action=action, potion=potion, arrow_count=arrow_count
+        )
+
+    def harvest_beehive(
+        self,
+        pos: Sequence[int],
+        tool: str = "shears",
+        source: str = "player",
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_harvest_beehive(
+            self._tid(), pos=pos, tool=tool, source=source
+        )
+
+    def interact_bookshelf(
+        self,
+        pos: Sequence[int],
+        slot: Optional[int] = None,
+        book: Optional[str] = None,
+        lectern_action: Optional[str] = None,
+        page: Optional[int] = None,
+        total_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_interact_bookshelf(
+            self._tid(),
+            pos=pos,
+            slot=slot,
+            book=book,
+            lectern_action=lectern_action,
+            page=page,
+            total_pages=total_pages,
+        )
+
+    def trigger_mob_combat(
+        self,
+        entity_id: int,
+        action: str = "attack",
+        target_pos: Optional[Sequence[float]] = None,
+        spell: Optional[str] = None,
+        deterministic_stun: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_trigger_mob_combat(
+            self._tid(),
+            entity_id=entity_id,
+            action=action,
+            target_pos=target_pos,
+            spell=spell,
+            deterministic_stun=deterministic_stun,
+        )
+
+    def run_until(
+        self,
+        condition: Any,
+        max_ticks: int = 200,
+        include_subticks: bool = True,
+    ) -> Dict[str, Any]:
+        """Step this open timeline 1 GT at a time until `condition` matches or `max_ticks` elapses."""
+        is_fn = callable(condition)
+        if not is_fn and not isinstance(condition, dict):
+            raise TypeError(
+                f"run_until 'condition' must be a callable or declarative condition dict; got {type(condition).__name__}"
+            )
+        tid = self._tid()
+        max_t = max(0, int(max_ticks))
+        st0 = self._engine.timeline_state(tid)
+        block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for b in st0.get("blocks") or []:
+            bp = b.get("pos")
+            if bp and len(bp) >= 3:
+                block_map[(int(bp[0]), int(bp[1]), int(bp[2]))] = dict(b)
+        initial_block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {
+            k: dict(v) for k, v in block_map.items()
+        }
+
+        def _index_invs(inv_list: Any) -> Dict[Tuple[int, int, int], Dict[str, Any]]:
+            out_i: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+            for iv in inv_list or []:
+                if isinstance(iv, dict) and iv.get("pos") and len(iv["pos"]) >= 3:
+                    ip = iv["pos"]
+                    out_i[(int(ip[0]), int(ip[1]), int(ip[2]))] = iv
+            return out_i
+
+        start_gt = int(st0.get("gt", 0))
+        cur_gt = start_gt
+        cur_outputs: Dict[str, Any] = dict(st0.get("outputs") or {})
+        cur_invs_list: List[Dict[str, Any]] = list(st0.get("inventories") or [])
+        inv_map = _index_invs(cur_invs_list)
+        cur_entities: List[Dict[str, Any]] = list(st0.get("entities") or [])
+        cur_quiescent = bool(st0.get("quiescent", False))
+        cur_burnout = int(st0.get("burnout_count", 0))
+        cur_items_lost = int(st0.get("items_lost", 0))
+        last_changed: List[Dict[str, Any]] = []
+        last_removed: List[List[int]] = []
+
+        def _make_snapshot() -> Dict[str, Any]:
+            return {
+                "gt": cur_gt,
+                "outputs": dict(cur_outputs),
+                "blocks": block_map,
+                "block_list": list(block_map.values()),
+                "initial_blocks": initial_block_map,
+                "inventories": inv_map,
+                "inventory_list": list(cur_invs_list),
+                "entities": list(cur_entities),
+                "entity_count": len(cur_entities),
+                "changed_blocks": list(last_changed),
+                "removed_positions": list(last_removed),
+                "quiescent": cur_quiescent,
+                "burnout_count": cur_burnout,
+                "items_lost": cur_items_lost,
+            }
+
+        def _check() -> Tuple[bool, Dict[str, Any]]:
+            snap = _make_snapshot()
+            if is_fn:
+                ok = bool(condition(snap))
+                return ok, {"type": "callable", "gt": cur_gt, "matched": ok}
+            return _eval_declarative_condition(condition, snap)
+
+        steps_taken = 0
+        matched, matched_detail = _check()
+        if not matched:
+            for step_i in range(1, max_t + 1):
+                delta = self._engine.timeline_step_delta(tid, 1)
+                steps_taken = step_i
+                last_removed = list(delta.get("removed_positions") or [])
+                last_changed = list(delta.get("changed_blocks") or [])
+                for rpos in last_removed:
+                    if rpos and len(rpos) >= 3:
+                        block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+                for cb in last_changed:
+                    cp = cb.get("pos")
+                    if cp and len(cp) >= 3:
+                        block_map[(int(cp[0]), int(cp[1]), int(cp[2]))] = dict(cb)
+                cur_gt = int(delta.get("gt", start_gt + step_i))
+                cur_outputs = dict(delta.get("outputs") or {})
+                if "inventories" in delta:
+                    cur_invs_list = list(delta.get("inventories") or [])
+                    inv_map = _index_invs(cur_invs_list)
+                if "entities" in delta:
+                    cur_entities = list(delta.get("entities") or [])
+                cur_quiescent = bool(delta.get("quiescent", False))
+                cur_burnout = int(delta.get("burnout_count", 0))
+                cur_items_lost = int(delta.get("items_lost", 0))
+                matched, matched_detail = _check()
+                if matched:
+                    break
+
+        subticks: List[Dict[str, Any]] = []
+        if matched and include_subticks:
+            sub_rep = self._engine.timeline_subticks(tid, cur_gt)
+            subticks = list(sub_rep.get("events") or [])
+
+        reason = (
+            f"Condition matched at GT {cur_gt}"
+            if matched
+            else f"Condition not met within max_ticks={max_t}"
+        )
+        return {
+            "matched": matched,
+            "trigger_gt": cur_gt if matched else None,
+            "ticks_run": steps_taken,
+            "max_ticks": max_t,
+            "reason": reason,
+            "outputs": dict(cur_outputs),
+            "matched_detail": matched_detail,
+            "subticks": subticks,
+            "entity_count": len(cur_entities),
+        }
+
+    def waveform(
+        self,
+        ticks: int = 20,
+        ports: Optional[Sequence[str]] = None,
+        probes: Optional[Dict[str, Sequence[int]]] = None,
+        include_subticks: bool = True,
+    ) -> Dict[str, Any]:
+        """Record a multi-channel digital/analog waveform across `ticks` GT on this open timeline."""
+        tid = self._tid()
+        total_t = max(0, int(ticks))
+        c_dict = _coerce_circuit(self._circuit)
+        st0 = self._engine.timeline_state(tid)
+        gt_start = int(st0.get("gt", 0))
+
+        block_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        for b in st0.get("blocks") or []:
+            bp = b.get("pos")
+            if bp and len(bp) >= 3:
+                block_map[(int(bp[0]), int(bp[1]), int(bp[2]))] = dict(b)
+
+        in_ports: Dict[str, Tuple[int, int, int]] = {}
+        out_ports: Dict[str, Tuple[int, int, int]] = {}
+        analog_channels: List[str] = []
+        for p in c_dict.get("inputs") or []:
+            if isinstance(p, dict) and p.get("name") and p.get("pos") and len(p["pos"]) >= 3:
+                pname = str(p["name"])
+                in_ports[pname] = (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+                if str(p.get("kind") or "") == "analog" and pname not in analog_channels:
+                    analog_channels.append(pname)
+        for p in c_dict.get("outputs") or []:
+            if isinstance(p, dict) and p.get("name") and p.get("pos") and len(p["pos"]) >= 3:
+                pname = str(p["name"])
+                out_ports[pname] = (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+                if str(p.get("kind") or "") == "analog" and pname not in analog_channels:
+                    analog_channels.append(pname)
+
+        probe_coords: Dict[str, Tuple[int, int, int]] = {}
+        if isinstance(probes, dict):
+            for k, v in probes.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 3:
+                    probe_coords[str(k)] = (int(v[0]), int(v[1]), int(v[2]))
+
+        allowed = {str(p) for p in ports} if ports is not None else None
+        channel_order: List[str] = []
+        for nm in list(in_ports.keys()) + list(out_ports.keys()) + list(probe_coords.keys()):
+            if nm not in channel_order and (allowed is None or nm in allowed):
+                channel_order.append(nm)
+        for nm in (st0.get("outputs") or {}).keys():
+            if nm not in channel_order and (allowed is None or nm in allowed):
+                channel_order.append(str(nm))
+
+        channels: Dict[str, List[int]] = {ch: [] for ch in channel_order}
+        transitions: List[Dict[str, Any]] = []
+        subtick_phases: Dict[int, Dict[int, int]] = {}
+
+        def _sample_row(gt_val: int, outs_map: Dict[str, Any]) -> None:
+            for ch in channel_order:
+                if ch in outs_map:
+                    v = int(outs_map[ch])
+                elif ch in probe_coords:
+                    v = _client_sample_block_signal(block_map.get(probe_coords[ch]))
+                elif ch in in_ports:
+                    v = _client_sample_block_signal(block_map.get(in_ports[ch]))
+                elif ch in out_ports:
+                    v = _client_sample_block_signal(block_map.get(out_ports[ch]))
+                else:
+                    v = 0
+                if v > 1 and ch not in analog_channels:
+                    analog_channels.append(ch)
+                prev = channels[ch][-1] if channels[ch] else None
+                channels[ch].append(v)
+                if prev is not None and v != prev:
+                    transitions.append({"gt": gt_val, "channel": ch, "from": prev, "to": v})
+
+        _sample_row(gt_start, dict(st0.get("outputs") or {}))
+        cur_gt = gt_start
+        for step_i in range(1, total_t + 1):
+            delta = self._engine.timeline_step_delta(tid, 1)
+            for rpos in delta.get("removed_positions") or []:
+                if rpos and len(rpos) >= 3:
+                    block_map.pop((int(rpos[0]), int(rpos[1]), int(rpos[2])), None)
+            for cb in delta.get("changed_blocks") or []:
+                cp = cb.get("pos")
+                if cp and len(cp) >= 3:
+                    block_map[(int(cp[0]), int(cp[1]), int(cp[2]))] = dict(cb)
+            cur_gt = int(delta.get("gt", gt_start + step_i))
+            _sample_row(cur_gt, dict(delta.get("outputs") or {}))
+            if include_subticks:
+                st_rep = self._engine.timeline_subticks(tid, cur_gt)
+                pmap: Dict[int, int] = {}
+                for ev in st_rep.get("events") or []:
+                    if isinstance(ev, dict):
+                        ph = int(ev.get("phase", 0))
+                        pmap[ph] = pmap.get(ph, 0) + 1
+                if pmap:
+                    subtick_phases[cur_gt] = pmap
+
+        return {
+            "circuit": str(c_dict.get("name") or "circuit"),
+            "timeline_id": tid,
+            "ticks": total_t,
+            "gt_range": [gt_start, cur_gt],
+            "channels": channels,
+            "analog_channels": analog_channels,
+            "transitions": transitions,
+            "subtick_phases": subtick_phases,
+        }
+
 
 class JitSession:
     """Context manager wrapping a compiled signal-graph JIT handle (`jit_compile` / `jit_close`)."""
@@ -446,6 +880,85 @@ class JitSession:
 
     def bench_active(self, ticks: int = 200000) -> Dict[str, Any]:
         return self._engine.jit_bench_active(self._jid(), ticks=int(ticks))
+
+    def run_vectors(
+        self,
+        vectors: Sequence[Dict[str, Any]],
+        settle_ticks: int = 24,
+    ) -> Dict[str, Any]:
+        """Batch truth-table / stimulus-vector helper stepping the compiled JIT across `vectors`.
+
+        Each item in `vectors` may be:
+          - `{"A": 1, "B": 0}` (input mapping directly), OR
+          - `{"inputs": {"A": 1, "B": 0}, "expected": {"Y": 1}}` (with optional expected outputs).
+        """
+        jid = self._jid()
+        settle = max(1, int(settle_ticks))
+        rows: List[Dict[str, Any]] = []
+        passed_cnt = 0
+        failed_cnt = 0
+
+        for idx, raw_vec in enumerate(vectors):
+            if not isinstance(raw_vec, dict):
+                raise TypeError(f"Vector at index {idx} must be a dict, got {type(raw_vec).__name__}")
+            if isinstance(raw_vec.get("inputs"), dict):
+                in_map = {str(k): int(v) for k, v in raw_vec["inputs"].items()}
+                expected = raw_vec.get("expected") if isinstance(raw_vec.get("expected"), dict) else (
+                    raw_vec.get("expected_outputs") if isinstance(raw_vec.get("expected_outputs"), dict) else None
+                )
+            else:
+                expected = raw_vec.get("expected") if isinstance(raw_vec.get("expected"), dict) else (
+                    raw_vec.get("expected_outputs") if isinstance(raw_vec.get("expected_outputs"), dict) else None
+                )
+                in_map = {
+                    str(k): int(v)
+                    for k, v in raw_vec.items()
+                    if k not in ("expected", "expected_outputs", "name", "label")
+                }
+
+            step_res = self._engine.jit_step(jid, ticks=settle, inputs=in_map)
+            outputs = {str(k): int(v) for k, v in (step_res.get("outputs") or {}).items()}
+            mismatches: List[Dict[str, Any]] = []
+            if expected is not None:
+                for ek, ev in expected.items():
+                    ek_s = str(ek)
+                    exp_i = int(ev)
+                    act_i = outputs.get(ek_s)
+                    if act_i is None:
+                        mismatches.append({"port": ek_s, "expected": exp_i, "actual": None})
+                    elif exp_i in (0, 1) and act_i in (0, 15) and exp_i == (1 if act_i > 0 else 0):
+                        # Accept digital 1 <-> SS 15 equivalence when binary expected value is provided
+                        pass
+                    elif act_i != exp_i:
+                        mismatches.append({"port": ek_s, "expected": exp_i, "actual": act_i})
+
+            row_ok = len(mismatches) == 0
+            if row_ok:
+                passed_cnt += 1
+            else:
+                failed_cnt += 1
+            row: Dict[str, Any] = {
+                "index": idx,
+                "inputs": in_map,
+                "outputs": outputs,
+                "passed": row_ok,
+                "mismatches": mismatches,
+            }
+            if expected is not None:
+                row["expected"] = {str(k): int(v) for k, v in expected.items()}
+            if "name" in raw_vec:
+                row["name"] = str(raw_vec["name"])
+            rows.append(row)
+
+        return {
+            "jit_id": jid,
+            "settle_ticks": settle,
+            "total": len(rows),
+            "passed_count": passed_cnt,
+            "failed_count": failed_cnt,
+            "all_passed": failed_cnt == 0,
+            "results": rows,
+        }
 
 
 class RedstoneEngine:
@@ -1525,6 +2038,118 @@ class RedstoneEngine:
                 "item": str(item),
             },
         )
+
+    # --- Wave 19 Timeline RPCs ---
+
+    def timeline_launch_lingering(
+        self,
+        timeline_id: int,
+        action: str = "throw",
+        kind: str = "lingering_potion",
+        pos: Sequence[float] = (0.5, 1.0, 0.5),
+        vel: Optional[Sequence[float]] = None,
+        potion: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Launch a Lingering Potion, Dragon Fireball, or spawn an AreaEffectCloud on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "action": str(action),
+            "kind": str(kind),
+            "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
+        }
+        if vel is not None:
+            params["vel"] = [float(vel[0]), float(vel[1]), float(vel[2])]
+        if potion is not None:
+            params["potion"] = str(potion)
+        return self.call("timeline_launch_lingering", params)
+
+    def timeline_interact_cauldron(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        action: str = "fill",
+        potion: Optional[str] = None,
+        arrow_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fill, dip tipped arrows, or drain a Potion/Water/Lava Cauldron at `pos` on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+            "action": str(action),
+        }
+        if potion is not None:
+            params["potion"] = str(potion)
+        if arrow_count is not None:
+            params["arrow_count"] = int(arrow_count)
+        return self.call("timeline_interact_cauldron", params)
+
+    def timeline_harvest_beehive(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        tool: str = "shears",
+        source: str = "player",
+    ) -> Dict[str, Any]:
+        """Harvest honey/honeycomb from a Beehive/Bee Nest at `pos` (`tool`: shears/glass_bottle, `source`: player/dispenser)."""
+        return self.call(
+            "timeline_harvest_beehive",
+            {
+                "timeline_id": int(timeline_id),
+                "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "tool": str(tool),
+                "source": str(source),
+            },
+        )
+
+    def timeline_interact_bookshelf(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        slot: Optional[int] = None,
+        book: Optional[str] = None,
+        lectern_action: Optional[str] = None,
+        page: Optional[int] = None,
+        total_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Insert/remove a book in a Chiseled Bookshelf slot or flip/place/take a Lectern book at `pos`."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+        }
+        if slot is not None:
+            params["slot"] = int(slot)
+        if book is not None:
+            params["book"] = str(book)
+        if lectern_action is not None:
+            params["lectern_action"] = str(lectern_action)
+        if page is not None:
+            params["page"] = int(page)
+        if total_pages is not None:
+            params["total_pages"] = int(total_pages)
+        return self.call("timeline_interact_bookshelf", params)
+
+    def timeline_trigger_mob_combat(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        action: str = "attack",
+        target_pos: Optional[Sequence[float]] = None,
+        spell: Optional[str] = None,
+        deterministic_stun: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Trigger Wave 19 mob combat mechanics (Evoker spells, Ravager shield-stun/roar, Goat ram, Creeper swell, etc.)."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+            "action": str(action),
+        }
+        if target_pos is not None:
+            params["target_pos"] = [float(target_pos[0]), float(target_pos[1]), float(target_pos[2])]
+        if spell is not None:
+            params["spell"] = str(spell)
+        if deterministic_stun is not None:
+            params["deterministic_stun"] = bool(deterministic_stun)
+        return self.call("timeline_trigger_mob_combat", params)
 
     def open_timeline(
         self,

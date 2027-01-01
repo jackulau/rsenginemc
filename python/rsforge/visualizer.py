@@ -2938,6 +2938,216 @@ def render_waveform_svg(
     return "\n".join(parts)
 
 
+def render_waveform_diff_svg(
+    expected: Any,
+    actual: Any,
+    tol_gt: int = 0,
+    *,
+    width: int = 820,
+    row_height: int = 34,
+    title: Optional[str] = None,
+) -> str:
+    """Render a flat-CAD dark-theme SVG comparing expected (dashed cyan) vs actual (solid green) waveforms.
+
+    Shades mismatch columns beyond `tol_gt` in crimson, includes a PASS/FAIL summary strip,
+    and uses zero emojis and pure stdlib.
+    """
+    from .dsl import _coerce_waveform_channels, diff_waveforms
+
+    tol = max(0, int(tol_gt))
+    diff_rep = diff_waveforms(expected, actual, tolerance_gt=tol)
+    exp_chs, exp_t0 = _coerce_waveform_channels(expected)
+    act_chs, act_t0 = _coerce_waveform_channels(actual)
+    gt_start = min(exp_t0, act_t0)
+
+    ch_names: List[str] = list(diff_rep.get("channels_compared") or [])
+    for ch in list(exp_chs.keys()) + list(act_chs.keys()):
+        if ch not in ch_names:
+            ch_names.append(ch)
+
+    mismatch_by_ch: Dict[str, Set[int]] = {ch: set() for ch in ch_names}
+    for mm in diff_rep.get("mismatches") or []:
+        ch_m = str(mm.get("channel") or "")
+        gt_m = int(mm.get("gt", 0))
+        mismatch_by_ch.setdefault(ch_m, set()).add(gt_m)
+
+    sample_count = max(
+        [len(exp_chs.get(ch) or []) for ch in ch_names]
+        + [len(act_chs.get(ch) or []) for ch in ch_names]
+        + [1]
+    )
+    analog_set: Set[str] = set()
+    for ch in ch_names:
+        if any(int(v) > 1 for v in (exp_chs.get(ch) or [])) or any(int(v) > 1 for v in (act_chs.get(ch) or [])):
+            analog_set.add(ch)
+
+    w = max(380, int(width))
+    rh = max(24, int(row_height))
+    longest_lbl = max((len(str(n)) for n in ch_names), default=6)
+    pad_l = float(max(122, min(195, longest_lbl * 7 + 52)))
+    pad_r = 18.0
+    header_h = 34.0
+    strip_h = 22.0
+    axis_h = 18.0
+    footer_h = 24.0
+    plot_w = max(120.0, w - pad_l - pad_r)
+    rows_h = max(1, len(ch_names)) * rh
+    plot_top = header_h + strip_h + axis_h
+    total_h = int(math.ceil(plot_top + rows_h + footer_h))
+
+    def _x_at(idx: int) -> float:
+        return pad_l + (float(idx) / float(max(1, sample_count))) * plot_w
+
+    is_match = bool(diff_rep.get("match", False))
+    mm_cnt = int(diff_rep.get("mismatch_count", 0))
+    first_mm = diff_rep.get("first_mismatch")
+
+    grid_elems: List[str] = []
+    tick_step = 1 if sample_count <= 21 else (2 if sample_count <= 45 else (5 if sample_count <= 105 else 10))
+    for i in range(sample_count):
+        x = _x_at(i)
+        is_major = (i % tick_step) == 0 or i == sample_count - 1
+        cls = "gm" if is_major else "gn"
+        grid_elems.append(
+            f'<line class="{cls}" x1="{_fmt_num(x)}" y1="{_fmt_num(header_h + strip_h + axis_h)}" '
+            f'x2="{_fmt_num(x)}" y2="{_fmt_num(plot_top + rows_h)}"/>'
+        )
+        if is_major:
+            grid_elems.append(
+                f'<text class="ax" x="{_fmt_num(x)}" y="{_fmt_num(header_h + strip_h + 13)}">{gt_start + i}</text>'
+            )
+
+    def _step_path(vals: Sequence[int], y_hi: float, y_lo: float, is_analog: bool) -> str:
+        if not vals:
+            return ""
+        def _vy(v: int) -> float:
+            if is_analog:
+                frac = max(0.0, min(1.0, float(v) / 15.0))
+                return y_lo - frac * (y_lo - y_hi)
+            return y_hi if v > 0 else y_lo
+        cmds: List[str] = []
+        for idx_v, v in enumerate(vals):
+            xc = _x_at(idx_v)
+            xn = _x_at(idx_v + 1)
+            yc = _vy(int(v))
+            if idx_v == 0:
+                cmds.append(f"M{_fmt_num(xc)} {_fmt_num(yc)}H{_fmt_num(xn)}")
+            else:
+                if yc != _vy(int(vals[idx_v - 1])):
+                    cmds.append(f"V{_fmt_num(yc)}")
+                cmds.append(f"H{_fmt_num(xn)}")
+        return "".join(cmds)
+
+    lane_elems: List[str] = []
+    for r_idx, ch in enumerate(ch_names):
+        y0 = plot_top + r_idx * rh
+        y_hi = y0 + 6.0
+        y_lo = y0 + rh - 6.0
+        e_vals = [int(v) for v in (exp_chs.get(ch) or [])]
+        a_vals = [int(v) for v in (act_chs.get(ch) or [])]
+        is_analog = ch in analog_set
+        ch_mms = mismatch_by_ch.get(ch, set())
+        ch_ok = len(ch_mms) == 0
+
+        if r_idx % 2 == 1:
+            lane_elems.append(f'<rect class="band" x="0" y="{_fmt_num(y0)}" width="{w}" height="{rh}"/>')
+        lane_elems.append(f'<line class="sep" x1="0" y1="{_fmt_num(y0 + rh)}" x2="{w}" y2="{_fmt_num(y0 + rh)}"/>')
+
+        # Shaded crimson mismatch columns
+        for i in range(sample_count):
+            if (gt_start + i) in ch_mms:
+                xc = _x_at(i)
+                xn = _x_at(i + 1)
+                lane_elems.append(
+                    f'<rect class="mm-col" x="{_fmt_num(xc)}" y="{_fmt_num(y0 + 1)}" '
+                    f'width="{_fmt_num(max(2.0, xn - xc))}" height="{_fmt_num(rh - 2)}"/>'
+                )
+
+        # Channel name + OK/DIFF tag
+        st_col = "#10b981" if ch_ok else "#ef4444"
+        st_txt = "OK" if ch_ok else f"DIFF({len(ch_mms)})"
+        lane_elems.append(
+            f'<text class="ch" x="10" y="{_fmt_num(y0 + rh * 0.62)}">{html.escape(str(ch))}</text>'
+        )
+        lane_elems.append(
+            f'<text class="ch-st" x="{_fmt_num(pad_l - 8)}" y="{_fmt_num(y0 + rh * 0.62)}" '
+            f'text-anchor="end" fill="{st_col}">{html.escape(st_txt)}</text>'
+        )
+
+        # Expected trace (dashed cyan) & Actual trace (solid green)
+        d_exp = _step_path(e_vals, y_hi, y_lo, is_analog)
+        d_act = _step_path(a_vals, y_hi, y_lo, is_analog)
+        if d_exp:
+            lane_elems.append(f'<path class="tr-exp" d="{d_exp}"/>')
+        if d_act:
+            lane_elems.append(f'<path class="tr-act" d="{d_act}"/>')
+
+    if not ch_names:
+        lane_elems.append(
+            f'<text class="t2" x="{_fmt_num(pad_l)}" y="{_fmt_num(plot_top + 18)}">No channels to compare</text>'
+        )
+
+    status_badge_txt = "PASS" if is_match else "FAIL"
+    status_col = "#10b981" if is_match else "#ef4444"
+    status_bg = "#0d281e" if is_match else "#2d1216"
+    if is_match:
+        strip_msg = f"PASS // 0 mismatches across {len(ch_names)} channel(s), {sample_count} tick(s) (tol={tol} GT)"
+    elif isinstance(first_mm, dict):
+        strip_msg = (
+            f"FAIL // {mm_cnt} mismatch(es) (tol={tol} GT) | "
+            f"First @ GT {first_mm.get('gt')} on {first_mm.get('channel')}: "
+            f"expected={first_mm.get('expected')} actual={first_mm.get('actual')}"
+        )
+    else:
+        strip_msg = f"FAIL // {mm_cnt} mismatch(es) across {len(ch_names)} channel(s) (tol={tol} GT)"
+
+    hdr_title = str(title or "Waveform Comparison Diff")
+    hdr_meta = f"GT {gt_start}..{gt_start + max(0, sample_count - 1)} | tol={tol} GT | {len(ch_names)} ch"
+    ly = total_h - 8.0
+
+    css = (
+        ".bg{fill:#0b101b}.hdr{fill:#131a29;stroke:#1e293b}"
+        ".t1{fill:#f1f5f9;font:700 12.5px ui-monospace,monospace}"
+        ".t2{fill:#94a3b8;font:10px ui-monospace,monospace}"
+        ".gm{stroke:#243044;stroke-width:1}.gn{stroke:#161e2e;stroke-width:.7}"
+        ".ax{fill:#94a3b8;font:9px ui-monospace,monospace;text-anchor:middle}"
+        ".band{fill:#101726}.sep{stroke:#1b2436;stroke-width:.8}"
+        ".ch{fill:#e2e8f0;font:700 10.5px ui-monospace,monospace}"
+        ".ch-st{font:700 9px ui-monospace,monospace}"
+        ".mm-col{fill:#ef4444;fill-opacity:0.26;stroke:#ef4444;stroke-opacity:0.5;stroke-width:0.6}"
+        ".tr-exp{fill:none;stroke:#22d3ee;stroke-width:1.8;stroke-dasharray:5 3;stroke-linejoin:miter}"
+        ".tr-act{fill:none;stroke:#22c55e;stroke-width:2.0;stroke-linejoin:miter}"
+        ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+        ".badge-txt{fill:#ffffff;font:700 9.5px ui-monospace,monospace;text-anchor:middle}"
+        ".strip-txt{font:700 10px ui-monospace,monospace}"
+    )
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {total_h}" width="{w}" height="{total_h}">',
+        f"<style>{css}</style>",
+        f'<rect class="bg" width="{w}" height="{total_h}"/>',
+        f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="32"/>',
+        f'<text class="t1" x="12" y="21">{html.escape(hdr_title)}</text>',
+        f'<rect x="{w - 58}" y="8" width="46" height="17" fill="{status_col}"/>',
+        f'<text class="badge-txt" x="{w - 35}" y="20">{status_badge_txt}</text>',
+        f'<text class="t2" x="{w - 68}" y="20" text-anchor="end">{html.escape(hdr_meta)}</text>',
+        f'<rect x="0.5" y="{_fmt_num(header_h)}" width="{w - 1}" height="{_fmt_num(strip_h)}" fill="{status_bg}" stroke="{status_col}" stroke-width="0.8"/>',
+        f'<text class="strip-txt" x="12" y="{_fmt_num(header_h + 15)}" fill="{status_col}">{html.escape(strip_msg)}</text>',
+        "<g>" + "".join(grid_elems) + "</g>",
+        '<g class="waveform-diff-lanes">' + "".join(lane_elems) + "</g>",
+        f'<g class="waveform-diff-legend">'
+        f'<line x1="12" y1="{_fmt_num(ly - 3)}" x2="34" y2="{_fmt_num(ly - 3)}" stroke="#22d3ee" stroke-width="2" stroke-dasharray="5 3"/>'
+        f'<text class="leg" x="40" y="{_fmt_num(ly)}">Expected (dashed cyan)</text>'
+        f'<line x1="192" y1="{_fmt_num(ly - 3)}" x2="214" y2="{_fmt_num(ly - 3)}" stroke="#22c55e" stroke-width="2"/>'
+        f'<text class="leg" x="220" y="{_fmt_num(ly)}">Actual (solid green)</text>'
+        f'<rect x="356" y="{_fmt_num(ly - 8)}" width="12" height="9" fill="#ef4444" fill-opacity="0.35" stroke="#ef4444" stroke-width="0.8"/>'
+        f'<text class="leg" x="374" y="{_fmt_num(ly)}">Mismatch (&gt; {tol} GT)</text>'
+        "</g>",
+        "</svg>",
+    ]
+    return "\n".join(parts)
+
+
 _DIR_ARROW: Dict[str, str] = {
     "north": "^",
     "south": "v",
@@ -3398,6 +3608,7 @@ def render_wiring_schematic_svg(
     height: int = 560,
     title: Optional[str] = None,
     show_coords: bool = True,
+    timing: Optional[Any] = None,
 ) -> str:
     """Render a pure-Python EDA-style 2D redstone wiring schematic diagram as crisp vector SVG.
 
@@ -3405,9 +3616,60 @@ def render_wiring_schematic_svg(
     non-conducting structural clutter), draws standard EDA vector symbols (inputs, outputs,
     repeater diodes + delay ticks, comparator op-amps `=`/`-`, torch inverter bubbles, pistons,
     observers, lamps, containers), routes signal-colored Manhattan wires (`SS 0..15`), annotates
-    `(x,y,z)` coordinates, and renders a clean symbol legend.
+    `(x,y,z)` coordinates, optionally overlays Static Timing Analysis (`timing=True` or
+    `analyze_timing_paths(...)` dict highlighting critical-path edges in amber `#f59e0b` with
+    cumulative `+N GT` labels and skew badges), and renders a clean symbol legend.
     """
+    from .dsl import analyze_redstone_nets, analyze_timing_paths
+
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
+    timing_rep: Optional[Dict[str, Any]] = None
+    if timing is True:
+        timing_rep = analyze_timing_paths(c_dict)
+    elif isinstance(timing, dict):
+        timing_rep = timing
+
+    # Build position -> net_id map for interactive net highlighting & critical-path edge shading
+    pos_to_net_id: Dict[Tuple[int, int, int], str] = {}
+    net_rep_ws = analyze_redstone_nets(c_dict)
+    for n_ws in net_rep_ws.get("nets") or []:
+        nid_ws = str(n_ws.get("net_id") or "")
+        if not nid_ws:
+            continue
+        for dp_ws in n_ws.get("dust_positions") or []:
+            pos_to_net_id[(int(dp_ws[0]), int(dp_ws[1]), int(dp_ws[2]))] = nid_ws
+        for d_ws in n_ws.get("drivers") or []:
+            pt_d = (int(d_ws["pos"][0]), int(d_ws["pos"][1]), int(d_ws["pos"][2]))
+            pos_to_net_id.setdefault(pt_d, nid_ws)
+        for s_ws in n_ws.get("sinks") or []:
+            pt_s = (int(s_ws["pos"][0]), int(s_ws["pos"][1]), int(s_ws["pos"][2]))
+            pos_to_net_id.setdefault(pt_s, nid_ws)
+
+    crit_node_arrival: Dict[Tuple[int, int, int], int] = {}
+    crit_net_ids: Set[str] = set()
+    crit_direct_pairs: Set[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = set()
+    skew_by_pos: Dict[Tuple[int, int, int], int] = {}
+    if timing_rep is not None:
+        for cn in timing_rep.get("critical_path_nodes") or []:
+            cp = cn.get("pos")
+            if cp and len(cp) >= 3:
+                crit_node_arrival[(int(cp[0]), int(cp[1]), int(cp[2]))] = int(cn.get("arrival_gt", 0))
+        for ce in timing_rep.get("critical_path_edges") or []:
+            if ce.get("net_id"):
+                crit_net_ids.add(str(ce["net_id"]))
+            u_p = ce.get("from")
+            v_p = ce.get("to")
+            if u_p and v_p and len(u_p) >= 3 and len(v_p) >= 3:
+                pu = (int(u_p[0]), int(u_p[1]), int(u_p[2]))
+                pv = (int(v_p[0]), int(v_p[1]), int(v_p[2]))
+                crit_direct_pairs.add((pu, pv) if pu < pv else (pv, pu))
+        for sw_w in timing_rep.get("reconvergent_skew_warnings") or []:
+            cp = sw_w.get("converge_pos")
+            if cp and len(cp) >= 3:
+                pt_sw = (int(cp[0]), int(cp[1]), int(cp[2]))
+                sk_v = int(sw_w.get("skew_gt", 0))
+                if sk_v > skew_by_pos.get(pt_sw, 0):
+                    skew_by_pos[pt_sw] = sk_v
     w = max(360, int(width))
     h = max(240, int(height))
     name = str(title or c_dict.get("name") or "Redstone Wiring Schematic")
@@ -3563,19 +3825,32 @@ def render_wiring_schematic_svg(
             seen_edges.add(edge)
             bx, by = node_xy[nb]
             edge_ss = max(sig_a, node_sig[nb])
-            wcol = _schem_wire_color(edge_ss)
-            sw = "2.6" if edge_ss > 0 else "1.5"
-            dash = ' stroke-dasharray="3 2"' if (br_a or br_b or nb[1] != py) else ""
+            net_a = pos_to_net_id.get(pos)
+            net_b = pos_to_net_id.get(nb)
+            edge_net = net_a if (net_a and net_a == net_b) else (net_a or net_b or "")
+            is_crit_edge = (
+                timing_rep is not None
+                and (
+                    edge in crit_direct_pairs
+                    or (edge_net != "" and edge_net in crit_net_ids)
+                    or (pos in crit_node_arrival and nb in crit_node_arrival)
+                )
+            )
+            wcol = "#f59e0b" if is_crit_edge else _schem_wire_color(edge_ss)
+            sw = "3.2" if is_crit_edge else ("2.6" if edge_ss > 0 else "1.5")
+            dash = ' stroke-dasharray="3 2"' if ((br_a or br_b or nb[1] != py) and not is_crit_edge) else ""
+            net_attr = f' data-net-id="{html.escape(edge_net)}"' if edge_net else ""
+            cls_attr = ' class="crit-edge wire-seg"' if is_crit_edge else ' class="wire-seg"'
             if abs(ax - bx) < 0.5 or abs(ay - by) < 0.5:
                 wire_elems.append(
-                    f'<line x1="{_fmt_num(ax)}" y1="{_fmt_num(ay)}" x2="{_fmt_num(bx)}" y2="{_fmt_num(by)}" '
+                    f'<line{cls_attr}{net_attr} x1="{_fmt_num(ax)}" y1="{_fmt_num(ay)}" x2="{_fmt_num(bx)}" y2="{_fmt_num(by)}" '
                     f'stroke="{wcol}" stroke-width="{sw}"{dash} stroke-linecap="round"/>'
                 )
             else:
                 mx = bx
                 my = ay
                 wire_elems.append(
-                    f'<path d="M{_fmt_num(ax)} {_fmt_num(ay)} L{_fmt_num(mx)} {_fmt_num(my)} L{_fmt_num(bx)} {_fmt_num(by)}" '
+                    f'<path{cls_attr}{net_attr} d="M{_fmt_num(ax)} {_fmt_num(ay)} L{_fmt_num(mx)} {_fmt_num(my)} L{_fmt_num(bx)} {_fmt_num(by)}" '
                     f'fill="none" stroke="{wcol}" stroke-width="{sw}"{dash} stroke-linecap="round" stroke-linejoin="round"/>'
                 )
             if not br_a and str(blk_a.get("type") or "") == "dust":
@@ -3913,11 +4188,57 @@ def render_wiring_schematic_svg(
         for jx, jy, jc in sorted(junction_pts)
     ]
 
+    # Optional Static Timing Analysis (STA) overlay: critical-path edges, +N GT labels & skew badges
+    timing_elems: List[str] = []
+    if timing_rep is not None:
+        # Draw amber critical-path polyline connectors between consecutive critical path nodes that exist in node_xy
+        crit_seq_pts = [
+            (int(n["pos"][0]), int(n["pos"][1]), int(n["pos"][2]))
+            for n in (timing_rep.get("critical_path_nodes") or [])
+            if n.get("pos") and len(n["pos"]) >= 3
+        ]
+        for idx_c in range(len(crit_seq_pts) - 1):
+            p1, p2 = crit_seq_pts[idx_c], crit_seq_pts[idx_c + 1]
+            if p1 in node_xy and p2 in node_xy:
+                x1, y1 = node_xy[p1]
+                x2, y2 = node_xy[p2]
+                timing_elems.append(
+                    f'<line class="crit-edge" x1="{_fmt_num(x1)}" y1="{_fmt_num(y1)}" '
+                    f'x2="{_fmt_num(x2)}" y2="{_fmt_num(y2)}" '
+                    f'stroke="#f59e0b" stroke-width="2.4" stroke-opacity="0.75" stroke-dasharray="6 3"/>'
+                )
+        for pt_c, arr_gt in sorted(crit_node_arrival.items()):
+            if pt_c not in node_xy:
+                continue
+            cx_t, cy_t = node_xy[pt_c]
+            lbl_t = f"+{arr_gt} GT"
+            pw_t = max(34.0, len(lbl_t) * 5.6 + 8.0)
+            px_t = cx_t - pw_t * 0.5
+            py_t = cy_t - sym_r - 16.0
+            timing_elems.append(
+                f'<rect class="sta-pill" x="{_fmt_num(px_t)}" y="{_fmt_num(py_t)}" '
+                f'width="{_fmt_num(pw_t)}" height="12" rx="2"/>'
+                f'<text class="sta-txt" x="{_fmt_num(cx_t)}" y="{_fmt_num(py_t + 9)}">{html.escape(lbl_t)}</text>'
+            )
+        for pt_sk, sk_gt in sorted(skew_by_pos.items()):
+            if pt_sk not in node_xy:
+                continue
+            cx_s, cy_s = node_xy[pt_sk]
+            lbl_s = f"SKEW +{sk_gt} GT"
+            pw_s = max(56.0, len(lbl_s) * 5.4 + 10.0)
+            px_s = cx_s - pw_s * 0.5
+            py_s = cy_s + sym_r + 12.0
+            timing_elems.append(
+                f'<rect class="skew-pill" x="{_fmt_num(px_s)}" y="{_fmt_num(py_s)}" '
+                f'width="{_fmt_num(pw_s)}" height="12" rx="2"/>'
+                f'<text class="skew-txt" x="{_fmt_num(cx_s)}" y="{_fmt_num(py_s + 9)}">{html.escape(lbl_s)}</text>'
+            )
+
     # Bottom EDA symbol legend
     leg_y = h - 12.0
     lx = 16.0
     leg_elems: List[str] = []
-    for col, lab in (
+    leg_items: List[Tuple[str, str]] = [
         ("#059669", "Input"),
         ("#d97706", "Output"),
         ("#fb923c", "Repeater"),
@@ -3928,7 +4249,10 @@ def render_wiring_schematic_svg(
         ("#7c3aed", "Container"),
         ("#475569", "SS 0"),
         ("#ff3b30", "SS 15"),
-    ):
+    ]
+    if timing_rep is not None:
+        leg_items.insert(0, ("#f59e0b", "CritPath"))
+    for col, lab in leg_items:
         if lx > w - 68:
             break
         leg_elems.append(
@@ -3941,6 +4265,8 @@ def render_wiring_schematic_svg(
         f"{len(active_nodes)} redstone nodes | {len(bridge_nodes)} conductive bridges | "
         f"{len(seen_edges)} wires | IN={len(in_by_pos)} OUT={len(out_by_pos)} | {version}"
     )
+    if timing_rep is not None:
+        meta += f" | CritPath {int(timing_rep.get('critical_path_gt', 0))} GT | Skew {len(skew_by_pos)}"
 
     css = (
         ".bg{fill:#090e1a}.hdr{fill:#111827;stroke:#1e293b}.ftr{fill:#111827;stroke:#1e293b}"
@@ -3953,6 +4279,10 @@ def render_wiring_schematic_svg(
         ".crd{fill:#64748b;font:7.5px ui-monospace,monospace;text-anchor:middle}"
         ".pt{fill:#fff;font:700 8.5px ui-monospace,monospace;text-anchor:middle}"
         ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
+        ".sta-pill{fill:#451a03;stroke:#f59e0b;stroke-width:1}"
+        ".sta-txt{fill:#fcd34d;font:700 8px ui-monospace,monospace;text-anchor:middle}"
+        ".skew-pill{fill:#450a0a;stroke:#ef4444;stroke-width:1}"
+        ".skew-txt{fill:#fca5a5;font:700 8px ui-monospace,monospace;text-anchor:middle}"
     )
 
     parts = [
@@ -3960,7 +4290,7 @@ def render_wiring_schematic_svg(
         f"<style>{css}</style>",
         f'<rect class="bg" width="{w}" height="{h}" rx="8"/>',
         f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="40" rx="7"/>',
-        f'<text class="t1" x="14" y="18">{html.escape(name)} — Wiring Schematic</text>',
+        f'<text class="t1" x="14" y="18">{html.escape(name)} - Wiring Schematic</text>',
         f'<text class="t2" x="14" y="33">{html.escape(meta)}</text>',
         '<g class="grd">' + "".join(grid_elems) + "</g>",
         '<g class="bridges">' + "".join(bridge_elems) + "</g>",
@@ -3969,10 +4299,16 @@ def render_wiring_schematic_svg(
         '<g class="symbols">' + "".join(symbol_elems) + "</g>",
         '<g class="ports">' + "".join(port_elems) + "</g>",
         '<g class="coords">' + "".join(coord_elems) + "</g>",
-        f'<rect class="ftr" x="0.5" y="{h - 28.5}" width="{w - 1}" height="28" rx="6"/>',
-        '<g class="legend">' + "".join(leg_elems) + "</g>",
-        "</svg>",
     ]
+    if timing_elems:
+        parts.append('<g class="timing-overlay">' + "".join(timing_elems) + "</g>")
+    parts.extend(
+        [
+            f'<rect class="ftr" x="0.5" y="{h - 28.5}" width="{w - 1}" height="28" rx="6"/>',
+            '<g class="legend">' + "".join(leg_elems) + "</g>",
+            "</svg>",
+        ]
+    )
     return "\n".join(parts)
 
 
@@ -4818,16 +5154,49 @@ def render_netlist_svg(
     width: int = 720,
     height: int = 440,
     title: Optional[str] = None,
+    timing: Optional[Any] = None,
 ) -> str:
     """Render a flat-CAD layered DAG/grid SVG of `analyze_redstone_nets()` (zero emojis, pure stdlib).
 
     Shows Drivers (left), wire segments colored by attenuation 15..0 (center) with red dead-wire
-    `> 15` callouts, and downstream Sinks (right).
+    `> 15` callouts, and downstream Sinks (right). When `timing=True` or an `analyze_timing_paths()`
+    dict is supplied, highlights critical-path edges in amber (`#f59e0b`) with cumulative `+N GT`
+    arrival badges and reconvergent skew badges.
     """
-    from .dsl import analyze_redstone_nets
+    from .dsl import analyze_redstone_nets, analyze_timing_paths
 
     c_dict = circuit.to_dict() if hasattr(circuit, "to_dict") and callable(circuit.to_dict) else dict(circuit or {})
     net_rep = analyze_redstone_nets(c_dict)
+    timing_rep: Optional[Dict[str, Any]] = None
+    if timing is True:
+        timing_rep = analyze_timing_paths(c_dict)
+    elif isinstance(timing, dict):
+        timing_rep = timing
+
+    crit_net_ids: Set[str] = set()
+    crit_edges_set: Set[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = set()
+    crit_arrival_by_pos: Dict[Tuple[int, int, int], int] = {}
+    skew_by_pos: Dict[Tuple[int, int, int], int] = {}
+    if timing_rep is not None:
+        for cn in timing_rep.get("critical_path_nodes") or []:
+            cp = cn.get("pos")
+            if cp and len(cp) >= 3:
+                crit_arrival_by_pos[(int(cp[0]), int(cp[1]), int(cp[2]))] = int(cn.get("arrival_gt", 0))
+        for ce in timing_rep.get("critical_path_edges") or []:
+            if ce.get("net_id"):
+                crit_net_ids.add(str(ce["net_id"]))
+            fp, tp = ce.get("from"), ce.get("to")
+            if fp and tp and len(fp) >= 3 and len(tp) >= 3:
+                crit_edges_set.add(
+                    ((int(fp[0]), int(fp[1]), int(fp[2])), (int(tp[0]), int(tp[1]), int(tp[2])))
+                )
+        for sw_w in timing_rep.get("reconvergent_skew_warnings") or []:
+            cp = sw_w.get("converge_pos")
+            if cp and len(cp) >= 3:
+                pt_sw = (int(cp[0]), int(cp[1]), int(cp[2]))
+                sk_v = int(sw_w.get("skew_gt", 0))
+                if sk_v > skew_by_pos.get(pt_sw, 0):
+                    skew_by_pos[pt_sw] = sk_v
     stats = net_rep.get("stats") or {}
     all_nets = list(net_rep.get("nets") or [])
     cname = str(title or net_rep.get("circuit") or c_dict.get("name") or "Redstone Netlist")
@@ -4891,12 +5260,46 @@ def render_netlist_svg(
             max_ss = int(n.get("max_signal", 0))
             min_ss = int(n.get("min_signal", 0))
             kind = str(n.get("kind") or "wire")
+            nid_s = str(n.get("net_id") or f"net_{idx}")
+
+            # Check if this net lies on the STA critical path or feeds a skewed gate
+            drv_pts = [
+                (int(d["pos"][0]), int(d["pos"][1]), int(d["pos"][2]))
+                for d in drvs
+                if isinstance(d, dict) and d.get("pos") and len(d["pos"]) >= 3
+            ]
+            snk_pts = [
+                (int(s["pos"][0]), int(s["pos"][1]), int(s["pos"][2]))
+                for s in snks
+                if isinstance(s, dict) and s.get("pos") and len(s["pos"]) >= 3
+            ]
+            is_crit_net = False
+            crit_arr_gt: Optional[int] = None
+            row_skew_gt = 0
+            if timing_rep is not None:
+                if nid_s in crit_net_ids:
+                    is_crit_net = True
+                for dp in drv_pts:
+                    for sp in snk_pts:
+                        if (dp, sp) in crit_edges_set:
+                            is_crit_net = True
+                            if sp in crit_arrival_by_pos:
+                                crit_arr_gt = crit_arrival_by_pos[sp]
+                if is_crit_net and crit_arr_gt is None:
+                    arrs = [crit_arrival_by_pos[p] for p in snk_pts + drv_pts if p in crit_arrival_by_pos]
+                    if arrs:
+                        crit_arr_gt = max(arrs)
+                for sp in snk_pts:
+                    if sp in skew_by_pos and skew_by_pos[sp] > row_skew_gt:
+                        row_skew_gt = skew_by_pos[sp]
+
+            elems.append(f'<g class="net-row{" crit-row" if is_crit_net else ""}" data-net-id="{html.escape(nid_s)}">')
 
             # Driver box
             drv_txt = _short_node(drvs[0]) if drvs else "UNDRIVEN"
             if len(drvs) > 1:
                 drv_txt += f" (+{len(drvs) - 1})"
-            drv_cls = "box-warn" if not drvs else "box-drv"
+            drv_cls = "box-warn" if not drvs else ("box-crit" if is_crit_net else "box-drv")
             elems.append(
                 f'<rect class="{drv_cls}" x="{_fmt_num(x_drv)}" y="{_fmt_num(ry)}" '
                 f'width="{_fmt_num(drv_w)}" height="{_fmt_num(box_h)}"/>'
@@ -4907,14 +5310,15 @@ def render_netlist_svg(
             )
 
             # Trace driver -> net
-            tr_col = _netlist_ss_color(max_ss) if not is_undriven else "#f59e0b"
+            tr_col = "#f59e0b" if is_crit_net else (_netlist_ss_color(max_ss) if not is_undriven else "#f59e0b")
+            tr_w = "3.0" if is_crit_net else "2"
             elems.append(
-                f'<line x1="{_fmt_num(x_drv + drv_w)}" y1="{_fmt_num(mid_y)}" '
-                f'x2="{_fmt_num(x_net)}" y2="{_fmt_num(mid_y)}" stroke="{tr_col}" stroke-width="2"/>'
+                f'<line{" class=\"crit-edge\"" if is_crit_net else ""} x1="{_fmt_num(x_drv + drv_w)}" y1="{_fmt_num(mid_y)}" '
+                f'x2="{_fmt_num(x_net)}" y2="{_fmt_num(mid_y)}" stroke="{tr_col}" stroke-width="{tr_w}"/>'
             )
 
             # Net container box + segmented attenuation strip (15..0)
-            net_cls = "box-dead" if is_dead else ("box-warn" if is_undriven else "box-net")
+            net_cls = "box-dead" if is_dead else ("box-crit" if is_crit_net else ("box-warn" if is_undriven else "box-net"))
             elems.append(
                 f'<rect class="{net_cls}" x="{_fmt_num(x_net)}" y="{_fmt_num(ry)}" '
                 f'width="{_fmt_num(net_w)}" height="{_fmt_num(box_h)}"/>'
@@ -4928,7 +5332,6 @@ def render_netlist_svg(
                 seg_n = min(max(wlen, 1), 20)
                 seg_w = strip_w / float(seg_n)
                 for si in range(seg_n):
-                    # Map segment index to signal strength attenuation
                     dist_step = int(round((si / float(max(1, seg_n - 1))) * max(0, wlen - 1))) if seg_n > 1 else 0
                     ss_val = 0 if is_undriven else max(0, max_ss - dist_step)
                     scol = "#ef4444" if (is_dead and ss_val == 0 and not is_undriven) else _netlist_ss_color(ss_val)
@@ -4939,54 +5342,83 @@ def render_netlist_svg(
             else:
                 elems.append(
                     f'<rect x="{_fmt_num(strip_x)}" y="{_fmt_num(strip_y)}" '
-                    f'width="{_fmt_num(strip_w)}" height="4" fill="{_netlist_ss_color(max_ss)}"/>'
+                    f'width="{_fmt_num(strip_w)}" height="4" fill="{("#f59e0b" if is_crit_net else _netlist_ss_color(max_ss))}"/>'
                 )
 
             net_lbl = (
-                f"{n['net_id']} | len={wlen} | SS {max_ss}..{min_ss}"
+                f"{nid_s} | len={wlen} | SS {max_ss}..{min_ss}"
                 if kind == "wire"
-                else f"{n['net_id']} | direct | SS {max_ss}"
+                else f"{nid_s} | direct | SS {max_ss}"
             )
             elems.append(
                 f'<text class="node-lbl" x="{_fmt_num(x_net + 6)}" y="{_fmt_num(ry + 12.5)}">'
                 f'{html.escape(net_lbl)}</text>'
             )
+            badge_right = x_net + net_w - 4.0
             if is_dead:
                 dead_cnt = len(n.get("dead_positions") or [])
                 badge_txt = f"DEAD >15 ({dead_cnt})" if dead_cnt else f"DEAD LEN={wlen}"
                 bw = len(badge_txt) * 5.8 + 10.0
                 elems.append(
-                    f'<rect class="dead-pill" x="{_fmt_num(x_net + net_w - bw - 4)}" y="{_fmt_num(ry + 3)}" '
+                    f'<rect class="dead-pill" x="{_fmt_num(badge_right - bw)}" y="{_fmt_num(ry + 3)}" '
                     f'width="{_fmt_num(bw)}" height="12"/>'
                 )
                 elems.append(
-                    f'<text class="dead-txt" x="{_fmt_num(x_net + net_w - bw * 0.5 - 4)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
+                    f'<text class="dead-txt" x="{_fmt_num(badge_right - bw * 0.5)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
                     f'{html.escape(badge_txt)}</text>'
                 )
+                badge_right -= bw + 4.0
             elif is_undriven:
                 bw = 56.0
                 elems.append(
-                    f'<rect class="warn-pill" x="{_fmt_num(x_net + net_w - bw - 4)}" y="{_fmt_num(ry + 3)}" '
+                    f'<rect class="warn-pill" x="{_fmt_num(badge_right - bw)}" y="{_fmt_num(ry + 3)}" '
                     f'width="{_fmt_num(bw)}" height="12"/>'
                 )
                 elems.append(
-                    f'<text class="warn-txt" x="{_fmt_num(x_net + net_w - bw * 0.5 - 4)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
+                    f'<text class="warn-txt" x="{_fmt_num(badge_right - bw * 0.5)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
                     "UNDRIVEN</text>"
+                )
+                badge_right -= bw + 4.0
+
+            if is_crit_net and crit_arr_gt is not None:
+                c_txt = f"+{crit_arr_gt} GT"
+                cw = max(36.0, len(c_txt) * 5.6 + 8.0)
+                elems.append(
+                    f'<rect class="sta-pill" x="{_fmt_num(badge_right - cw)}" y="{_fmt_num(ry + 3)}" '
+                    f'width="{_fmt_num(cw)}" height="12"/>'
+                )
+                elems.append(
+                    f'<text class="sta-txt" x="{_fmt_num(badge_right - cw * 0.5)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
+                    f'{html.escape(c_txt)}</text>'
+                )
+                badge_right -= cw + 4.0
+
+            if row_skew_gt > 0:
+                sk_txt = f"SKEW +{row_skew_gt} GT"
+                sw_b = max(56.0, len(sk_txt) * 5.2 + 8.0)
+                elems.append(
+                    f'<rect class="skew-pill" x="{_fmt_num(badge_right - sw_b)}" y="{_fmt_num(ry + 3)}" '
+                    f'width="{_fmt_num(sw_b)}" height="12"/>'
+                )
+                elems.append(
+                    f'<text class="skew-txt" x="{_fmt_num(badge_right - sw_b * 0.5)}" y="{_fmt_num(ry + 11.5)}" text-anchor="middle">'
+                    f'{html.escape(sk_txt)}</text>'
                 )
 
             # Trace net -> sink
-            out_col = "#ef4444" if is_dead else _netlist_ss_color(min_ss if kind == "wire" else max_ss)
+            out_col = "#ef4444" if is_dead else ("#f59e0b" if is_crit_net else _netlist_ss_color(min_ss if kind == "wire" else max_ss))
+            out_w = "3.0" if is_crit_net else "2"
             dash_attr = ' stroke-dasharray="4 2"' if is_dead else ""
             elems.append(
-                f'<line x1="{_fmt_num(x_net + net_w)}" y1="{_fmt_num(mid_y)}" '
-                f'x2="{_fmt_num(x_snk)}" y2="{_fmt_num(mid_y)}" stroke="{out_col}" stroke-width="2"{dash_attr}/>'
+                f'<line{" class=\"crit-edge\"" if is_crit_net else ""} x1="{_fmt_num(x_net + net_w)}" y1="{_fmt_num(mid_y)}" '
+                f'x2="{_fmt_num(x_snk)}" y2="{_fmt_num(mid_y)}" stroke="{out_col}" stroke-width="{out_w}"{dash_attr}/>'
             )
 
             # Sink box
             snk_txt = _short_node(snks[0]) if snks else "OPEN (fanout 0)"
             if len(snks) > 1:
                 snk_txt += f" (+{len(snks) - 1})"
-            snk_cls = "box-snk" if snks else "box-open"
+            snk_cls = "box-crit" if (is_crit_net and snks) else ("box-snk" if snks else "box-open")
             elems.append(
                 f'<rect class="{snk_cls}" x="{_fmt_num(x_snk)}" y="{_fmt_num(ry)}" '
                 f'width="{_fmt_num(snk_w)}" height="{_fmt_num(box_h)}"/>'
@@ -4995,6 +5427,7 @@ def render_netlist_svg(
                 f'<text class="node-lbl" x="{_fmt_num(x_snk + 6)}" y="{_fmt_num(mid_y + 3.5)}">'
                 f'{html.escape(snk_txt[:30])}</text>'
             )
+            elems.append("</g>")
 
         if truncated > 0:
             elems.append(
@@ -5021,11 +5454,18 @@ def render_netlist_svg(
         f'<rect x="352" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#2a1215" stroke="#ef4444" stroke-width="1"/>'
         f'<text class="leg" x="366" y="{_fmt_num(ly)}">Dead Wire (&gt;15)</text>'
     )
+    if timing_rep is not None:
+        leg_elems.append(
+            f'<rect x="478" y="{_fmt_num(ly - 8)}" width="9" height="9" fill="#451a03" stroke="#f59e0b" stroke-width="1.4"/>'
+            f'<text class="leg" x="492" y="{_fmt_num(ly)}">Critical Path</text>'
+        )
 
     meta_s = (
         f"Nets {int(stats.get('net_count', 0))} | Dust {int(stats.get('total_dust', 0))} | "
         f"MaxLen {int(stats.get('max_wire_length', 0))} | Dead {int(stats.get('dead_wire_count', 0))}"
     )
+    if timing_rep is not None:
+        meta_s += f" | CritPath {int(timing_rep.get('critical_path_gt', 0))} GT"
 
     css = (
         ".bg{fill:#0d0f14}.hdr{fill:#131722;stroke:#243044}"
@@ -5035,6 +5475,7 @@ def render_netlist_svg(
         ".sep{stroke:#243044;stroke-width:1}"
         ".box-drv{fill:#11221c;stroke:#22c55e;stroke-width:1.1}"
         ".box-net{fill:#131824;stroke:#38bdf8;stroke-width:1.1}"
+        ".box-crit{fill:#261b0c;stroke:#f59e0b;stroke-width:1.7}"
         ".box-dead{fill:#261216;stroke:#ef4444;stroke-width:1.5}"
         ".box-warn{fill:#241c10;stroke:#f59e0b;stroke-width:1.2}"
         ".box-snk{fill:#111d2e;stroke:#38bdf8;stroke-width:1.1}"
@@ -5044,6 +5485,10 @@ def render_netlist_svg(
         ".dead-txt{fill:#ffffff;font:700 8px ui-monospace,monospace}"
         ".warn-pill{fill:#b45309;stroke:#fcd34d;stroke-width:.6}"
         ".warn-txt{fill:#ffffff;font:700 8px ui-monospace,monospace}"
+        ".sta-pill{fill:#451a03;stroke:#f59e0b;stroke-width:.8}"
+        ".sta-txt{fill:#fcd34d;font:700 8px ui-monospace,monospace}"
+        ".skew-pill{fill:#450a0a;stroke:#ef4444;stroke-width:.8}"
+        ".skew-txt{fill:#fca5a5;font:700 7.8px ui-monospace,monospace}"
         ".leg{fill:#94a3b8;font:9.5px ui-monospace,monospace}"
     )
 
@@ -5100,8 +5545,11 @@ def render_html_report(
     """
     from .dsl import (
         analyze_redstone_nets,
+        analyze_timing_paths,
+        check_piston_push_chains,
         circuit_bom,
         circuit_footprint,
+        detect_combinational_loops,
         diff_bom,
         diff_mcfunction_patch,
         export_vcd,
@@ -5165,12 +5613,17 @@ def render_html_report(
             title=f"{report_title} (Power Heatmap)",
             chunk_grid=bool(chunk_grid),
         )
+    sta_rep = analyze_timing_paths(c_dict)
+    loops_rep = detect_combinational_loops(c_dict)
+    push_rep = check_piston_push_chains(c_dict)
+
     wiring_svg = render_wiring_schematic_svg(
         c_render,
         width=1060,
         height=520,
         title=report_title,
         show_coords=True,
+        timing=sta_rep,
     )
 
     bom = circuit_bom(c_dict, by_layer=True)
@@ -5687,7 +6140,7 @@ def render_html_report(
             else:
                 nst = '<span class="badge badge-ok">OK</span>'
             net_rows_html.append(
-                "<tr>"
+                f'<tr class="net-table-row" data-net-id="{html.escape(str(nd["net_id"]))}">'
                 f'<td class="mono">{html.escape(str(nd["net_id"]))}</td>'
                 f'<td class="mono">{html.escape(str(nd["kind"]))}</td>'
                 f'<td class="mono">{html.escape(drvs)}</td>'
@@ -5726,6 +6179,7 @@ def render_html_report(
             width=720,
             height=380,
             title=report_title,
+            timing=sta_rep,
         )
         footprint_section_html = (
             '<section class="cad-section page-break" id="sec-footprint">'
@@ -5742,7 +6196,16 @@ def render_html_report(
             "</div>"
             '<div class="svg-pair">'
             f'<div><div class="sub-title">Chunk Footprint Diagram (16x16 Grid &amp; Slime Chunks)</div>{_embed_svg_scoped(fp_svg, "svg-chunk-footprint")}</div>'
-            f'<div><div class="sub-title">Redstone Electrical Netlist Diagram</div>{_embed_svg_scoped(net_svg, "svg-netlist")}</div>'
+            f'<div><div class="sub-title">Redstone Electrical Netlist Diagram</div>'
+            f'<div class="svg-viewport" data-viewport="netlist">'
+            '<div class="vp-toolbar no-print">'
+            '<button type="button" class="vp-btn" data-vp-action="out">-</button>'
+            '<span class="vp-zoom">100%</span>'
+            '<button type="button" class="vp-btn" data-vp-action="in">+</button>'
+            '<button type="button" class="vp-btn" data-vp-action="reset">Reset</button>'
+            '<span class="vp-hint">Scroll to zoom | Drag to pan | Click net to highlight</span>'
+            '</div>'
+            f'<div class="vp-stage">{_embed_svg_scoped(net_svg, "svg-netlist")}</div></div></div>'
             "</div>"
             '<div class="sub-block"><div class="sub-title">Touched 16x16 Chunks &amp; Slime-Chunk Membership</div>'
             '<table class="cad-table compact"><thead><tr><th>Chunk (CX, CZ)</th><th class="num">Blocks</th><th>Slime Status</th></tr></thead>'
@@ -5871,6 +6334,119 @@ def render_html_report(
             '<span class="sec-meta">Offline mode (pass engine=... for 12-version matrix)</span></div>'
             f'<ul class="findings-list">{pf_items}</ul>'
             "</section>"
+        )
+
+    # Section 10: Collapsible STA + Combinational Loops + Piston Push-Chain DRC cards (zero emojis, pure offline)
+    sta_crit_gt = int(sta_rep.get("critical_path_gt", 0))
+    sta_nodes = list(sta_rep.get("critical_path_nodes") or [])
+    sta_skews = list(sta_rep.get("reconvergent_skew_warnings") or [])
+    sta_chain_txt = " -> ".join(
+        f"{(n['port'] + ':' if n.get('port') else '')}{n['type']}(+{int(n.get('arrival_gt', 0))} GT)"
+        for n in sta_nodes
+    ) or "None (no active timing paths)"
+    sta_out_rows: List[str] = []
+    for oname_s, max_gt_s in sorted((sta_rep.get("max_arrival_gt") or {}).items()):
+        min_gt_s = int((sta_rep.get("min_arrival_gt") or {}).get(oname_s, max_gt_s))
+        sta_out_rows.append(
+            f'<tr><td class="mono">{html.escape(str(oname_s))}</td>'
+            f'<td class="num">{min_gt_s} GT</td><td class="num">{int(max_gt_s)} GT</td>'
+            f'<td class="num">{int(max_gt_s) - min_gt_s} GT</td></tr>'
+        )
+    if not sta_out_rows:
+        sta_out_rows.append('<tr><td colspan="4" class="muted">No output ports reached by timing DAG.</td></tr>')
+    sta_skew_html = (
+        '<ul class="findings-list">'
+        + "".join(
+            f'<li><span class="badge badge-warn">SKEW +{int(sw.get("skew_gt", 0))} GT</span> '
+            f'<span class="mono">{html.escape(str(sw.get("message", "")))}</span></li>'
+            for sw in sta_skews[:24]
+        )
+        + "</ul>"
+        if sta_skews
+        else '<p class="muted">PASS: 0 reconvergent skew warnings detected.</p>'
+    )
+    sta_badge = (
+        f'<span class="badge badge-warn">{len(sta_skews)} SKEW</span>'
+        if sta_skews
+        else '<span class="badge badge-ok">BALANCED</span>'
+    )
+
+    loop_cnt = int(loops_rep.get("loop_count", 0))
+    loop_badge = (
+        f'<span class="badge badge-warn">{loop_cnt} LOOP(S)</span>'
+        if loop_cnt > 0
+        else '<span class="badge badge-ok">ACYCLIC</span>'
+    )
+    loop_rows: List[str] = []
+    for l_idx, lp in enumerate(loops_rep.get("loops") or []):
+        lnodes = " -> ".join(f"{n['type']}@{tuple(n['pos'])}" for n in (lp.get("nodes") or []))
+        loop_rows.append(
+            f'<tr><td class="num">#{l_idx + 1}</td><td class="num">{int(lp.get("period_gt", 0))} GT</td>'
+            f'<td class="num">{int(lp.get("inversions", 0))}</td><td class="mono">{html.escape(lnodes)}</td></tr>'
+        )
+    loop_body_html = (
+        '<table class="cad-table compact"><thead><tr><th class="num">Loop</th><th class="num">Period</th>'
+        '<th class="num">Inversions</th><th>Cycle Nodes</th></tr></thead>'
+        f'<tbody>{"".join(loop_rows)}</tbody></table>'
+        if loop_rows
+        else '<p class="muted">PASS: 0 combinational loops or oscillators detected.</p>'
+    )
+
+    push_viols = list(push_rep.get("violations") or [])
+    push_badge = (
+        f'<span class="badge badge-fail">{len(push_viols)} VIOLATION(S)</span>'
+        if push_viols
+        else '<span class="badge badge-ok">CLEAN</span>'
+    )
+    push_body_html = (
+        '<ul class="findings-list">'
+        + "".join(
+            f'<li><span class="badge badge-fail">{html.escape(str(pv.get("code", "push")).upper())}</span> '
+            f'<span class="mono">{html.escape(str(pv.get("message", "")))}</span></li>'
+            for pv in push_viols[:32]
+        )
+        + "</ul>"
+        if push_viols
+        else (
+            f'<p class="muted">PASS: {int(push_rep.get("piston_count", 0))} piston(s) checked, '
+            f'max chain {int(push_rep.get("max_push_count", 0))}/{int(push_rep.get("push_limit", 12))} blocks.</p>'
+        )
+    )
+
+    sta_drc_section_html = (
+        '<section class="cad-section page-break" id="sec-sta-drc">'
+        '<div class="sec-hdr"><h2>10 // STATIC TIMING ANALYSIS (STA) &amp; STRUCTURAL DRC</h2>'
+        f'<span class="sec-meta">CritPath {sta_crit_gt} GT | Loops {loop_cnt} | Push Violations {len(push_viols)}</span></div>'
+        '<details class="cad-card" id="card-sta" open>'
+        f'<summary class="cad-card-summary"><span>Static Timing Analysis (STA) - Critical Path: {sta_crit_gt} GT</span>{sta_badge}</summary>'
+        '<div class="cad-card-body">'
+        f'<div class="sub-title">Critical Path Chain</div><p class="mono">{html.escape(sta_chain_txt)}</p>'
+        '<div class="sub-title">Per-Output Arrival Times</div>'
+        '<table class="cad-table compact"><thead><tr><th>Output Port</th><th class="num">Min Arrival</th>'
+        f'<th class="num">Max Arrival</th><th class="num">Window Skew</th></tr></thead><tbody>{"".join(sta_out_rows)}</tbody></table>'
+        f'<div class="sub-block"><div class="sub-title">Reconvergent Skew Warnings</div>{sta_skew_html}</div>'
+        "</div></details>"
+        '<details class="cad-card" id="card-loops" open>'
+        f'<summary class="cad-card-summary"><span>Combinational Loop &amp; Oscillator DRC ({loop_cnt} detected)</span>{loop_badge}</summary>'
+        f'<div class="cad-card-body">{loop_body_html}</div></details>'
+        '<details class="cad-card" id="card-push-chains" open>'
+        f'<summary class="cad-card-summary"><span>Piston Push-Chain DRC ({int(push_rep.get("piston_count", 0))} piston(s), max {int(push_rep.get("max_push_count", 0))}/{int(push_rep.get("push_limit", 12))})</span>{push_badge}</summary>'
+        f'<div class="cad-card-body">{push_body_html}</div></details>'
+        "</section>"
+    )
+
+    def _wrap_viewport(inner_html: str, vp_id: str) -> str:
+        return (
+            f'<div class="svg-viewport" data-viewport="{html.escape(vp_id)}">'
+            '<div class="vp-toolbar no-print">'
+            '<button type="button" class="vp-btn" data-vp-action="out">-</button>'
+            '<span class="vp-zoom">100%</span>'
+            '<button type="button" class="vp-btn" data-vp-action="in">+</button>'
+            '<button type="button" class="vp-btn" data-vp-action="reset">Reset</button>'
+            '<span class="vp-hint">Scroll to zoom | Drag to pan | Click net to highlight</span>'
+            "</div>"
+            f'<div class="vp-stage">{inner_html}</div>'
+            "</div>"
         )
 
     return f"""<!DOCTYPE html>
@@ -6230,6 +6806,79 @@ def render_html_report(
     text-align: right;
     padding-top: 4px;
   }}
+  .svg-viewport {{
+    position: relative;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    overflow: hidden;
+  }}
+  .vp-toolbar {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }}
+  .vp-btn {{
+    padding: 2px 7px;
+    font-size: 10.5px;
+  }}
+  .vp-zoom {{
+    min-width: 40px;
+    text-align: center;
+    color: var(--accent);
+    font-weight: 700;
+  }}
+  .vp-hint {{
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 10px;
+  }}
+  .vp-stage {{
+    overflow: hidden;
+    cursor: grab;
+    transform-origin: 0 0;
+  }}
+  .vp-stage.dragging {{ cursor: grabbing; }}
+  .vp-stage > svg {{
+    display: block;
+    width: 100%;
+    height: auto;
+    transform-origin: 0 0;
+  }}
+  .cad-card {{
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    margin-top: 10px;
+  }}
+  .cad-card-summary {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 12px;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    user-select: none;
+  }}
+  .cad-card-body {{ padding: 10px 12px; }}
+  [data-net-id] {{ cursor: pointer; }}
+  .net-highlighted {{
+    outline: 2px solid #f59e0b;
+    filter: drop-shadow(0 0 4px #f59e0b);
+    opacity: 1 !important;
+  }}
+  tr.net-highlighted {{
+    background: rgba(245, 158, 11, 0.18) !important;
+    outline: none;
+  }}
+  .net-dimmed {{ opacity: 0.25; }}
   @media (max-width: 820px) {{
     .tb-grid, .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }}
   }}
@@ -6293,9 +6942,9 @@ def render_html_report(
   <section class="cad-section page-break" id="sec-wiring">
     <div class="sec-hdr">
       <h2>03 // 2D EDA REDSTONE WIRING SCHEMATIC</h2>
-      <span class="sec-meta">Vector Component Symbols | Manhattan Signal Nets (SS 0..15)</span>
+      <span class="sec-meta">Vector Component Symbols | Manhattan Signal Nets (SS 0..15) | STA CritPath {sta_crit_gt} GT</span>
     </div>
-    {_embed_svg_scoped(wiring_svg, "svg-wiring")}
+    {_wrap_viewport(_embed_svg_scoped(wiring_svg, "svg-wiring"), "wiring")}
   </section>
 
   <section class="cad-section page-break" id="sec-bom">
@@ -6346,6 +6995,7 @@ def render_html_report(
   {diff_section_html}
   {delay_matrix_section_html}
   {footprint_section_html}
+  {sta_drc_section_html}
 
   <footer class="report-footer">
     RSEngineMC Offline Engineering Report | Target: {html.escape(eff_ver)} | Generated {html.escape(ts_utc)}
@@ -6504,6 +7154,90 @@ def render_html_report(
     if (yMode) yMode.addEventListener("change", updateYSlicer);
     updateYSlicer();
   }}
+  // Interactive offline wheel-zoom + drag-pan on SVG viewports
+  var viewports = document.querySelectorAll(".svg-viewport");
+  viewports.forEach(function(vp) {{
+    var stage = vp.querySelector(".vp-stage");
+    var svgEl = stage ? stage.querySelector("svg") : null;
+    var zoomReadout = vp.querySelector(".vp-zoom");
+    if (!stage || !svgEl) return;
+    var scale = 1.0, tx = 0.0, ty = 0.0;
+    var dragging = false, startX = 0, startY = 0;
+    function applyTransform() {{
+      svgEl.style.transform = "translate(" + tx.toFixed(1) + "px, " + ty.toFixed(1) + "px) scale(" + scale.toFixed(3) + ")";
+      if (zoomReadout) zoomReadout.textContent = Math.round(scale * 100) + "%";
+    }}
+    function zoomBy(factor, cx, cy) {{
+      var next = Math.max(0.5, Math.min(5.0, scale * factor));
+      var ratio = next / scale;
+      tx = cx - (cx - tx) * ratio;
+      ty = cy - (cy - ty) * ratio;
+      scale = next;
+      applyTransform();
+    }}
+    stage.addEventListener("wheel", function(ev) {{
+      ev.preventDefault();
+      var rect = stage.getBoundingClientRect();
+      var cx = ev.clientX - rect.left;
+      var cy = ev.clientY - rect.top;
+      zoomBy(ev.deltaY < 0 ? 1.15 : (1.0 / 1.15), cx, cy);
+    }}, {{ passive: false }});
+    stage.addEventListener("mousedown", function(ev) {{
+      if (ev.button !== 0) return;
+      dragging = true;
+      startX = ev.clientX - tx;
+      startY = ev.clientY - ty;
+      stage.classList.add("dragging");
+    }});
+    window.addEventListener("mousemove", function(ev) {{
+      if (!dragging) return;
+      tx = ev.clientX - startX;
+      ty = ev.clientY - startY;
+      applyTransform();
+    }});
+    window.addEventListener("mouseup", function() {{
+      if (!dragging) return;
+      dragging = false;
+      stage.classList.remove("dragging");
+    }});
+    stage.addEventListener("dblclick", function() {{
+      scale = 1.0; tx = 0.0; ty = 0.0; applyTransform();
+    }});
+    vp.querySelectorAll(".vp-btn").forEach(function(btn) {{
+      btn.addEventListener("click", function() {{
+        var act = btn.getAttribute("data-vp-action");
+        var rect = stage.getBoundingClientRect();
+        if (act === "in") zoomBy(1.25, rect.width * 0.5, rect.height * 0.5);
+        else if (act === "out") zoomBy(0.8, rect.width * 0.5, rect.height * 0.5);
+        else {{ scale = 1.0; tx = 0.0; ty = 0.0; applyTransform(); }}
+      }});
+    }});
+  }});
+  // Click-to-highlight connected nets across SVGs and Netlist tables
+  var activeNetId = null;
+  function setHighlightedNet(netId) {{
+    activeNetId = (activeNetId === netId) ? null : netId;
+    var allNetEls = document.querySelectorAll("[data-net-id]");
+    allNetEls.forEach(function(el) {{
+      if (!activeNetId) {{
+        el.classList.remove("net-highlighted", "net-dimmed");
+      }} else if (el.getAttribute("data-net-id") === activeNetId) {{
+        el.classList.add("net-highlighted");
+        el.classList.remove("net-dimmed");
+      }} else {{
+        el.classList.remove("net-highlighted");
+        el.classList.add("net-dimmed");
+      }}
+    }});
+  }}
+  document.addEventListener("click", function(ev) {{
+    var target = ev.target && ev.target.closest ? ev.target.closest("[data-net-id]") : null;
+    if (target) {{
+      setHighlightedNet(target.getAttribute("data-net-id"));
+    }} else if (activeNetId && ev.target && ev.target.closest && !ev.target.closest(".vp-toolbar")) {{
+      setHighlightedNet(null);
+    }}
+  }});
 }})();
 </script>
 </body>

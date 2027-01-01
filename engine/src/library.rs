@@ -106,6 +106,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("witch_shulker_spider_combat_lab", "Witch 32-GT Potion Drinking & 85% Magic Resistance, Shulker Closed Armor / Deflection & Homing Levitation Bullet Farm, Spider/CaveSpider Cobweb Immunity & Overhang Wall-Climb Lab, and Candle-Cake Comparator Bench"),
         ("nether_gold_blaze_strider_farm", "Zombified Piglin 35x10x35 Anger Cascade & Magma Platform Cross-Version Gold/XP Farm, Blaze 3-SmallFireball Volley & Snowball Kill Chamber, and Strider Lava-Walk Highway vs Shivering Land Pen"),
         ("milestone_100_aquatic_sniffer_tnt_park", "Milestone #100 Park: Dolphin's Grace Highway, Squid/GlowSquid & Turtle-Helmet Bubble-Air Station, Underwater Seagrass/Coral Bonemeal, Sniffer Ancient-Seed Digging & Composter Garden, and Sand-Capped Underwater TNT Piercing Chamber"),
+        ("lingering_creeper_evoker_arena", "Lingering Potion & Dragon Breath AreaEffectCloud Lab, Autonomous Proximity-Fuse Status Creeper + Ocelot Corridor, and Evoker 16-Fang/5+8 Ring, 3-Vex Starvation, Wololo & Totem of Undying Arena"),
+        ("bee_goat_ravager_village_ranch", "Bee Nectar Crop-Fertilization & Campfire-Pacified vs Dispenser Beehive Bench, Goat Ramming & #snaps_goat_horn Collector, and Ravager 40-GT Shield-Stun Roar + Valid-Headroom Villager/Golem Ranch"),
+        ("bedrock_cauldron_bookshelf_pufferfish_lab", "Bedrock vs Java Potion Cauldron & 16/32/64 Tipped-Arrow Dipping Station, Chiseled Bookshelf 6-Slot Lock & Lectern Page Encoder, and Silent Wireless Pufferfish Hitbox-Expansion Proximity Detector"),
     ]
 }
 
@@ -211,6 +214,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "witch_shulker_spider_combat_lab" => Ok(build_witch_shulker_spider_combat_lab()),
         "nether_gold_blaze_strider_farm" => Ok(build_nether_gold_blaze_strider_farm()),
         "milestone_100_aquatic_sniffer_tnt_park" => Ok(build_milestone_100_aquatic_sniffer_tnt_park()),
+        "lingering_creeper_evoker_arena" => Ok(build_lingering_creeper_evoker_arena()),
+        "bee_goat_ravager_village_ranch" => Ok(build_bee_goat_ravager_village_ranch()),
+        "bedrock_cauldron_bookshelf_pufferfish_lab" => Ok(build_bedrock_cauldron_bookshelf_pufferfish_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -8427,5 +8433,214 @@ pub fn build_milestone_100_aquatic_sniffer_tnt_park() -> Circuit {
     c.add_input("IGNITE_UW_TNT", Pos::new(11, 1, 2), PortKind::Digital);
     c.add_output("COMPOST_LEVEL", Pos::new(10, 1, 5), PortKind::Analog);
     c.add_output("PARK_READY", Pos::new(15, 1, 6), PortKind::Digital);
+    c
+}
+
+/// Template #101 (Wave 19): Lingering Potion & Dragon Breath AreaEffectCloud Lab, Autonomous Proximity-Fuse Status Creeper + Ocelot Corridor,
+/// and Evoker Fangs / 3-Vex Starvation / Wololo / Totem of Undying Arena.
+pub fn build_lingering_creeper_evoker_arena() -> Circuit {
+    use crate::storage::{Inventory, ItemStack};
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("lingering_creeper_evoker_arena");
+    for x in 0..=15 {
+        for z in 0..=7 {
+            c.set(Pos::new(x, 0, z), Block::custom("deepslate_tiles", BTreeMap::new()));
+        }
+    }
+    for z in 0..=7 {
+        for y in 1..=2 {
+            c.set(Pos::new(5, y, z), Block::custom("polished_deepslate", BTreeMap::new()));
+            c.set(Pos::new(10, y, z), Block::custom("polished_deepslate", BTreeMap::new()));
+        }
+    }
+    // Zone 1 (x=0..=4): Lingering Potion & Dragon Breath Lab
+    c.set(Pos::new(0, 1, 2), Block::Button { attached: Dir::East, wood: false, powered: false });
+    c.set(Pos::new(1, 1, 2), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut dinv = Inventory::new(9);
+    dinv.set_slot(0, Some(ItemStack::new("lingering_poison", 4)));
+    c.set_inventory(Pos::new(1, 1, 2), dinv);
+    c.set(Pos::new(1, 1, 4), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 4, triggered: false });
+    let mut binv = Inventory::new(9);
+    binv.set_slot(0, Some(ItemStack::new("glass_bottle", 4)));
+    c.set_inventory(Pos::new(1, 1, 4), binv);
+    c.add_entity([3.5, 1.02, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(3, 1, 5), Block::CopperBulb { lit: true, powered: false });
+
+    // Zone 2 (x=6..=9): Proximity-Fuse Status Creeper & Ocelot Flee Corridor
+    c.add_entity([7.5, 1.02, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Creeper, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 3, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([7.5, 1.02, 1.1], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Ocelot, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(7, 1, 6), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(8, 1, 6), Block::CopperBulb { lit: false, powered: false });
+
+    // Zone 3 (x=11..=15): Evoker Fangs / 3-Vex / Wololo / Totem Chamber
+    c.add_entity([12.5, 1.02, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Evoker, health: 24.0, max_health: 24.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([14.5, 1.02, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([12.5, 1.02, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Sheep, health: 8.0, max_health: 8.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    c.add_input("FIRE_LINGERING", Pos::new(0, 1, 2), PortKind::Digital);
+    c.add_output("OUT_CREEPER_FLED", Pos::new(8, 1, 6), PortKind::Digital);
+    c.add_output("OUT_ARENA_READY", Pos::new(3, 1, 5), PortKind::Digital);
+    c
+}
+
+/// Template #102 (Wave 19): Bee Nectar Crop-Fertilization & Campfire Pacification Bench, Goat Ramming & `#snaps_goat_horn` Collector,
+/// and Ravager Stun-Roar + Valid-Headroom Villager/Golem Ranch.
+pub fn build_bee_goat_ravager_village_ranch() -> Circuit {
+    use crate::storage::Inventory;
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("bee_goat_ravager_village_ranch");
+    for x in 0..=15 {
+        for z in 0..=7 {
+            let b = if x <= 4 {
+                Block::Solid { material: Material::GrassBlock }
+            } else {
+                Block::solid()
+            };
+            c.set(Pos::new(x, 0, z), b);
+        }
+    }
+    // Zone 1 (x=0..=4): Bee Pollination & Campfire Pacification Bench
+    c.set(Pos::new(1, 1, 1), Block::custom("poppy", BTreeMap::new()));
+    c.set(Pos::new(2, 0, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    for x in 2..=3 {
+        let mut fl = BTreeMap::new();
+        fl.insert("moisture".into(), "7".into());
+        c.set(Pos::new(x, 0, 2), Block::custom("farmland", fl));
+        let mut wh = BTreeMap::new();
+        wh.insert("age".into(), "0".into());
+        c.set(Pos::new(x, 1, 2), Block::custom("wheat", wh));
+    }
+    let mut cf_p = BTreeMap::new();
+    cf_p.insert("lit".into(), "true".into());
+    c.set(Pos::new(1, 1, 5), Block::custom("campfire", cf_p));
+    let mut hive_p = BTreeMap::new();
+    hive_p.insert("honey_level".into(), "5".into());
+    hive_p.insert("facing".into(), "north".into());
+    c.set(Pos::new(1, 2, 5), Block::custom("beehive", hive_p.clone()));
+    c.set(Pos::new(2, 1, 5), Block::solid());
+    c.set(Pos::new(2, 2, 5), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 5 });
+    c.set(Pos::new(4, 1, 5), Block::Solid { material: Material::Cobblestone });
+    c.set(Pos::new(4, 2, 5), Block::custom("beehive", hive_p));
+    c.add_entity([1.5, 2.0, 2.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Bee, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 5, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([4.5, 2.0, 4.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Bee, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 5, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Zone 2 (x=6..=9): Grounded Elevated Goat Ramming Lane & `#snaps_goat_horn` Hopper Collector
+    for z in 1..=4 {
+        c.set(Pos::new(6, 1, z), Block::solid());
+    }
+    c.set(Pos::new(6, 1, 5), Block::Hopper { facing: Dir::East, items: 0, cooldown: 0, locked: false });
+    c.set_inventory(Pos::new(6, 1, 5), Inventory::new(5));
+    c.set(Pos::new(7, 1, 5), Block::Container { kind: ContainerKind::Chest, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(7, 1, 5), Inventory::new(27));
+    c.set(Pos::new(8, 1, 5), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(6, 1, 6), Block::Solid { material: Material::PackedIce });
+    c.set(Pos::new(6, 2, 6), Block::Solid { material: Material::PackedIce });
+    c.add_entity([6.5, 2.02, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Goat, health: 10.0, max_health: 10.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Zone 3 (x=11..=15): Ravager Stun-Roar Arena & Valid-Headroom Villager/Golem Pen
+    c.add_entity([12.5, 1.02, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Ravager, health: 100.0, max_health: 100.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([14.5, 1.02, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Sheep, health: 8.0, max_health: 8.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    for x in 11..=15 {
+        c.set(Pos::new(x, 1, 3), Block::Glass);
+        c.set(Pos::new(x, 2, 3), Block::Glass);
+        c.set(Pos::new(x, 1, 5), Block::Glass);
+        c.set(Pos::new(x, 2, 5), Block::Glass);
+    }
+    c.add_entity([13.5, 1.02, 4.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 20, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    for x in 11..=14 {
+        let mut bed_p = BTreeMap::new();
+        bed_p.insert("part".into(), "head".into());
+        bed_p.insert("facing".into(), "south".into());
+        c.set(Pos::new(x, 1, 7), Block::custom("red_bed", bed_p));
+    }
+    for x in [12.5, 13.5, 14.5] {
+        c.add_entity([x, 1.02, 6.2], [0.0, 0.0, 0.0], EntityKind::Mob {
+            mob_type: MobKind::Villager, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+        });
+    }
+
+    c.add_output("OUT_HIVE_PACIFIED", Pos::new(2, 2, 5), PortKind::Analog);
+    c.add_output("OUT_HORN_COLLECTED", Pos::new(8, 1, 5), PortKind::Analog);
+    c
+}
+
+/// Template #103 (Wave 19): Bedrock vs Java Potion Cauldron & 16/32/64 Tipped-Arrow Dipping,
+/// Chiseled Bookshelf 6-Slot Lock & Lectern Page Encoder, and Silent Wireless Pufferfish Hitbox-Expansion Detector.
+pub fn build_bedrock_cauldron_bookshelf_pufferfish_lab() -> Circuit {
+    use std::collections::BTreeMap;
+    let mut c = Circuit::new("bedrock_cauldron_bookshelf_pufferfish_lab");
+    fill_floor(&mut c, 0, 0, 15, 7);
+
+    // Zone 1 (x=0..=4): Bedrock vs Java Potion Cauldron Station
+    c.set(Pos::new(1, 1, 3), Block::custom("cauldron", BTreeMap::new()));
+    c.set(Pos::new(2, 1, 3), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(3, 1, 3), Block::Dust { power: 0, dot: false });
+    let mut wc_p = BTreeMap::new();
+    wc_p.insert("level".into(), "3".into());
+    c.set(Pos::new(1, 1, 6), Block::custom("water_cauldron", wc_p));
+
+    // Zone 2 (x=6..=10): Chiseled Bookshelf 6-Slot Lock & Lectern Page Encoder
+    let mut cb_p = BTreeMap::new();
+    cb_p.insert("facing".into(), "south".into());
+    c.set(Pos::new(6, 1, 2), Block::custom("chiseled_bookshelf", cb_p));
+    c.set(Pos::new(7, 1, 2), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(8, 1, 2), Block::Dust { power: 0, dot: false });
+    c.set(Pos::new(6, 1, 3), Block::Observer { facing: Dir::North, powered: false });
+    c.set(Pos::new(6, 1, 4), Block::CopperBulb { lit: false, powered: false });
+
+    let mut lec_p = BTreeMap::new();
+    lec_p.insert("facing".into(), "north".into());
+    lec_p.insert("has_book".into(), "false".into());
+    c.set(Pos::new(6, 1, 6), Block::custom("lectern", lec_p));
+    c.set(Pos::new(7, 1, 6), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+    c.set(Pos::new(6, 1, 5), Block::Dust { power: 0, dot: false });
+
+    // Zone 3 (x=11..=15): Silent Wireless Pufferfish Hitbox-Expansion Proximity Detector
+    c.set(Pos::new(11, 1, 3), Block::Glass);
+    c.set(Pos::new(12, 1, 2), Block::Glass);
+    c.set(Pos::new(12, 1, 4), Block::Glass);
+    let mut td_p = BTreeMap::new();
+    td_p.insert("facing".into(), "west".into());
+    td_p.insert("open".into(), "true".into());
+    td_p.insert("waterlogged".into(), "true".into());
+    c.set(Pos::new(12, 1, 3), Block::custom("oak_trapdoor", td_p));
+    // Pufferfish at x=12.82: deflated hw=0.175 (12.995 < 13.125 OFF), full-puffed hw=0.35 (13.17 > 13.125 ON!)
+    c.add_entity([12.82, 1.02, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Pufferfish, health: 3.0, max_health: 3.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(13, 1, 3), Block::PressurePlate { kind: PlateKind::Wood, power: 0 });
+    c.set(Pos::new(14, 1, 3), Block::CopperBulb { lit: false, powered: false });
+    c.set(Pos::new(15, 1, 3), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 0 });
+
+    c.add_output("OUT_CAULDRON_SS", Pos::new(3, 1, 3), PortKind::Analog);
+    c.add_output("OUT_BOOKSHELF_SS", Pos::new(8, 1, 2), PortKind::Analog);
+    c.add_output("OUT_SLOT_OBS", Pos::new(6, 1, 4), PortKind::Digital);
+    c.add_output("OUT_LECTERN_SS", Pos::new(7, 1, 6), PortKind::Analog);
+    c.add_output("OUT_LECTERN_PULSE", Pos::new(6, 1, 5), PortKind::Digital);
+    c.add_output("OUT_PUFFER_DETECT", Pos::new(14, 1, 3), PortKind::Digital);
     c
 }

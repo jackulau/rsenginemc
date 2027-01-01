@@ -487,6 +487,55 @@ def transform_circuit_dict(
         else:
             out.pop("entities", None)
 
+    # Multi-subregion Litematica metadata (`regions`: [{name, origin, size}])
+    if isinstance(circuit.get("regions"), list):
+        new_regions: List[Dict[str, Any]] = []
+        for reg in circuit["regions"]:
+            if not isinstance(reg, dict):
+                continue
+            if "min" in reg and "max" in reg:
+                rp0, rp1 = reg["min"], reg["max"]
+                rx0, ry0, rz0 = min(int(rp0[0]), int(rp1[0])), min(int(rp0[1]), int(rp1[1])), min(int(rp0[2]), int(rp1[2]))
+                rx1, ry1, rz1 = max(int(rp0[0]), int(rp1[0])), max(int(rp0[1]), int(rp1[1])), max(int(rp0[2]), int(rp1[2]))
+            else:
+                rorig = reg.get("origin") or reg.get("position")
+                rsize = reg.get("size")
+                if not (isinstance(rorig, (list, tuple)) and len(rorig) >= 3 and isinstance(rsize, (list, tuple)) and len(rsize) >= 3):
+                    new_regions.append(copy.deepcopy(reg))
+                    continue
+                rx0, ry0, rz0 = int(rorig[0]), int(rorig[1]), int(rorig[2])
+                rsx, rsy, rsz = max(1, abs(int(rsize[0]))), max(1, abs(int(rsize[1]))), max(1, abs(int(rsize[2])))
+                rx1, ry1, rz1 = rx0 + rsx - 1, ry0 + rsy - 1, rz0 + rsz - 1
+
+            tp0 = _xform_block_pos((rx0, ry0, rz0), turns, mirror_axes, t_vec)
+            tp1 = _xform_block_pos((rx1, ry1, rz1), turns, mirror_axes, t_vec)
+            nx0, ny0, nz0 = min(tp0[0], tp1[0]), min(tp0[1], tp1[1]), min(tp0[2], tp1[2])
+            nx1, ny1, nz1 = max(tp0[0], tp1[0]), max(tp0[1], tp1[1]), max(tp0[2], tp1[2])
+
+            if cmin is not None and cmax is not None:
+                nx0 = max(nx0, cmin[0])
+                ny0 = max(ny0, cmin[1])
+                nz0 = max(nz0, cmin[2])
+                nx1 = min(nx1, cmax[0])
+                ny1 = min(ny1, cmax[1])
+                nz1 = min(nz1, cmax[2])
+                if nx0 > nx1 or ny0 > ny1 or nz0 > nz1:
+                    continue
+
+            nreg = copy.deepcopy(reg)
+            nreg["origin"] = [nx0, ny0, nz0]
+            nreg["size"] = [nx1 - nx0 + 1, ny1 - ny0 + 1, nz1 - nz0 + 1]
+            if "position" in nreg:
+                nreg["position"] = [nx0, ny0, nz0]
+            if "min" in nreg and "max" in nreg:
+                nreg["min"] = [nx0, ny0, nz0]
+                nreg["max"] = [nx1, ny1, nz1]
+            new_regions.append(nreg)
+        if new_regions:
+            out["regions"] = new_regions
+        else:
+            out.pop("regions", None)
+
     return out
 
 
@@ -5238,18 +5287,6 @@ def normalize_origin(
     dx, dy, dz = tx - min_x, ty - min_y, tz - min_z
     out = transform_circuit_dict(c, translate=(dx, dy, dz))
 
-    # Shift multi-region metadata origins if present
-    if isinstance(out.get("regions"), list):
-        new_regs: List[Dict[str, Any]] = []
-        for reg in out["regions"]:
-            if isinstance(reg, dict):
-                nr = copy.deepcopy(reg)
-                orig = nr.get("origin")
-                if isinstance(orig, (list, tuple)) and len(orig) >= 3:
-                    nr["origin"] = [int(orig[0]) + dx, int(orig[1]) + dy, int(orig[2]) + dz]
-                new_regs.append(nr)
-        out["regions"] = new_regs
-
     # Update `we_offset` so `we_offset' + local_pos' == we_offset + local_pos`
     raw_old_off = c.get("we_offset")
     has_old_off = isinstance(raw_old_off, (list, tuple)) and len(raw_old_off) >= 3
@@ -7502,3 +7539,519 @@ def check_piston_push_chains(circuit: Any, *, push_limit: int = 12) -> Dict[str,
         "violations": all_violations,
         "pistons": pistons_out,
     }
+
+
+# =============================================================================
+# WAVE 19: STATIC TIMING ANALYSIS (STA) & VCD STIMULUS REPLAY
+# =============================================================================
+
+def _sta_component_delay_gt(blk: Dict[str, Any]) -> int:
+    """Exact Java 1.21.4 component propagation delay in Game Ticks (GT)."""
+    bt = _net_block_kind(blk)
+    if bt == "repeater":
+        return 2 * max(1, min(4, int(blk.get("delay", 1) or 1)))
+    if bt in ("comparator", "torch", "observer", "copper_bulb") or bt.endswith("_copper_bulb"):
+        return 2
+    if bt in ("piston", "sticky_piston"):
+        return 3
+    if bt == "dust":
+        return 0
+    return 0
+
+
+def analyze_timing_paths(
+    circuit: Any,
+    target_gt: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Static Timing Analysis (STA) walking the redstone netlist DAG with exact Java 1.21.4 delays.
+
+    Delays (GT):
+      - repeater: `2 * delay` (2..8 GT)
+      - comparator: `2` GT
+      - torch: `2` GT
+      - observer: `2` GT
+      - copper_bulb: `2` GT
+      - piston / sticky_piston: `3` GT
+      - dust / wire: `0` GT
+
+    Computes `critical_path_gt`, `critical_path_nodes`, `critical_path_edges`,
+    `min_arrival_gt` & `max_arrival_gt` per output port, `slack_by_path` (when `target_gt` given),
+    and `reconvergent_skew_warnings` where two paths from the same input/fanout converge at a
+    gate with `|t_a - t_b| > 0`.
+    """
+    c = _coerce_circuit_dict(circuit)
+    cname = str(c.get("name") or "circuit")
+    pos_map: Dict[Pos, Dict[str, Any]] = {}
+    for b in c.get("blocks") or []:
+        if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3:
+            pos_map[(int(b["pos"][0]), int(b["pos"][1]), int(b["pos"][2]))] = b
+
+    in_port_by_pos: Dict[Pos, str] = {}
+    in_port_order: List[Tuple[str, Pos]] = []
+    for p in c.get("inputs") or []:
+        if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3:
+            pt = (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+            pname = str(p.get("name") or "IN")
+            in_port_by_pos[pt] = pname
+            in_port_order.append((pname, pt))
+
+    out_port_by_pos: Dict[Pos, str] = {}
+    out_port_order: List[Tuple[str, Pos]] = []
+    for p in c.get("outputs") or []:
+        if isinstance(p, dict) and p.get("pos") and len(p["pos"]) >= 3:
+            pt = (int(p["pos"][0]), int(p["pos"][1]), int(p["pos"][2]))
+            pname = str(p.get("name") or "OUT")
+            out_port_by_pos[pt] = pname
+            out_port_order.append((pname, pt))
+
+    net_rep = analyze_redstone_nets(c)
+    raw_adj: Dict[Pos, Set[Pos]] = {}
+    edge_net_id: Dict[Tuple[Pos, Pos], str] = {}
+    all_nodes: Set[Pos] = set(in_port_by_pos.keys()) | set(out_port_by_pos.keys())
+
+    def _add_raw_edge(u: Pos, v: Pos, net_id: Optional[str] = None) -> None:
+        if u == v:
+            return
+        raw_adj.setdefault(u, set()).add(v)
+        raw_adj.setdefault(v, set())
+        all_nodes.add(u)
+        all_nodes.add(v)
+        if net_id is not None and (u, v) not in edge_net_id:
+            edge_net_id[(u, v)] = net_id
+
+    for n in net_rep.get("nets") or []:
+        nid = str(n.get("net_id") or "")
+        drvs = [tuple(int(x) for x in d["pos"]) for d in (n.get("drivers") or [])]
+        snks = [tuple(int(x) for x in s["pos"]) for s in (n.get("sinks") or [])]
+        dust_pts = {tuple(int(x) for x in dp) for dp in (n.get("dust_positions") or [])}
+
+        # Include input/output ports sitting directly on dust wire
+        eff_drvs = list(drvs)
+        for dp in sorted(dust_pts):
+            if dp in in_port_by_pos and dp not in eff_drvs:
+                eff_drvs.append(dp)
+        eff_snks = list(snks)
+        for dp in sorted(dust_pts):
+            if dp in out_port_by_pos and dp not in eff_snks:
+                eff_snks.append(dp)
+
+        for u in eff_drvs:
+            for v in eff_snks:
+                _add_raw_edge(u, v, nid)
+
+    # Observer watch edges, repeater side-locks, and comparator reading copper_bulb / state blocks
+    for pos, blk in pos_map.items():
+        bt = _net_block_kind(blk)
+        px, py, pz = pos
+        if bt == "observer":
+            fac = str(blk.get("facing") or "west").lower()
+            dx, dy, dz = _DIR6_DELTA.get(fac, (-1, 0, 0))
+            watched = (px + dx, py + dy, pz + dz)
+            wblk = pos_map.get(watched)
+            if wblk is not None:
+                wbt = _net_block_kind(wblk)
+                if wbt in (
+                    "observer", "repeater", "comparator", "torch",
+                    "piston", "sticky_piston", "lamp", "copper_bulb",
+                    "note_block", "dust", "lever", "button",
+                ) or wbt.endswith("_copper_bulb"):
+                    _add_raw_edge(watched, pos)
+        elif bt == "repeater":
+            fac = str(blk.get("facing") or "east").lower()
+            for sdir in _SIDE_DIRS_4.get(fac, ("north", "south")):
+                sd = _DIR6_DELTA[sdir]
+                spos = (px + sd[0], py + sd[1], pz + sd[2])
+                sblk = pos_map.get(spos)
+                if sblk is not None and _net_block_kind(sblk) in ("repeater", "comparator"):
+                    sfac = str(sblk.get("facing") or "east").lower()
+                    if sfac == _OPP_DIR6.get(sdir):
+                        _add_raw_edge(spos, pos)
+        elif bt == "comparator":
+            fac = str(blk.get("facing") or "east").lower()
+            rear_d = _DIR6_DELTA.get(_OPP_DIR6.get(fac, "west"), (-1, 0, 0))
+            rpos = (px + rear_d[0], py + rear_d[1], pz + rear_d[2])
+            rblk = pos_map.get(rpos)
+            if rblk is not None:
+                rbt = _net_block_kind(rblk)
+                if rbt == "copper_bulb" or rbt.endswith("_copper_bulb") or rbt in ("container", "lectern", "chiseled_bookshelf", "cauldron"):
+                    _add_raw_edge(rpos, pos)
+
+    for nd in all_nodes:
+        raw_adj.setdefault(nd, set())
+
+    # Break any back-edges via deterministic DFS so STA never hangs on oscillators/loops
+    dfs_state: Dict[Pos, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    dag_adj: Dict[Pos, List[Pos]] = {nd: [] for nd in all_nodes}
+    dag_preds: Dict[Pos, List[Pos]] = {nd: [] for nd in all_nodes}
+    back_edges: List[Tuple[Pos, Pos]] = []
+
+    dfs_roots: List[Pos] = []
+    seen_roots: Set[Pos] = set()
+    for _pname, ipt in in_port_order:
+        if ipt in all_nodes and ipt not in seen_roots:
+            dfs_roots.append(ipt)
+            seen_roots.add(ipt)
+    # Add zero-indegree nodes first, then any remaining nodes in sorted order
+    raw_indeg: Dict[Pos, int] = {nd: 0 for nd in all_nodes}
+    for u, nbrs in raw_adj.items():
+        for v in nbrs:
+            raw_indeg[v] = raw_indeg.get(v, 0) + 1
+    for nd in sorted(all_nodes):
+        if raw_indeg.get(nd, 0) == 0 and nd not in seen_roots:
+            dfs_roots.append(nd)
+            seen_roots.add(nd)
+    for nd in sorted(all_nodes):
+        if nd not in seen_roots:
+            dfs_roots.append(nd)
+            seen_roots.add(nd)
+
+    for root in dfs_roots:
+        if dfs_state.get(root, 0) != 0:
+            continue
+        dfs_state[root] = 1
+        stack: List[Tuple[Pos, List[Pos], int]] = [(root, sorted(raw_adj.get(root, ())), 0)]
+        while stack:
+            u, nbrs, idx = stack[-1]
+            if idx >= len(nbrs):
+                dfs_state[u] = 2
+                stack.pop()
+                continue
+            v = nbrs[idx]
+            stack[-1] = (u, nbrs, idx + 1)
+            st_v = dfs_state.get(v, 0)
+            if st_v == 1:
+                back_edges.append((u, v))
+            else:
+                dag_adj[u].append(v)
+                dag_preds[v].append(u)
+                if st_v == 0:
+                    dfs_state[v] = 1
+                    stack.append((v, sorted(raw_adj.get(v, ())), 0))
+
+    # Topological order on acyclic DAG via Kahn's algorithm
+    in_deg: Dict[Pos, int] = {nd: len(dag_preds[nd]) for nd in all_nodes}
+    ready: deque[Pos] = deque(sorted(nd for nd, d in in_deg.items() if d == 0))
+    topo: List[Pos] = []
+    while ready:
+        u = ready.popleft()
+        topo.append(u)
+        for v in dag_adj[u]:
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                ready.append(v)
+
+    node_delay: Dict[Pos, int] = {nd: _sta_component_delay_gt(pos_map.get(nd, {})) for nd in all_nodes}
+
+    # Global source seeds: declared input ports, or all 0-indegree nodes when no inputs declared
+    source_nodes: Set[Pos] = set(in_port_by_pos.keys())
+    if not source_nodes:
+        source_nodes = {nd for nd in all_nodes if len(dag_preds[nd]) == 0}
+    else:
+        # Also seed any 0-indegree node that feeds into an output not reached by declared inputs
+        for nd in all_nodes:
+            if len(dag_preds[nd]) == 0 and nd not in source_nodes and nd not in out_port_by_pos:
+                bt = _net_block_kind(pos_map.get(nd, {}))
+                if bt in ("lever", "button", "redstone_block", "torch", "observer", "daylight_detector", "container"):
+                    source_nodes.add(nd)
+
+    min_arr: Dict[Pos, int] = {}
+    max_arr: Dict[Pos, int] = {}
+    max_pred: Dict[Pos, Optional[Pos]] = {}
+
+    for nd in topo:
+        d_nd = node_delay[nd]
+        preds_reach = [u for u in dag_preds[nd] if u in max_arr]
+        if nd in in_port_by_pos and not preds_reach:
+            min_arr[nd] = d_nd
+            max_arr[nd] = d_nd
+            max_pred[nd] = None
+        elif preds_reach:
+            best_min = min(min_arr[u] + d_nd for u in preds_reach)
+            best_u = max(preds_reach, key=lambda u: (max_arr[u], u))
+            best_max = max_arr[best_u] + d_nd
+            if nd in source_nodes:
+                if d_nd < best_min:
+                    best_min = d_nd
+                if d_nd > best_max:
+                    best_max = d_nd
+                    best_u = None  # type: ignore[assignment]
+            min_arr[nd] = best_min
+            max_arr[nd] = best_max
+            max_pred[nd] = best_u
+        elif nd in source_nodes:
+            min_arr[nd] = d_nd
+            max_arr[nd] = d_nd
+            max_pred[nd] = None
+
+    def _node_meta(p: Pos) -> Dict[str, Any]:
+        blk = pos_map.get(p, {})
+        port = in_port_by_pos.get(p) or out_port_by_pos.get(p)
+        return {
+            "pos": [p[0], p[1], p[2]],
+            "type": _net_block_kind(blk),
+            "port": port,
+            "delay_gt": node_delay.get(p, 0),
+            "arrival_gt": max_arr.get(p, 0),
+            "min_arrival_gt": min_arr.get(p, 0),
+        }
+
+    def _reconstruct_max_path(target_p: Pos, pred_map: Dict[Pos, Optional[Pos]]) -> List[Pos]:
+        seq: List[Pos] = []
+        seen_p: Set[Pos] = set()
+        cur: Optional[Pos] = target_p
+        while cur is not None and cur not in seen_p:
+            seen_p.add(cur)
+            seq.append(cur)
+            cur = pred_map.get(cur)
+        seq.reverse()
+        return seq
+
+    # Per-output-port arrival times & per (input -> output) path breakdown
+    min_arrival_gt: Dict[str, int] = {}
+    max_arrival_gt: Dict[str, int] = {}
+    paths_out: List[Dict[str, Any]] = []
+    slack_by_path: Dict[str, int] = {}
+
+    for oname, opt in out_port_order:
+        if opt in max_arr:
+            min_arrival_gt[oname] = int(min_arr[opt])
+            max_arrival_gt[oname] = int(max_arr[opt])
+
+    # Run per-source DP for exact (input -> output) paths AND reconvergent skew detection
+    candidate_origins: List[Pos] = []
+    seen_orig: Set[Pos] = set()
+    for _pname, ipt in in_port_order:
+        if ipt in all_nodes and ipt not in seen_orig:
+            candidate_origins.append(ipt)
+            seen_orig.add(ipt)
+    for nd in topo:
+        if len(dag_adj[nd]) >= 2 and nd not in seen_orig:
+            candidate_origins.append(nd)
+            seen_orig.add(nd)
+
+    reconvergent_skew_warnings: List[Dict[str, Any]] = []
+    seen_skew_keys: Set[Tuple[Pos, Pos]] = set()
+    out_set = {opt for _, opt in out_port_order}
+
+    for src in candidate_origins:
+        s_min: Dict[Pos, int] = {src: node_delay[src]}
+        s_max: Dict[Pos, int] = {src: node_delay[src]}
+        s_pred: Dict[Pos, Optional[Pos]] = {src: None}
+
+        for nd in topo:
+            if nd == src:
+                continue
+            r_preds = [u for u in dag_preds[nd] if u in s_max]
+            if not r_preds:
+                continue
+            d_nd = node_delay[nd]
+            u_fast = min(r_preds, key=lambda u: (s_min[u], u))
+            u_slow = max(r_preds, key=lambda u: (s_max[u], u))
+            t_fast = s_min[u_fast] + d_nd
+            t_slow = s_max[u_slow] + d_nd
+            s_min[nd] = t_fast
+            s_max[nd] = t_slow
+            s_pred[nd] = u_slow
+
+            # True reconvergent fanout: >= 2 DISTINCT predecessors of `nd` reachable from `src` with different arrival times
+            if len(r_preds) >= 2 and u_fast != u_slow and (t_slow - t_fast) > 0:
+                if (src, nd) not in seen_skew_keys:
+                    seen_skew_keys.add((src, nd))
+                    src_lbl = in_port_by_pos.get(src) or f"{_net_block_kind(pos_map.get(src, {}))}@{list(src)}"
+                    nd_lbl = out_port_by_pos.get(nd) or f"{_net_block_kind(pos_map.get(nd, {}))}@{list(nd)}"
+                    reconvergent_skew_warnings.append(
+                        {
+                            "source_pos": [src[0], src[1], src[2]],
+                            "source_port": in_port_by_pos.get(src),
+                            "source_type": _net_block_kind(pos_map.get(src, {})),
+                            "converge_pos": [nd[0], nd[1], nd[2]],
+                            "converge_port": out_port_by_pos.get(nd),
+                            "converge_type": _net_block_kind(pos_map.get(nd, {})),
+                            "fast_path_gt": int(t_fast),
+                            "slow_path_gt": int(t_slow),
+                            "skew_gt": int(t_slow - t_fast),
+                            "fast_predecessor": [u_fast[0], u_fast[1], u_fast[2]],
+                            "slow_predecessor": [u_slow[0], u_slow[1], u_slow[2]],
+                            "message": (
+                                f"Reconvergent skew of {t_slow - t_fast} GT at {nd_lbl} from {src_lbl} "
+                                f"(fast={t_fast} GT vs slow={t_slow} GT)"
+                            ),
+                        }
+                    )
+
+        # Record input->output paths when src is a declared input port
+        if src in in_port_by_pos:
+            iname = in_port_by_pos[src]
+            for oname, opt in out_port_order:
+                if opt in s_max and opt in out_set:
+                    pkey = f"{iname}->{oname}"
+                    p_seq = _reconstruct_max_path(opt, s_pred)
+                    slack_v = (int(target_gt) - int(s_max[opt])) if target_gt is not None else None
+                    if slack_v is not None:
+                        slack_by_path[pkey] = slack_v
+                    paths_out.append(
+                        {
+                            "path": pkey,
+                            "input": iname,
+                            "output": oname,
+                            "min_gt": int(s_min[opt]),
+                            "max_gt": int(s_max[opt]),
+                            "skew_gt": int(s_max[opt] - s_min[opt]),
+                            "slack_gt": slack_v,
+                            "nodes": [
+                                {
+                                    "pos": [p[0], p[1], p[2]],
+                                    "type": _net_block_kind(pos_map.get(p, {})),
+                                    "port": in_port_by_pos.get(p) or out_port_by_pos.get(p),
+                                    "delay_gt": node_delay.get(p, 0),
+                                    "arrival_gt": int(s_max.get(p, 0)),
+                                }
+                                for p in p_seq
+                            ],
+                        }
+                    )
+
+    # Choose overall critical-path sink (prefer declared output ports; fall back to any reachable node)
+    crit_target: Optional[Pos] = None
+    if out_port_order:
+        reach_outs = [opt for _oname, opt in out_port_order if opt in max_arr]
+        if reach_outs:
+            crit_target = max(reach_outs, key=lambda p: (max_arr[p], p))
+    if crit_target is None and max_arr:
+        crit_target = max(max_arr.keys(), key=lambda p: (max_arr[p], p))
+
+    if crit_target is not None:
+        crit_gt = int(max_arr[crit_target])
+        crit_seq = _reconstruct_max_path(crit_target, max_pred)
+        crit_nodes = [_node_meta(p) for p in crit_seq]
+        crit_edges = [
+            {
+                "from": [crit_seq[i][0], crit_seq[i][1], crit_seq[i][2]],
+                "to": [crit_seq[i + 1][0], crit_seq[i + 1][1], crit_seq[i + 1][2]],
+                "net_id": edge_net_id.get((crit_seq[i], crit_seq[i + 1])),
+                "delay_gt": node_delay.get(crit_seq[i + 1], 0),
+                "arrival_gt": int(max_arr.get(crit_seq[i + 1], 0)),
+            }
+            for i in range(len(crit_seq) - 1)
+        ]
+    else:
+        crit_gt = 0
+        crit_nodes = []
+        crit_edges = []
+
+    # Populate slack_by_path for output ports if no input->output paths were emitted
+    if target_gt is not None and not slack_by_path:
+        if max_arrival_gt:
+            for oname, m_gt in max_arrival_gt.items():
+                slack_by_path[oname] = int(target_gt) - int(m_gt)
+        else:
+            slack_by_path["critical_path"] = int(target_gt) - crit_gt
+
+    reconvergent_skew_warnings.sort(key=lambda w: (-int(w["skew_gt"]), tuple(w["converge_pos"])))
+    node_arrivals = {
+        f"{p[0]},{p[1]},{p[2]}": {
+            "min_gt": int(min_arr[p]),
+            "max_gt": int(max_arr[p]),
+            "delay_gt": int(node_delay.get(p, 0)),
+        }
+        for p in sorted(max_arr.keys())
+    }
+    meets_timing = (crit_gt <= int(target_gt)) if target_gt is not None else None
+    worst_slack_gt = (int(target_gt) - crit_gt) if target_gt is not None else None
+
+    summary = (
+        f"STA [{cname}]: critical_path={crit_gt} GT ({len(crit_nodes)} nodes), "
+        f"{len(max_arrival_gt)} output(s), {len(reconvergent_skew_warnings)} skew warning(s)"
+        + (f", target={int(target_gt)} GT (slack={worst_slack_gt:+d} GT, {'PASS' if meets_timing else 'FAIL'})" if target_gt is not None else "")
+        + (f", {len(back_edges)} loop back-edge(s) broken" if back_edges else "")
+    )
+    return {
+        "circuit": cname,
+        "critical_path_gt": crit_gt,
+        "critical_path_nodes": crit_nodes,
+        "critical_path_edges": crit_edges,
+        "min_arrival_gt": min_arrival_gt,
+        "max_arrival_gt": max_arrival_gt,
+        "target_gt": int(target_gt) if target_gt is not None else None,
+        "meets_timing": meets_timing,
+        "worst_slack_gt": worst_slack_gt,
+        "slack_by_path": slack_by_path,
+        "paths": paths_out,
+        "reconvergent_skew_warnings": reconvergent_skew_warnings,
+        "skew_warning_count": len(reconvergent_skew_warnings),
+        "has_loops": len(back_edges) > 0,
+        "broken_back_edges": [
+            {"from": list(u), "to": list(v)} for u, v in back_edges
+        ],
+        "node_arrivals": node_arrivals,
+        "summary": summary,
+    }
+
+
+def vcd_to_actions(
+    vcd_or_path: Union[str, Path, Dict[str, Any]],
+    input_ports: Optional[Any] = None,
+    scale_gt: int = 1,
+) -> List[Dict[str, Any]]:
+    """Convert a parsed `.vcd` (or raw VCD text / `.vcd` file path) into an RSEngineMC `actions` list.
+
+    Each action has the form `{"gt": <int>, "type": "set_input", "port": <str>, "value": <int>}`.
+    - `input_ports`: optional collection of port names (or circuit dict/CircuitBuilder whose `inputs`
+      are extracted) used to filter which VCD channels become input stimuli. When `None`, all channels
+      in the VCD are included.
+    - `scale_gt`: positive integer multiplier applied to every VCD timestamp (default `1`).
+    """
+    scale = max(1, int(scale_gt))
+    if isinstance(vcd_or_path, dict) and isinstance(vcd_or_path.get("channels"), dict):
+        parsed = vcd_or_path
+    else:
+        parsed = parse_vcd(vcd_or_path)  # type: ignore[arg-type]
+
+    channels: Dict[str, List[int]] = parsed.get("channels") or {}
+    gt_range = parsed.get("gt_range") or [0, 0]
+    gt_start = int(gt_range[0]) if isinstance(gt_range, (list, tuple)) and gt_range else 0
+
+    allowed: Optional[Set[str]] = None
+    if input_ports is not None:
+        if hasattr(input_ports, "to_dict") and callable(input_ports.to_dict):
+            input_ports = input_ports.to_dict()
+        if isinstance(input_ports, dict) and isinstance(input_ports.get("inputs"), list):
+            allowed = {str(p["name"]) for p in input_ports["inputs"] if isinstance(p, dict) and p.get("name")}
+        elif isinstance(input_ports, str):
+            allowed = {input_ports}
+        else:
+            allowed = {str(p) for p in input_ports}
+
+    selected_channels = [
+        ch for ch in channels.keys() if (allowed is None or ch in allowed)
+    ]
+    ch_rank = {ch: idx for idx, ch in enumerate(selected_channels)}
+
+    actions: List[Dict[str, Any]] = []
+    for ch in selected_channels:
+        vals = [int(v) for v in (channels.get(ch) or [])]
+        if not vals:
+            continue
+        # Emit initial non-zero level at gt_start so initial HIGH inputs are faithfully replayed
+        if vals[0] != 0:
+            actions.append(
+                {
+                    "gt": gt_start * scale,
+                    "type": "set_input",
+                    "port": ch,
+                    "value": int(vals[0]),
+                }
+            )
+        for i in range(1, len(vals)):
+            if vals[i] != vals[i - 1]:
+                actions.append(
+                    {
+                        "gt": (gt_start + i) * scale,
+                        "type": "set_input",
+                        "port": ch,
+                        "value": int(vals[i]),
+                    }
+                )
+
+    actions.sort(key=lambda a: (int(a["gt"]), ch_rank.get(str(a["port"]), 0)))
+    return actions

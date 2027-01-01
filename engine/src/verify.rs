@@ -1210,8 +1210,8 @@ fn try_verify_direct_flat16_prog(
         let base_state = prog.base_state;
         let base_port = prog.base_port;
 
-        // Fast-path 1a: 16-lane SIMD batch verification (SSE2 + WASM simd128) for >= 16-vector equal-delay DAGs (e.g. analog_verify 256 vectors)!
-        if len >= 16 && n_in > 0 && n_out > 0 && !fail_fast {
+        // Fast-path 1a: 16-lane SIMD batch verification (SSE2 + WASM simd128) for >= 4-vector equal-delay DAGs (both `xor_verify` 4 vecs & `analog_verify` 256 vecs)!
+        if len >= 4 && n_in > 0 && n_out > 0 && !fail_fast {
             let mut passed = 0usize;
             let mut total_abs_err_u32 = 0u32;
             let mut total_outputs = 0usize;
@@ -4249,7 +4249,23 @@ fn count_hazards_flat16_with_base(
                 }
             }
             let hz = if lane > 0 {
-                prog.eval_dag_timed_hazards_x16(&init_out, &init_state, lane, &to_in, settle_ticks)
+                if prog.n <= 8 && prog.output_count == 1 && n_in <= 4 {
+                    let mut init_out8 = [[0u8; 16]; 8];
+                    let mut init_state8 = [[0u8; 16]; 8];
+                    let mut to_in4 = [[0u8; 16]; 4];
+                    for ni in 0..prog.n {
+                        init_out8[ni] = init_out[ni];
+                        if has_lamps {
+                            init_state8[ni] = init_state[ni];
+                        }
+                    }
+                    for ii in 0..n_in {
+                        to_in4[ii] = to_in[ii];
+                    }
+                    prog.eval_dag_timed_hazards_x16_n8_1out(&init_out8, &init_state8, lane, &to_in4, settle_ticks)
+                } else {
+                    prog.eval_dag_timed_hazards_x16(&init_out, &init_state, lane, &to_in, settle_ticks)
+                }
             } else {
                 0
             };

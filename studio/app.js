@@ -19,6 +19,8 @@ import {
 import {
   parseAnySchematicFile,
   parseMcfunctionText,
+  inspectRegionMcaBytes,
+  parseRegionMcaBytes,
   exportLitematicBytes,
   exportSchemBytes,
   exportSchemV3Bytes,
@@ -133,6 +135,9 @@ const TEMPLATE_LABELS = {
   witch_shulker_spider_combat_lab: 'Witch Potion, Dyed Shulker & Cave Spider Combat Lab',
   nether_gold_blaze_strider_farm: 'Nether Gold, Blaze & Cold Strider Farm',
   milestone_100_aquatic_sniffer_tnt_park: 'Milestone 100: Aquatic, Sniffer & TNT Park',
+  lingering_creeper_evoker_arena: 'Lingering Potion, Creeper Swell & Evoker Fangs Arena',
+  bee_goat_ravager_village_ranch: 'Beehive Harvest, Goat Ram & Ravager Stun Ranch',
+  bedrock_cauldron_bookshelf_pufferfish_lab: 'Potion Cauldron, Bookshelf & Pufferfish Lab',
 };
 
 function formatTemplateName(name) {
@@ -622,10 +627,19 @@ const state = {
   draftTimer: 0,
   profiler: {
     msptSamples: [],
+    drawCallSamples: [],
+    entitySamples: [],
     peakMspt: 0,
     phaseCounts: [0, 0, 0, 0, 0, 0],
     lastPhaseGt: -1,
     lastUiMs: 0,
+  },
+  mcaPicker: {
+    buf: null,
+    fileName: '',
+    info: null,
+    merge: false,
+    selectedChunk: null,
   },
   ssCalc: {
     mode: 'compare',
@@ -2431,6 +2445,7 @@ const waveform = {
   pins: [], // { key, pos, label, analog }
   samples: new Map(), // gt -> Map<channelKey, number>
   phases: new Map(), // gt -> Set<number>
+  goldenVcd: null, // { fileName, parsed, byChannelKey: Map<string, sig>, mismatches: number[], mismatchIdx: number }
   dragging: false,
   _w: 0,
   _h: 0,
@@ -2440,7 +2455,13 @@ const waveform = {
   reset(clearPins = true) {
     this.samples.clear();
     this.phases.clear();
-    if (clearPins) this.pins = [];
+    if (clearPins) {
+      this.pins = [];
+      this.goldenVcd = null;
+      this.syncGoldenVcdUi();
+    } else if (this.goldenVcd) {
+      this.recomputeGoldenDiff();
+    }
     this.syncPinButton();
     if (this.open) this.draw();
   },
@@ -2684,10 +2705,12 @@ const waveform = {
     const endGt = startGt + cols;
     const st = state.tlState;
     const channels = this.getChannels();
+    if (this.goldenVcd) this.recomputeGoldenDiff(channels);
 
     const meta = $('waveMeta');
     if (meta) {
-      meta.textContent = `${plural(channels.length, 'signal')} · ${this.samples.size} ticks`;
+      const vcdNote = this.goldenVcd ? ` · VCD ${this.goldenVcd.byChannelKey.size} matched` : '';
+      meta.textContent = `${plural(channels.length, 'signal')} · ${this.samples.size} ticks${vcdNote}`;
     }
 
     // Left label gutter background
@@ -2824,6 +2847,60 @@ const waveform = {
         prevGt = gt;
       }
       ctx.stroke();
+
+      // Golden VCD overlay: crimson mismatch intervals + dashed cyan ghost trace
+      const gSig = this.goldenVcd?.byChannelKey?.get(ch.key);
+      if (gSig && gSig.transitions.length) {
+        // 1. Shade mismatch ticks crimson
+        for (let gt = startGt; gt <= endGt; gt++) {
+          const liveV = this.samples.get(gt)?.get(ch.key);
+          if (liveV === undefined || liveV === -1) continue;
+          const gV = lookupVcdSignalAt(gSig, gt);
+          if (gV === undefined || gV === -1) continue;
+          const normLive = ch.analog ? liveV : (liveV > 0 ? 1 : 0);
+          const normGold = ch.analog ? gV : (gV > 0 ? 1 : 0);
+          if (normLive !== normGold) {
+            const x0 = LABEL_W + (gt - startGt) * TICK_W;
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.28)';
+            ctx.fillRect(x0, yTop + 1, TICK_W, rowH - 2);
+            ctx.fillStyle = '#ef4444';
+            ctx.fillRect(x0, yTop + 1, TICK_W, 2);
+          }
+        }
+        // 2. Dashed cyan ghost line for golden trace
+        ctx.save();
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        let gPrevY = null;
+        let gPrevGt = null;
+        for (let gt = startGt; gt <= endGt; gt++) {
+          const gv = lookupVcdSignalAt(gSig, gt);
+          if (gv === undefined || gv === -1) {
+            gPrevY = null;
+            gPrevGt = null;
+            continue;
+          }
+          const x0 = LABEL_W + (gt - startGt) * TICK_W;
+          const x1 = x0 + TICK_W;
+          const gy = ch.analog
+            ? yLo - (Math.min(15, Math.max(0, gv)) / 15) * spanY
+            : (gv > 0 ? yHi : yLo);
+          if (gPrevY !== null && gPrevGt === gt - 1) {
+            ctx.lineTo(x0, gPrevY);
+            ctx.lineTo(x0, gy);
+          } else {
+            ctx.moveTo(x0, gy);
+          }
+          ctx.lineTo(x1, gy);
+          gPrevY = gy;
+          gPrevGt = gt;
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
 
       // Analog numeric labels centered on contiguous positive runs
       if (ch.analog) {
@@ -2976,9 +3053,351 @@ const waveform = {
     }
     if ($('btnWaveCapture')) $('btnWaveCapture').onclick = guard(() => this.capture());
     if ($('btnWaveVcd')) $('btnWaveVcd').onclick = guard(() => exportCurrentCircuit('vcd'));
+    if ($('btnWaveLoadVcd')) $('btnWaveLoadVcd').onclick = () => $('vcdFileInput')?.click();
+    if ($('vcdFileInput')) {
+      $('vcdFileInput').onchange = guard(async (e) => {
+        const f = e.target.files?.[0];
+        e.target.value = '';
+        if (!f) return;
+        const txt = await f.text();
+        this.loadGoldenVcd(txt, f.name);
+      });
+    }
+    if ($('btnWaveReplayVcd')) $('btnWaveReplayVcd').onclick = guard(() => this.replayGoldenVcdInputs());
+    if ($('btnWaveClearVcd')) $('btnWaveClearVcd').onclick = () => this.clearGoldenVcd();
+    if ($('btnWaveDiffPrev')) $('btnWaveDiffPrev').onclick = guard(() => this.jumpGoldenMismatch(-1));
+    if ($('btnWaveDiffNext')) $('btnWaveDiffNext').onclick = guard(() => this.jumpGoldenMismatch(1));
     if ($('btnWaveClearPins')) $('btnWaveClearPins').onclick = () => this.clearPins();
   },
+
+  matchGoldenChannels(parsed, channels = this.getChannels()) {
+    const byNorm = new Map();
+    for (let i = 0; i < (parsed?.signals || []).length; i++) {
+      const s = parsed.signals[i];
+      const nRef = normalizeVcdRef(s.ref);
+      if (nRef && !byNorm.has(nRef)) byNorm.set(nRef, s);
+      if (s.scope) {
+        const full = normalizeVcdRef(`${s.scope}_${s.ref}`);
+        if (full && !byNorm.has(full)) byNorm.set(full, s);
+      }
+    }
+    const matched = new Map();
+    for (let i = 0; i < channels.length; i++) {
+      const ch = channels[i];
+      const candidates = [
+        ch.name,
+        ch.label,
+        String(ch.key || '').replace(/^(in|out|pin):/, ''),
+        ch.key,
+      ];
+      for (const c of candidates) {
+        const nc = normalizeVcdRef(c);
+        if (!nc) continue;
+        const hit = byNorm.get(nc) || byNorm.get(`s_${nc}`);
+        if (hit) {
+          matched.set(ch.key, hit);
+          break;
+        }
+      }
+    }
+    return matched;
+  },
+
+  syncGoldenVcdUi() {
+    const pill = $('waveVcdDiffPill');
+    const prevBtn = $('btnWaveDiffPrev');
+    const nextBtn = $('btnWaveDiffNext');
+    const repBtn = $('btnWaveReplayVcd');
+    const clrBtn = $('btnWaveClearVcd');
+    const g = this.goldenVcd;
+    if (!g) {
+      if (pill) pill.hidden = true;
+      if (prevBtn) prevBtn.hidden = true;
+      if (nextBtn) nextBtn.hidden = true;
+      if (clrBtn) clrBtn.hidden = true;
+      if (repBtn) repBtn.disabled = true;
+      return;
+    }
+    const nMis = g.mismatches.length;
+    if (pill) {
+      pill.hidden = false;
+      pill.classList.toggle('is-diff', nMis > 0);
+      pill.textContent = nMis === 0
+        ? 'PASS · 0 Mismatches'
+        : `DIFF · ${nMis} Mismatch${nMis === 1 ? '' : 'es'}`;
+    }
+    if (prevBtn) prevBtn.hidden = nMis === 0;
+    if (nextBtn) nextBtn.hidden = nMis === 0;
+    if (clrBtn) clrBtn.hidden = false;
+    if (repBtn) {
+      const hasInputSig = Array.from(g.byChannelKey.keys()).some((k) => k.startsWith('in:'));
+      repBtn.disabled = !hasInputSig;
+    }
+  },
+
+  recomputeGoldenDiff(channels = this.getChannels()) {
+    const g = this.goldenVcd;
+    if (!g) return [];
+    g.byChannelKey = this.matchGoldenChannels(g.parsed, channels);
+    const misSet = new Set();
+    const chMap = new Map(channels.map((c) => [c.key, c]));
+    for (const [gt, row] of this.samples.entries()) {
+      for (const [key, gSig] of g.byChannelKey.entries()) {
+        const liveV = row.get(key);
+        if (liveV === undefined || liveV === -1) continue;
+        const gV = lookupVcdSignalAt(gSig, gt);
+        if (gV === undefined || gV === -1) continue;
+        const ch = chMap.get(key);
+        const normLive = ch?.analog ? liveV : (liveV > 0 ? 1 : 0);
+        const normGold = ch?.analog ? gV : (gV > 0 ? 1 : 0);
+        if (normLive !== normGold) {
+          misSet.add(gt);
+          break;
+        }
+      }
+    }
+    g.mismatches = Array.from(misSet).sort((a, b) => a - b);
+    if (g.mismatchIdx >= g.mismatches.length) g.mismatchIdx = g.mismatches.length ? 0 : -1;
+    this.syncGoldenVcdUi();
+    return g.mismatches;
+  },
+
+  loadGoldenVcd(text, fileName = 'golden.vcd') {
+    const parsed = parseVcdText(text);
+    if (!parsed.signals.length) {
+      toast('No valid VCD signals found in file.', 3200);
+      return null;
+    }
+    const channels = this.getChannels();
+    const byChannelKey = this.matchGoldenChannels(parsed, channels);
+    this.goldenVcd = { fileName, parsed, byChannelKey, mismatches: [], mismatchIdx: -1 };
+    if (!this.open) this.setOpen(true);
+    if (state.tlState && this.samples.size === 0) this.sample(state.tlState);
+    const mis = this.recomputeGoldenDiff(channels);
+    this.draw();
+    toast(`Loaded VCD ${fileName} (${byChannelKey.size}/${parsed.signals.length} signals matched · ${mis.length ? `${mis.length} mismatches` : 'PASS'})`, 3200);
+    return this.goldenVcd;
+  },
+
+  clearGoldenVcd() {
+    if (!this.goldenVcd) return;
+    this.goldenVcd = null;
+    this.syncGoldenVcdUi();
+    if (this.open) this.draw();
+    toast('Cleared golden VCD overlay');
+  },
+
+  jumpGoldenMismatch(dir = 1) {
+    const g = this.goldenVcd;
+    if (!g || !g.mismatches.length) return;
+    const len = g.mismatches.length;
+    if (g.mismatchIdx < 0) g.mismatchIdx = dir >= 0 ? 0 : len - 1;
+    else g.mismatchIdx = (g.mismatchIdx + (dir >= 0 ? 1 : -1) + len) % len;
+    const gt = g.mismatches[g.mismatchIdx];
+    stopPlayback();
+    seekTimeline(gt);
+    if (this.open) this.draw();
+    toast(`VCD mismatch ${g.mismatchIdx + 1}/${len} at GT ${gt}`, 2000);
+  },
+
+  replayGoldenVcdInputs() {
+    const g = this.goldenVcd;
+    if (!g || state.timelineId === null || !state.engine) {
+      toast('Load a golden .vcd with matching input signals first.');
+      return null;
+    }
+    stopPlayback();
+    const channels = this.getChannels();
+    g.byChannelKey = this.matchGoldenChannels(g.parsed, channels);
+    const byGt = new Map();
+    let maxTargetGt = Math.min(2000, Math.max(g.parsed.maxGt | 0, state.tlState?.max_gt | 0));
+    let transCount = 0;
+    for (let i = 0; i < channels.length; i++) {
+      const ch = channels[i];
+      if (ch.kind !== 'in') continue;
+      const sig = g.byChannelKey.get(ch.key);
+      if (!sig || !sig.transitions.length) continue;
+      for (let ti = 0; ti < sig.transitions.length; ti++) {
+        const [tGt, rawVal] = sig.transitions[ti];
+        if (tGt < 0 || tGt > 2000 || rawVal < 0) continue;
+        const val = ch.analog ? Math.max(0, Math.min(15, rawVal | 0)) : (rawVal > 0 ? 1 : 0);
+        let list = byGt.get(tGt);
+        if (!list) { list = []; byGt.set(tGt, list); }
+        list.push({ port: ch.name, val });
+        if (tGt > maxTargetGt) maxTargetGt = Math.min(2000, tGt);
+        transCount++;
+      }
+    }
+    if (!transCount) {
+      toast('No matching input port transitions in loaded VCD.');
+      return null;
+    }
+    // Reset to GT 0 and replay input transitions step by step
+    state.tlState = state.engine.call('timeline_seek', { timeline_id: state.timelineId, gt: 0 });
+    rebuildBlockIndex(state.tlState?.blocks);
+    this.samples.clear();
+    this.phases.clear();
+    ruler.reset();
+    for (let gt = 0; gt <= maxTargetGt; gt++) {
+      const edits = byGt.get(gt);
+      if (edits) {
+        for (let ei = 0; ei < edits.length; ei++) {
+          const ed = edits[ei];
+          const res = state.engine.call('timeline_edit_at', {
+            timeline_id: state.timelineId,
+            gt,
+            action: { type: 'set_input', port: ed.port, value: ed.val },
+          });
+          if (res?.state) {
+            state.tlState = res.state;
+            rebuildBlockIndex(state.tlState?.blocks);
+          }
+        }
+      }
+      this.sample(state.tlState);
+      try {
+        const sub = state.engine.call('timeline_subticks', { timeline_id: state.timelineId, gt });
+        const evs = sub?.events || [];
+        ruler.record(gt, evs.length);
+        this.recordPhases(gt, evs);
+      } catch {}
+      if (gt < maxTargetGt) {
+        state.tlState = state.engine.call('timeline_step', { timeline_id: state.timelineId, ticks: 1 });
+        rebuildBlockIndex(state.tlState?.blocks);
+      }
+    }
+    renderTimelineState(false);
+    const mis = this.recomputeGoldenDiff(channels);
+    if (!this.open) this.setOpen(true);
+    else this.draw();
+    toast(`Replayed ${plural(transCount, 'input transition')} across ${maxTargetGt + 1} ticks — ${mis.length ? `DIFF (${mis.length} mismatches)` : 'PASS (0 mismatches)'}`, 3800);
+    return { transitions: transCount, ticks: maxTargetGt + 1, mismatches: mis.length };
+  },
 };
+
+function normalizeVcdRef(name) {
+  return String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+function parseVcdText(text) {
+  const src = String(text || '');
+  const signals = [];
+  const byId = new Map();
+  const scopeStack = [];
+  let timescale = '50ms';
+  let inDefs = true;
+  let maxGt = 0;
+  let curGt = 0;
+
+  // Header directive parsing up to $enddefinitions $end
+  const endDefsMatch = /\$enddefinitions\b[\s\S]*?\$end\b/i.exec(src);
+  const headerPart = endDefsMatch ? src.slice(0, endDefsMatch.index) : src;
+  const bodyPart = endDefsMatch ? src.slice(endDefsMatch.index + endDefsMatch[0].length) : '';
+
+  const cmdRe = /\$(scope|upscope|var|timescale)\b([\s\S]*?)\$end\b/gi;
+  let m;
+  while ((m = cmdRe.exec(headerPart)) !== null) {
+    const kw = m[1].toLowerCase();
+    const body = m[2].trim();
+    if (kw === 'timescale') {
+      timescale = body.replace(/\s+/g, ' ');
+    } else if (kw === 'scope') {
+      const parts = body.split(/\s+/);
+      scopeStack.push(parts[1] || parts[0] || '');
+    } else if (kw === 'upscope') {
+      scopeStack.pop();
+    } else if (kw === 'var') {
+      const parts = body.split(/\s+/);
+      // $var <type> <size> <id> <ref> [bitrange]
+      if (parts.length >= 4) {
+        const width = Math.max(1, parseInt(parts[1], 10) || 1);
+        const id = parts[2];
+        const ref = parts[3];
+        if (!byId.has(id)) {
+          const sig = { id, ref, scope: scopeStack.join('.'), width, transitions: [] };
+          signals.push(sig);
+          byId.set(id, sig);
+        }
+      }
+    }
+  }
+  inDefs = false;
+  if (!inDefs && bodyPart) {
+    const pushVal = (id, val) => {
+      const sig = byId.get(id);
+      if (!sig) return;
+      const tr = sig.transitions;
+      if (tr.length && tr[tr.length - 1][0] === curGt) {
+        tr[tr.length - 1][1] = val;
+      } else if (!tr.length || tr[tr.length - 1][1] !== val) {
+        tr.push([curGt, val]);
+      }
+    };
+    const lines = bodyPart.split(/\r?\n/);
+    let inComment = false;
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li].trim();
+      if (!line) continue;
+      if (inComment) {
+        if (/\$end\b/i.test(line)) inComment = false;
+        continue;
+      }
+      if (line.startsWith('$comment')) {
+        if (!/\$end\b/i.test(line)) inComment = true;
+        continue;
+      }
+      // Split tokens within line while preserving vector pairs ("b0101 id")
+      const tokens = line.split(/\s+/);
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        if (!tok) continue;
+        if (tok.startsWith('$')) continue;
+        if (tok[0] === '#') {
+          const t = parseInt(tok.slice(1), 10);
+          if (Number.isFinite(t) && t >= 0) {
+            curGt = t;
+            if (curGt > maxGt) maxGt = curGt;
+          }
+          continue;
+        }
+        const c0 = tok[0];
+        if ((c0 === 'b' || c0 === 'B') && ti + 1 < tokens.length) {
+          const bits = tok.slice(1).toLowerCase();
+          const id = tokens[++ti];
+          const val = /[xz]/.test(bits) ? -1 : parseInt(bits, 2);
+          pushVal(id, Number.isFinite(val) ? val : -1);
+          continue;
+        }
+        if ((c0 === 'r' || c0 === 'R') && ti + 1 < tokens.length) {
+          const num = parseFloat(tok.slice(1));
+          const id = tokens[++ti];
+          pushVal(id, Number.isFinite(num) ? Math.round(num) : -1);
+          continue;
+        }
+        if ((c0 === '0' || c0 === '1' || c0 === 'x' || c0 === 'X' || c0 === 'z' || c0 === 'Z') && tok.length >= 2) {
+          const id = tok.slice(1);
+          const val = c0 === '1' ? 1 : (c0 === '0' ? 0 : -1);
+          pushVal(id, val);
+        }
+      }
+    }
+  }
+  return { signals, maxGt, timescale };
+}
+
+function lookupVcdSignalAt(sig, gt) {
+  const tr = sig?.transitions;
+  if (!tr || !tr.length) return undefined;
+  if (gt < tr[0][0]) return undefined;
+  let lo = 0;
+  let hi = tr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (tr[mid][0] <= gt) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return hi >= 0 ? tr[hi][1] : undefined;
+}
 
 function vcdSignalId(index) {
   let n = index | 0;
@@ -3121,6 +3540,28 @@ function updateSelectionPill(pos = state.selectedPos) {
   else if (typeof blk.signal === 'number') extra = `SS ${blk.signal}`;
   else if (typeof blk.power === 'number') extra = `Pwr ${blk.power}`;
   $('selPillText').textContent = extra ? `${label} (${fmtPos(pos)}) · ${extra}` : `${label} (${fmtPos(pos)})`;
+  const t = String(blk.type || '').toLowerCase();
+  const canFlip =
+    t === 'lever' || t === 'button' || t.endsWith('_button') ||
+    t === 'lamp' || t === 'redstone_lamp' || t === 'copper_bulb' || t.endsWith('_copper_bulb') ||
+    t === 'daylight_detector' || t === 'trapdoor' || t.endsWith('_trapdoor') ||
+    t === 'iron_door' || t === 'oak_door' || t.endsWith('_door') ||
+    t === 'oak_fence_gate' || t.endsWith('_fence_gate');
+  const canDelay = t === 'repeater';
+  const canMode = t === 'comparator';
+  const canRot =
+    DIRECTIONAL_KINDS.has(t) || isDirectionalBlock(t) ||
+    blk.facing !== undefined || blk.props?.facing !== undefined || blk.props?.axis !== undefined;
+  if ($('btnSelPillFlip')) $('btnSelPillFlip').hidden = !canFlip;
+  if ($('btnSelPillDelay')) {
+    $('btnSelPillDelay').hidden = !canDelay;
+    if (canDelay) $('btnSelPillDelay').title = `Cycle repeater delay (currently ${blk.delay || 1}t)`;
+  }
+  if ($('btnSelPillMode')) {
+    $('btnSelPillMode').hidden = !canMode;
+    if (canMode) $('btnSelPillMode').title = `Toggle comparator mode (currently ${blk.mode === 'subtract' ? 'Subtract' : 'Compare'})`;
+  }
+  if ($('btnSelPillRot')) $('btnSelPillRot').hidden = !canRot;
   pill.hidden = false;
 }
 
@@ -3608,6 +4049,60 @@ function renderBlockQuickActions(blk) {
       onclick: guard(() => callTimelineTriggerRpc('timeline_compost_item', { pos: blk.pos, item: 'wheat' }, `Composted wheat at (${fmtPos(blk.pos)})`)),
     }, 'Compost Item'));
   }
+  if (bMcId === 'beehive' || bMcId === 'bee_nest') {
+    triggerBtns.push(
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Shear Beehive / Bee Nest for 3 Honeycomb (requires honey_level=5; calm if campfire below)',
+        onclick: guard(() => harvestBeehiveRpc({ pos: blk.pos, tool: 'shears', source: 'player' })),
+      }, 'Shear Hive'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Collect Honey Bottle with Glass Bottle (resets honey_level to 0)',
+        onclick: guard(() => harvestBeehiveRpc({ pos: blk.pos, tool: 'glass_bottle', source: 'player' })),
+      }, 'Bottle Honey'),
+    );
+  }
+  if (bMcId === 'cauldron' || bMcId === 'water_cauldron' || bMcId === 'potion_cauldron' || (blk.type === 'container' && blk.kind === 'cauldron')) {
+    triggerBtns.push(
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Pour Swiftness Potion into Cauldron (Bedrock potion cauldron parity, raises level)',
+        onclick: guard(() => interactCauldronRpc({ pos: blk.pos, action: 'pour_potion', potion: 'swiftness' })),
+      }, 'Pour Potion'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Dip arrows into Potion Cauldron to craft Tipped Arrows',
+        onclick: guard(() => interactCauldronRpc({ pos: blk.pos, action: 'dip_arrows', arrow_count: 16 })),
+      }, 'Dip Arrows'),
+    );
+  }
+  if (bMcId === 'chiseled_bookshelf') {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Interact with next Chiseled Bookshelf slot via WASM RPC (updates last_interacted_slot comparator SS 1..6)',
+      onclick: guard(() => {
+        let nextSlot = 0;
+        for (let si = 0; si < 6; si++) {
+          if (blk.props?.[`slot_${si}_occupied`] !== 'true') { nextSlot = si; break; }
+        }
+        interactBookshelfRpc({ pos: blk.pos, slot: nextSlot, book: 'book' });
+      }),
+    }, 'Interact Slot'));
+  }
+  if (isLecternBlock(blk)) {
+    triggerBtns.push(h('button', {
+      type: 'button',
+      class: 'sm',
+      title: 'Turn Lectern book page via WASM RPC (emits 2-GT lectern pulse + updates comparator SS)',
+      onclick: guard(() => interactBookshelfRpc({ pos: blk.pos, lectern_action: 'turn_page' })),
+    }, 'Turn Page'));
+  }
   if (triggerBtns.length) {
     rows.push(h('div', { class: 'action-row' },
       h('span', { class: 'action-label' }, 'Trigger'),
@@ -3636,6 +4131,18 @@ function renderBlockQuickActions(blk) {
         title: 'Throw Splash Weakness Potion at this block (prepares Zombie Villagers for Golden Apple cure)',
         onclick: guard(() => callTimelineTriggerRpc('timeline_throw_potion', { pos: blk.pos, potion: 'weakness', effect: 'weakness' }, `Threw Splash Weakness Potion at (${fmtPos(blk.pos)})`)),
       }, 'Splash Weakness'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Throw Lingering Poison Potion here (spawns shrinking area_effect_cloud)',
+        onclick: guard(() => launchLingeringRpc({ pos: [blk.pos[0] + 0.5, blk.pos[1] + 1.2, blk.pos[2] + 0.5], kind: 'lingering_potion', potion: 'poison' })),
+      }, 'Lingering Potion'),
+      h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Launch Dragon Fireball here (creates purple Dragon Breath cloud)',
+        onclick: guard(() => launchLingeringRpc({ pos: [blk.pos[0] + 0.5, blk.pos[1] + 1.5, blk.pos[2] + 0.5], kind: 'dragon_fireball' })),
+      }, 'Dragon Breath'),
       h('button', {
         type: 'button',
         class: 'sm',
@@ -4254,11 +4761,47 @@ function renderEntitiesList(entities, force = false) {
   const slice = entities.slice(0, 24);
   const sig = `${len}|${slice.map((e) => {
     const p = e.pos || [0, 0, 0];
-    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.variant || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.boots || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}`;
+    const effSig = [
+      e.levitation_ticks || 0, e.dolphins_grace_ticks || 0, e.fire_resistance_ticks || 0,
+      e.water_breathing_ticks || 0, e.poison_ticks || 0, e.weakness_ticks || 0,
+      e.slowness_ticks || 0, e.regeneration_ticks || 0, e.absorption_ticks || 0,
+      e.strength_ticks || 0, e.resistance_ticks || 0, e.oozing_ticks || 0,
+      e.infested_ticks || 0, e.weaving_ticks || 0, e.wind_charged_ticks || 0,
+      e.air_lost || 0, e.shulker_peek ?? '', e.enderman_held_block || '',
+      e.zombified_piglin_anger || 0, e.strider_shivering ? 1 : 0, e.sniffer_dig_ticks || 0,
+      e.blaze_charge_ticks || 0, e.underwater_tnt ? 1 : 0, e.creeper_swell || 0,
+      e.puffer_state ?? '', e.offhand_item || '', e.goat_left_horn === false ? 0 : 1,
+      e.goat_right_horn === false ? 0 : 1, e.ravager_stun_ticks || 0, e.ravager_roar_ticks || 0,
+      e.chestplate || '', e.leggings || '',
+      Array.isArray(e.active_effects) ? e.active_effects.length : 0,
+    ].join(',');
+    return `${e.id}:${e.type}:${e.mob || ''}:${e.profession || e.villager_profession || ''}:${e.variant || ''}:${e.oxidation ?? e.copper_oxidation ?? ''}:${e.charged ? 1 : 0}:${e.held_item || e.allay_held_item || ''}:${e.helmet || ''}:${e.boots || ''}:${e.item || ''}:${e.count || 0}:${Math.round(p[0] * 10)},${Math.round(p[1] * 10)},${Math.round(p[2] * 10)}:${Math.round(e.health ?? 0)}/${Math.round(e.max_health ?? 0)}:${e.sheared ? 1 : 0}:${e.on_fire > 0 ? 1 : 0}:${(e.glowing || e.glowing_ticks > 0) ? 1 : 0}:${e.cure_ticks || 0}:${e.warden_anger || 0}:${e.crackiness || ''}:${(e.fire_immune || e.immune) ? 1 : 0}:${e.stuck ? 1 : 0}:${e.inventory?.total_items ?? ''}:${effSig}`;
   }).join(';')}`;
   if (!force && sig === state._entitiesSig) return;
   state._entitiesSig = sig;
   state._entitiesDirty = false;
+
+  const ENTITY_EFFECT_PILLS = [
+    ['levitation', 'levitation_ticks', 'LEV', 'eff'],
+    ['dolphins_grace', 'dolphins_grace_ticks', 'DGR', 'eff'],
+    ['fire_resistance', 'fire_resistance_ticks', 'FRES', 'eff-pos'],
+    ['water_breathing', 'water_breathing_ticks', 'WBR', 'eff'],
+    ['poison', 'poison_ticks', 'POIS', 'eff-neg'],
+    ['weakness', 'weakness_ticks', 'WEAK', 'eff-neg'],
+    ['slowness', 'slowness_ticks', 'SLOW', 'eff-neg'],
+    ['regeneration', 'regeneration_ticks', 'REGEN', 'eff-pos'],
+    ['absorption', 'absorption_ticks', 'ABS', 'eff-pos'],
+    ['strength', 'strength_ticks', 'STR', 'eff-pos'],
+    ['resistance', 'resistance_ticks', 'RES', 'eff-pos'],
+    ['oozing', 'oozing_ticks', 'OOZE', 'eff-neg'],
+    ['infested', 'infested_ticks', 'INFEST', 'eff-neg'],
+    ['weaving', 'weaving_ticks', 'WEAVE', 'eff-neg'],
+    ['wind_charged', 'wind_charged_ticks', 'WIND', 'eff'],
+  ];
+  const TOTEM_MOBS = new Set([
+    'villager', 'evoker', 'vindicator', 'pillager', 'zombie', 'skeleton', 'wither_skeleton',
+    'piglin', 'piglin_brute', 'zombified_piglin', 'witch',
+  ]);
 
   const HELMET_MOBS = new Set([
     'zombie', 'skeleton', 'wither_skeleton', 'stray', 'bogged', 'drowned', 'husk',
@@ -4308,9 +4851,58 @@ function renderEntitiesList(entities, force = false) {
       if (e.glowing || e.glowing_ticks > 0) badges.push(h('span', { class: 'ent-badge glow' }, 'GLOW'));
       if (e.cure_ticks > 0) badges.push(h('span', { class: 'ent-badge cure' }, `CURE ${e.cure_ticks}`));
       if (e.warden_anger > 0) badges.push(h('span', { class: 'ent-badge anger' }, `ANGER ${e.warden_anger}`));
+      if (e.zombified_piglin_anger > 0) badges.push(h('span', { class: 'ent-badge anger' }, `ANGER ${e.zombified_piglin_anger}`));
       if (e.armadillo_rolled) badges.push(h('span', { class: 'ent-badge crack' }, 'ROLLED'));
       if (Number(e.frost_walker_level || 0) > 0) badges.push(h('span', { class: 'ent-badge cure' }, `FW ${e.frost_walker_level}`));
       if (Number(e.gold_armor_pieces || 0) > 0) badges.push(h('span', { class: 'ent-badge hp-warn' }, `GOLD ${e.gold_armor_pieces}`));
+      if (e.helmet) badges.push(h('span', { class: 'ent-badge armor', title: `Helmet: ${e.helmet}` }, 'HELM'));
+      if (e.chestplate) badges.push(h('span', { class: 'ent-badge armor', title: `Chestplate: ${e.chestplate}` }, 'CHEST'));
+      if (e.leggings) badges.push(h('span', { class: 'ent-badge armor', title: `Leggings: ${e.leggings}` }, 'LEGS'));
+      if (e.boots) badges.push(h('span', { class: 'ent-badge armor', title: `Boots: ${e.boots}` }, 'BOOTS'));
+      // Active potion effects (flat *_ticks and active_effects list)
+      const activeEffMap = new Map();
+      if (Array.isArray(e.active_effects)) {
+        for (let ei = 0; ei < e.active_effects.length; ei++) {
+          const ae = e.active_effects[ei];
+          const k = String(ae?.effect || ae?.id || ae?.name || '').toLowerCase().replace(/^minecraft:/, '');
+          const dur = Number(ae?.duration ?? ae?.ticks ?? 1);
+          if (k && dur > 0) activeEffMap.set(k, dur);
+        }
+      }
+      for (let ei = 0; ei < ENTITY_EFFECT_PILLS.length; ei++) {
+        const [effName, tickField, pillLbl, pillCls] = ENTITY_EFFECT_PILLS[ei];
+        const ticks = Math.max(Number(e[tickField] || 0), Number(activeEffMap.get(effName) || 0));
+        if (ticks > 0) {
+          badges.push(h('span', { class: `ent-badge ${pillCls}`, title: `${effName.replace(/_/g, ' ')}: ${ticks}t` }, pillLbl));
+        }
+      }
+      // Wave 18 & 19 Mob State / Pose Pills
+      if (Number(e.air_lost || 0) > 0) badges.push(h('span', { class: 'ent-badge air', title: `Air lost: ${e.air_lost}` }, `AIR -${e.air_lost}`));
+      if (e.shulker_peek !== undefined && e.shulker_peek !== null && (mobName === 'shulker' || Number(e.shulker_peek) > 0)) {
+        badges.push(h('span', { class: 'ent-badge pose' }, `PEEK ${e.shulker_peek | 0}`));
+      }
+      if (e.enderman_held_block) {
+        const holdShort = String(e.enderman_held_block).replace(/^minecraft:/, '').toUpperCase().slice(0, 10);
+        badges.push(h('span', { class: 'ent-badge pose', title: `Holding ${e.enderman_held_block}` }, `HOLD ${holdShort}`));
+      }
+      if (e.strider_shivering) badges.push(h('span', { class: 'ent-badge eff' }, 'SHIVER'));
+      if (Number(e.sniffer_dig_ticks || 0) > 0) badges.push(h('span', { class: 'ent-badge pose' }, `DIG ${e.sniffer_dig_ticks}`));
+      if (Number(e.blaze_charge_ticks || 0) > 0) badges.push(h('span', { class: 'ent-badge fire' }, 'BLAZE CHG'));
+      if (Number(e.creeper_swell || 0) > 0) badges.push(h('span', { class: 'ent-badge fire' }, `SWELL ${e.creeper_swell}`));
+      if (mobName === 'pufferfish') {
+        const ps = Math.max(0, Math.min(2, Number(e.puffer_state ?? 0) | 0));
+        badges.push(h('span', { class: ps > 0 ? 'ent-badge pose' : 'ent-badge eff' }, `PUFF ${ps}`));
+      }
+      if (String(e.offhand_item || '').toLowerCase().includes('totem')) {
+        badges.push(h('span', { class: 'ent-badge eff-pos' }, 'TOTEM'));
+      }
+      if (mobName === 'goat') {
+        const hl = e.goat_left_horn !== false ? 'L' : '-';
+        const hr = e.goat_right_horn !== false ? 'R' : '-';
+        badges.push(h('span', { class: 'ent-badge pose' }, `HORNS ${hl}/${hr}`));
+      }
+      if (Number(e.ravager_stun_ticks || 0) > 0) badges.push(h('span', { class: 'ent-badge eff-neg' }, `STUN ${e.ravager_stun_ticks}`));
+      if (Number(e.ravager_roar_ticks || 0) > 0) badges.push(h('span', { class: 'ent-badge fire' }, `ROAR ${e.ravager_roar_ticks}`));
       if (mobName === 'iron_golem') {
         const crack = String(e.crackiness || '').toLowerCase()
           || (hpRatio < 0.25 ? 'high' : (hpRatio < 0.5 ? 'medium' : (hpRatio < 0.75 ? 'low' : '')));
@@ -4343,8 +4935,23 @@ function renderEntitiesList(entities, force = false) {
       if (e.fireball_reflected || e.reflected) badges.push(h('span', { class: 'ent-badge hp' }, 'REFLECTED'));
       const pTag = e.potion || e.effect ? `${e.potion || e.effect} · ` : '';
       meta = `${pTag}${e.stuck ? 'stuck · ' : ''}(${posTxt})`;
+    } else if (entKind === 'primed_tnt' || entKind === 'tnt' || entKind === 'underwater_tnt') {
+      label = (e.underwater_tnt || entKind === 'underwater_tnt') ? 'underwater tnt' : 'primed tnt';
+      if (e.underwater_tnt || entKind === 'underwater_tnt') {
+        badges.push(h('span', { class: 'ent-badge air' }, 'UW-TNT'));
+      }
+      meta = `${e.fuse !== undefined ? `fuse ${e.fuse}t · ` : ''}(${posTxt})`;
+    } else if (entKind === 'area_effect_cloud') {
+      label = e.is_dragon_breath ? 'dragon breath cloud' : 'area effect cloud';
+      if (e.potion || e.effect) badges.push(h('span', { class: 'ent-badge eff' }, String(e.potion || e.effect).toUpperCase()));
+      meta = `r=${Number(e.radius ?? 3).toFixed(1)} · (${posTxt})`;
+    } else if (entKind === 'evoker_fangs') {
+      label = 'evoker fangs';
+      badges.push(h('span', { class: 'ent-badge eff-neg' }, 'SNAP'));
+      meta = `(${posTxt})`;
     } else {
       label = label.replace(/_/g, ' ');
+      if (e.underwater_tnt) badges.push(h('span', { class: 'ent-badge air' }, 'UW-TNT'));
     }
     const focusEnt = () => {
       state.renderer?.focusPoint([ePos[0], ePos[1] + 0.5, ePos[2]]);
@@ -4374,6 +4981,12 @@ function renderEntitiesList(entities, force = false) {
         h('button', {
           type: 'button',
           class: 'sm',
+          title: 'Ignite Creeper fuse (begins 30-GT creeper_swell expansion)',
+          onclick: guard(() => triggerMobCombatRpc(e.id, 'ignite_creeper', {}, `Ignited Creeper #${e.id} fuse`)),
+        }, 'Ignite Creeper'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
           title: 'Strike lightning onto this Creeper to charge it',
           onclick: guard(() => callTimelineTriggerRpc('timeline_strike_lightning', { pos: ePos.map((v) => Math.floor(v)) }, `Struck lightning on Creeper #${e.id}`)),
         }, 'Lightning'),
@@ -4384,6 +4997,55 @@ function renderEntitiesList(entities, force = false) {
           onclick: guard(() => callTimelineTriggerRpc('timeline_detonate_creeper', { entity_id: e.id }, `Detonated Creeper #${e.id}`)),
         }, 'Detonate'),
       );
+    } else if (mobName === 'goat') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Trigger Goat ram attack toward selected block or +4X (drops goat horn on hard block impact)',
+        onclick: guard(() => triggerMobCombatRpc(
+          e.id,
+          'trigger_goat_ram',
+          { target_pos: state.selectedPos || [Math.floor(ePos[0]) + 4, Math.floor(ePos[1]), Math.floor(ePos[2])] },
+          `Triggered Goat #${e.id} ram`,
+        )),
+      }, 'Trigger Ram'));
+    } else if (mobName === 'ravager') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Shield-block Ravager charge to trigger deterministic 40-GT stun + roar follow-up',
+        onclick: guard(() => triggerMobCombatRpc(e.id, 'shield_block_ravager', { deterministic_stun: true }, `Stunned Ravager #${e.id}`)),
+      }, 'Stun Ravager'));
+    } else if (mobName === 'evoker') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Cast Evoker Fangs line spell toward selected block or +4X',
+        onclick: guard(() => triggerMobCombatRpc(
+          e.id,
+          'cast_evoker_spell',
+          { spell: 'fangs_line', target_pos: state.selectedPos || [Math.floor(ePos[0]) + 4, Math.floor(ePos[1]), Math.floor(ePos[2])] },
+          `Evoker #${e.id} cast Fangs Line`,
+        )),
+      }, 'Cast Fangs'));
+    } else if (mobName === 'strider') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm',
+        title: 'Toggle Strider cold shivering state (out-of-lava purple shiver vs warm red)',
+        onclick: guard(() => {
+          const nextCold = !e.strider_shivering;
+          e.strider_shivering = nextCold;
+          const live = getCurrentLiveCircuit();
+          if (live && Array.isArray(live.entities)) {
+            const match = live.entities.find((x) => x.id === e.id);
+            if (match) match.strider_shivering = nextCold;
+          }
+          state.renderer?.updateState(state.tlState, { immediate: true });
+          renderEntitiesList(state.tlState?.entities || [], true);
+          toast(`Strider #${e.id}: ${nextCold ? 'Cold (Shivering)' : 'Warm'}`);
+        }),
+      }, 'Toggle Cold'));
     } else if (mobName === 'allay') {
       actBtns.push(h('button', {
         type: 'button',
@@ -4452,6 +5114,16 @@ function renderEntitiesList(entities, force = false) {
         onclick: guard(() => callTimelineTriggerRpc('timeline_provoke_zombified_piglins', { entity_id: e.id, pos: e.pos }, `Provoked Zombified Piglin #${e.id}`)),
       }, 'Provoke Pack'));
     } else if (mobName === 'shulker') {
+      actBtns.push(h('button', {
+        type: 'button',
+        class: 'sm mono',
+        title: 'Cycle Shulker shell peek (0 -> 30 -> 100 -> 0)',
+        onclick: guard(() => {
+          const curP = Number(e.shulker_peek ?? 0);
+          const nextP = curP < 15 ? 30 : (curP < 65 ? 100 : 0);
+          callTimelineTriggerRpc('timeline_set_shulker_peek', { entity_id: e.id, peek: nextP }, `Set Shulker #${e.id} peek to ${nextP}`);
+        }),
+      }, 'Set Peek'));
       for (const peekVal of [0, 30, 100]) {
         actBtns.push(h('button', {
           type: 'button',
@@ -4465,9 +5137,9 @@ function renderEntitiesList(entities, force = false) {
         h('button', {
           type: 'button',
           class: 'sm',
-          title: 'Trigger Enderman block pickup from nearby pickable block',
-          onclick: guard(() => callTimelineTriggerRpc('timeline_enderman_block', { entity_id: e.id, action: 'pickup', pos: state.selectedPos || undefined }, `Enderman #${e.id} block pickup`)),
-        }, 'Pick Up'),
+          title: 'Give / pick up block for Enderman to hold in front of torso',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_enderman_block', { entity_id: e.id, action: 'pickup', pos: state.selectedPos || undefined }, `Enderman #${e.id} picked up block`)),
+        }, 'Give Block'),
         h('button', {
           type: 'button',
           class: 'sm',
@@ -4498,12 +5170,31 @@ function renderEntitiesList(entities, force = false) {
       }, 'Reflect'));
     }
     if (entKind === 'mob' || mobName) {
-      actBtns.push(h('button', {
-        type: 'button',
-        class: 'sm',
-        title: 'Deal 4 damage to this mob (triggers Creaking resin, Warden anger, Slime split, or mob drops)',
-        onclick: guard(() => callTimelineTriggerRpc('timeline_damage_mob', { entity_id: e.id, amount: 4, damage: 4 }, `Dealt 4 damage to ${label} #${e.id}`)),
-      }, 'Damage'));
+      actBtns.push(
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Splash Swiftness / Poison status effect onto this mob',
+          onclick: guard(() => {
+            const nextEff = Number(e.swiftness_ticks || 0) > 0 ? 'poison' : 'swiftness';
+            callTimelineTriggerRpc('timeline_throw_potion', { pos: ePos, potion: nextEff, effect: nextEff }, `Splashed ${nextEff} onto ${label} #${e.id}`);
+          }),
+        }, 'Splash Effect'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Deal 4 damage to this mob (triggers Creaking resin, Warden anger, Slime split, or mob drops)',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_damage_mob', { entity_id: e.id, amount: 4, damage: 4 }, `Dealt 4 damage to ${label} #${e.id}`)),
+        }, 'Damage'),
+      );
+      if (TOTEM_MOBS.has(mobName)) {
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: `Equip Totem of Undying in ${label} #${e.id} offhand (pops on lethal damage)`,
+          onclick: guard(() => triggerMobCombatRpc(e.id, 'equip_totem', {}, `Equipped Totem of Undying on ${label} #${e.id}`)),
+        }, 'Equip Totem'));
+      }
       if (HELMET_MOBS.has(mobName)) {
         const nextHelmet = e.helmet === 'carved_pumpkin' ? 'iron_helmet' : (e.helmet ? '' : 'carved_pumpkin');
         actBtns.push(
@@ -5682,6 +6373,177 @@ function snapToChunkOrigin() {
     return fp;
   }
   return nudgeBuildFootprint(dx, dz, `Snapped build to Chunk (0,0) (${dx >= 0 ? '+' : ''}${dx}, ${dz >= 0 ? '+' : ''}${dz})`);
+}
+
+function cropCircuitToNonAirBounds() {
+  const live = getCurrentLiveCircuit();
+  if (!live) return null;
+  const nonAir = (live.blocks || []).filter((b) => b?.pos && b.type && b.type !== 'air');
+  if (!nonAir.length) {
+    toast('Circuit has no non-air blocks to crop.');
+    return null;
+  }
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < nonAir.length; i++) {
+    const [x, y, z] = nonAir[i].pos;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  const dx = -minX, dy = -minY, dz = -minZ;
+  const shiftPos = (p) => [p[0] + dx, p[1] + dy, p[2] + dz];
+  const shiftEnt = (e) => {
+    const out = { ...structuredClone(e), pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz] };
+    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) out.beam_target = shiftPos(e.beam_target);
+    if (Array.isArray(e.workstation_pos) && e.workstation_pos.length >= 3) out.workstation_pos = shiftPos(e.workstation_pos);
+    if (Array.isArray(e.passengers) && e.passengers.length) out.passengers = e.passengers.map(shiftEnt);
+    return out;
+  };
+  const nextCirc = {
+    ...structuredClone(live),
+    blocks: nonAir.map((b) => ({ ...structuredClone(b), pos: shiftPos(b.pos) })),
+    inputs: (live.inputs || []).map((p) => ({ ...structuredClone(p), pos: shiftPos(p.pos) })),
+    outputs: (live.outputs || []).map((p) => ({ ...structuredClone(p), pos: shiftPos(p.pos) })),
+  };
+  if (Array.isArray(live.inventories)) {
+    nextCirc.inventories = live.inventories.map((iv) => ({ ...structuredClone(iv), pos: shiftPos(iv.pos) }));
+  }
+  if (Array.isArray(live.entities)) {
+    nextCirc.entities = live.entities.map(shiftEnt);
+  }
+  if (Array.isArray(live.pending_block_ticks)) {
+    nextCirc.pending_block_ticks = live.pending_block_ticks.map((t) => ({ ...structuredClone(t), pos: shiftPos(t.pos) }));
+  }
+  if (Array.isArray(live.pending_fluid_ticks)) {
+    nextCirc.pending_fluid_ticks = live.pending_fluid_ticks.map((t) => ({ ...structuredClone(t), pos: shiftPos(t.pos) }));
+  }
+  if (Array.isArray(live.waterlogged)) {
+    nextCirc.waterlogged = live.waterlogged.map((p) => (Array.isArray(p) ? shiftPos(p) : structuredClone(p)));
+  }
+  openCircuit(nextCirc, { resetCamera: true, preserveLightOverlay: state.lightOverlayActive });
+  const dims = `${maxX - minX + 1}x${maxY - minY + 1}x${maxZ - minZ + 1}`;
+  toast(`Cropped to non-air bounds (${dims}, ${plural(nextCirc.blocks.length, 'block')})`);
+  return nextCirc;
+}
+
+function rotateCircuit90CW() {
+  const live = getCurrentLiveCircuit();
+  if (!live) return null;
+  const nonAir = (live.blocks || []).filter((b) => b?.pos && b.type && b.type !== 'air');
+  if (!nonAir.length) return toast('No blocks to rotate.');
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < nonAir.length; i++) {
+    const [x, , z] = nonAir[i].pos;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  const sz = maxZ - minZ + 1;
+  const rotIntPos = (p) => [minX + (sz - 1 - (p[2] - minZ)), p[1], minZ + (p[0] - minX)];
+  const rotFloatPos = (p) => [minX + (sz - (p[2] - minZ)), p[1], minZ + (p[0] - minX)];
+  const rotEnt = (e) => {
+    const out = { ...structuredClone(e), pos: rotFloatPos(e.pos) };
+    if (typeof out.yaw === 'number') out.yaw = ((out.yaw + 90) % 360 + 360) % 360;
+    if (Array.isArray(e.vel) && e.vel.length >= 3) out.vel = [-e.vel[2], e.vel[1], e.vel[0]];
+    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) out.beam_target = rotFloatPos(e.beam_target);
+    if (Array.isArray(e.workstation_pos) && e.workstation_pos.length >= 3) out.workstation_pos = rotIntPos(e.workstation_pos);
+    if (Array.isArray(e.passengers) && e.passengers.length) out.passengers = e.passengers.map(rotEnt);
+    return out;
+  };
+  const nextCirc = {
+    ...structuredClone(live),
+    blocks: nonAir.map((b) => {
+      const tb = transformBlockOrientation(b, 'rotY');
+      tb.pos = rotIntPos(b.pos);
+      return tb;
+    }),
+    inputs: (live.inputs || []).map((p) => ({ ...structuredClone(p), pos: rotIntPos(p.pos) })),
+    outputs: (live.outputs || []).map((p) => ({ ...structuredClone(p), pos: rotIntPos(p.pos) })),
+  };
+  if (Array.isArray(live.inventories)) {
+    nextCirc.inventories = live.inventories.map((iv) => ({ ...structuredClone(iv), pos: rotIntPos(iv.pos) }));
+  }
+  if (Array.isArray(live.entities)) {
+    nextCirc.entities = live.entities.map(rotEnt);
+  }
+  if (Array.isArray(live.pending_block_ticks)) {
+    nextCirc.pending_block_ticks = live.pending_block_ticks.map((t) => ({ ...structuredClone(t), pos: rotIntPos(t.pos) }));
+  }
+  if (Array.isArray(live.pending_fluid_ticks)) {
+    nextCirc.pending_fluid_ticks = live.pending_fluid_ticks.map((t) => ({ ...structuredClone(t), pos: rotIntPos(t.pos) }));
+  }
+  if (Array.isArray(live.waterlogged)) {
+    nextCirc.waterlogged = live.waterlogged.map((p) => (Array.isArray(p) ? rotIntPos(p) : structuredClone(p)));
+  }
+  openCircuit(nextCirc, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+  toast(`Rotated entire circuit 90 deg CW (${plural(nextCirc.blocks.length, 'block')})`);
+  return nextCirc;
+}
+
+function mirrorCircuitAxis(axis = 'x') {
+  const ax = axis === 'z' ? 'z' : 'x';
+  const live = getCurrentLiveCircuit();
+  if (!live) return null;
+  const nonAir = (live.blocks || []).filter((b) => b?.pos && b.type && b.type !== 'air');
+  if (!nonAir.length) return toast('No blocks to mirror.');
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < nonAir.length; i++) {
+    const [x, , z] = nonAir[i].pos;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  const mode = ax === 'x' ? 'mirrorX' : 'mirrorZ';
+  const mirIntPos = (p) => [
+    ax === 'x' ? (minX + maxX - p[0]) : p[0],
+    p[1],
+    ax === 'z' ? (minZ + maxZ - p[2]) : p[2],
+  ];
+  const mirFloatPos = (p) => [
+    ax === 'x' ? (minX + maxX + 1 - p[0]) : p[0],
+    p[1],
+    ax === 'z' ? (minZ + maxZ + 1 - p[2]) : p[2],
+  ];
+  const mirEnt = (e) => {
+    const out = { ...structuredClone(e), pos: mirFloatPos(e.pos) };
+    if (typeof out.yaw === 'number') {
+      out.yaw = ax === 'x' ? (((-out.yaw) % 360) + 360) % 360 : (((180 - out.yaw) % 360) + 360) % 360;
+    }
+    if (Array.isArray(e.vel) && e.vel.length >= 3) {
+      out.vel = [ax === 'x' ? -e.vel[0] : e.vel[0], e.vel[1], ax === 'z' ? -e.vel[2] : e.vel[2]];
+    }
+    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) out.beam_target = mirFloatPos(e.beam_target);
+    if (Array.isArray(e.workstation_pos) && e.workstation_pos.length >= 3) out.workstation_pos = mirIntPos(e.workstation_pos);
+    if (Array.isArray(e.passengers) && e.passengers.length) out.passengers = e.passengers.map(mirEnt);
+    return out;
+  };
+  const nextCirc = {
+    ...structuredClone(live),
+    blocks: nonAir.map((b) => {
+      const tb = transformBlockOrientation(b, mode);
+      tb.pos = mirIntPos(b.pos);
+      return tb;
+    }),
+    inputs: (live.inputs || []).map((p) => ({ ...structuredClone(p), pos: mirIntPos(p.pos) })),
+    outputs: (live.outputs || []).map((p) => ({ ...structuredClone(p), pos: mirIntPos(p.pos) })),
+  };
+  if (Array.isArray(live.inventories)) {
+    nextCirc.inventories = live.inventories.map((iv) => ({ ...structuredClone(iv), pos: mirIntPos(iv.pos) }));
+  }
+  if (Array.isArray(live.entities)) {
+    nextCirc.entities = live.entities.map(mirEnt);
+  }
+  if (Array.isArray(live.pending_block_ticks)) {
+    nextCirc.pending_block_ticks = live.pending_block_ticks.map((t) => ({ ...structuredClone(t), pos: mirIntPos(t.pos) }));
+  }
+  if (Array.isArray(live.pending_fluid_ticks)) {
+    nextCirc.pending_fluid_ticks = live.pending_fluid_ticks.map((t) => ({ ...structuredClone(t), pos: mirIntPos(t.pos) }));
+  }
+  if (Array.isArray(live.waterlogged)) {
+    nextCirc.waterlogged = live.waterlogged.map((p) => (Array.isArray(p) ? mirIntPos(p) : structuredClone(p)));
+  }
+  openCircuit(nextCirc, { resetCamera: false, preserveLightOverlay: state.lightOverlayActive });
+  toast(`Mirrored entire circuit across ${ax.toUpperCase()} (${plural(nextCirc.blocks.length, 'block')})`);
+  return nextCirc;
 }
 
 // --- Layer-by-Layer Survival Build Guide & Material List (BOM) ---
@@ -8782,10 +9644,150 @@ async function importPackFile(file) {
   }
 }
 
+function readMcaCropInputs() {
+  const rawMinX = Math.trunc(Number($('mcaMinX')?.value ?? 0));
+  const rawMaxX = Math.trunc(Number($('mcaMaxX')?.value ?? 15));
+  const rawMinY = Math.trunc(Number($('mcaMinY')?.value ?? -64));
+  const rawMaxY = Math.trunc(Number($('mcaMaxY')?.value ?? 319));
+  const rawMinZ = Math.trunc(Number($('mcaMinZ')?.value ?? 0));
+  const rawMaxZ = Math.trunc(Number($('mcaMaxZ')?.value ?? 15));
+  return {
+    minX: Math.min(rawMinX, rawMaxX),
+    maxX: Math.max(rawMinX, rawMaxX),
+    minY: Math.min(rawMinY, rawMaxY),
+    maxY: Math.max(rawMinY, rawMaxY),
+    minZ: Math.min(rawMinZ, rawMaxZ),
+    maxZ: Math.max(rawMinZ, rawMaxZ),
+  };
+}
+
+function writeMcaCropInputs(crop) {
+  if ($('mcaMinX')) $('mcaMinX').value = String(crop.minX);
+  if ($('mcaMaxX')) $('mcaMaxX').value = String(crop.maxX);
+  if ($('mcaMinY')) $('mcaMinY').value = String(crop.minY);
+  if ($('mcaMaxY')) $('mcaMaxY').value = String(crop.maxY);
+  if ($('mcaMinZ')) $('mcaMinZ').value = String(crop.minZ);
+  if ($('mcaMaxZ')) $('mcaMaxZ').value = String(crop.maxZ);
+}
+
+function renderMcaChunkMap() {
+  const canvas = $('mcaChunkCanvas');
+  const info = state.mcaPicker?.info;
+  if (!canvas || !info) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const hgt = canvas.height;
+  const cell = w / 32;
+  ctx.fillStyle = '#0b0f14';
+  ctx.fillRect(0, 0, w, hgt);
+
+  // Subtle 4-chunk grid
+  ctx.strokeStyle = '#1b2230';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 32; i += 4) {
+    const p = Math.floor(i * cell) + 0.5;
+    ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, hgt); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(w, p); ctx.stroke();
+  }
+
+  // Populated chunks
+  for (let i = 0; i < info.chunks.length; i++) {
+    const c = info.chunks[i];
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(c.lx * cell + 0.5, c.lz * cell + 0.5, Math.max(2, cell - 1), Math.max(2, cell - 1));
+  }
+
+  // Highlight active crop bounding box
+  const crop = readMcaCropInputs();
+  const baseCx = info.rx * 32;
+  const baseCz = info.rz * 32;
+  const cx0 = Math.floor(crop.minX / 16) - baseCx;
+  const cx1 = Math.floor(crop.maxX / 16) - baseCx;
+  const cz0 = Math.floor(crop.minZ / 16) - baseCz;
+  const cz1 = Math.floor(crop.maxZ / 16) - baseCz;
+  const rx0 = Math.max(0, Math.min(31, cx0)) * cell;
+  const rz0 = Math.max(0, Math.min(31, cz0)) * cell;
+  const rw = Math.max(1, Math.min(32, cx1 + 1) - Math.max(0, cx0)) * cell;
+  const rh = Math.max(1, Math.min(32, cz1 + 1) - Math.max(0, cz0)) * cell;
+  ctx.fillStyle = 'rgba(245, 158, 11, 0.28)';
+  ctx.fillRect(rx0, rz0, rw, rh);
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(rx0 + 0.75, rz0 + 0.75, Math.max(2, rw - 1.5), Math.max(2, rh - 1.5));
+
+  const sx = crop.maxX - crop.minX + 1;
+  const sy = crop.maxY - crop.minY + 1;
+  const sz = crop.maxZ - crop.minZ + 1;
+  if ($('mcaCropSelectionHint')) {
+    $('mcaCropSelectionHint').textContent = `Crop: ${sx}x${sy}x${sz} blocks (chunks ${Math.floor(crop.minX / 16)}..${Math.floor(crop.maxX / 16)}, ${Math.floor(crop.minZ / 16)}..${Math.floor(crop.maxZ / 16)})`;
+  }
+}
+
+function openMcaRegionPicker(buf, fileName, { merge = false } = {}) {
+  const info = inspectRegionMcaBytes(buf, fileName);
+  if (!info.totalChunks) {
+    toast(`${fileName}: Anvil region contains 0 populated chunks.`, 3600);
+    return null;
+  }
+  state.mcaPicker = { buf, fileName, info, merge: !!merge, selectedChunk: info.chunks[0] || null };
+  openQuickDropModal();
+  const panel = $('mcaCropPanel');
+  if (panel) panel.hidden = false;
+  if ($('mcaCropTitle')) $('mcaCropTitle').textContent = `${fileName} (r.${info.rx}.${info.rz})`;
+  if ($('mcaCropMeta')) {
+    $('mcaCropMeta').textContent = `${info.totalChunks} chunks · X[${info.minChunkX}..${info.maxChunkX}] Z[${info.minChunkZ}..${info.maxChunkZ}]`;
+  }
+  writeMcaCropInputs(info.defaultCrop);
+  renderMcaChunkMap();
+  toast(`Inspecting ${fileName} (${info.totalChunks} populated chunks) — pick crop bounds and click Import.`, 3200);
+  return info;
+}
+
+function closeMcaRegionPicker() {
+  state.mcaPicker.buf = null;
+  state.mcaPicker.info = null;
+  if ($('mcaCropPanel')) $('mcaCropPanel').hidden = true;
+}
+
+async function importMcaCroppedRegion() {
+  const mp = state.mcaPicker;
+  if (!mp?.buf) return toast('No .mca region file loaded.');
+  const crop = readMcaCropInputs();
+  const parsed = await parseRegionMcaBytes(mp.buf, crop, mp.fileName);
+  const circuit = mp.merge && state.circuit
+    ? mergeCircuits({ ...state.circuit, blocks: state.tlState ? getBlocksArray() : state.circuit.blocks, inventories: state.tlState?.inventories || state.circuit.inventories }, parsed)
+    : parsed;
+  closeMcaRegionPicker();
+  $('quickDropModal')?.close();
+  openFresh(circuit);
+  const sel = $('templateSelect');
+  sel.querySelector('option[value=""]')?.remove();
+  sel.prepend(h('option', { value: '', hidden: true }, circuit.name));
+  sel.value = '';
+  toast(`${mp.merge ? 'Merged' : 'Imported'} ${mp.fileName} crop (${plural(circuit.blocks.length, 'block')})`, 3800);
+  return circuit;
+}
+
+function openMcaFileChooser() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.mca';
+  inp.onchange = guard(async () => {
+    const f = inp.files?.[0];
+    if (!f) return;
+    await importSchematicFile(f, { merge: false });
+  });
+  inp.click();
+}
+
 async function importSchematicFile(file, { merge = false } = {}) {
   try {
     const lower = file.name.toLowerCase();
     const buf = await file.arrayBuffer();
+    if (lower.endsWith('.mca')) {
+      openMcaRegionPicker(buf, file.name, { merge });
+      return;
+    }
     if (lower.endsWith('.zip') || lower.endsWith('.jar')) {
       if (isDatapackZipBytes(new Uint8Array(buf))) {
         const parsedDp = await parseDatapackZipBytes(buf, file.name);
@@ -9082,10 +10084,21 @@ async function exportCurrentCircuit(fmt) {
     return;
   }
   if (fmt === 'datapack') {
-    const dpBytes = await exportDatapackZipBytes(liveCircuit, { namespace: 'rsenginemc' });
-    const dpName = `${fileBase(liveCircuit.name)}_datapack.zip`;
+    const dpVersionMap = {
+      java_1_21: '1.21',
+      java_1_21_exp: '1.21.2',
+      java_1_21_4: '1.21.4',
+      java_26_1: '1.21.5',
+    };
+    const mcVer = dpVersionMap[state.version] || '1.21.4';
+    const dpBytes = await exportDatapackZipBytes(liveCircuit, {
+      namespace: 'rsenginemc',
+      mc_version: mcVer,
+      includeLoadTag: true,
+    });
+    const dpName = `${fileBase(liveCircuit.name)}_datapack_${mcVer.replace(/\./g, '_')}.zip`;
     downloadBlob(new Blob([dpBytes], { type: 'application/zip' }), dpName);
-    toast(`Exported ${dpName}`);
+    toast(`Exported ${dpName} (MC ${mcVer}, place/clear/reset_inputs)`);
     return;
   }
   if (fmt === 'vcd') {
@@ -9179,6 +10192,7 @@ function toggleUiTheme() {
 // --- Searchable Template Gallery Modal (Ctrl+K) ---
 const GALLERY_CATS = {
   featured: new Set([
+    'lingering_creeper_evoker_arena', 'bee_goat_ravager_village_ranch', 'bedrock_cauldron_bookshelf_pufferfish_lab',
     'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
@@ -9197,6 +10211,7 @@ const GALLERY_CATS = {
     'cpu_pipeline_32', 'tnt_cannon', 'copper_bulb_tff', 'xor_gate', 'xor_bulky',
   ]),
   world: new Set([
+    'lingering_creeper_evoker_arena', 'bee_goat_ravager_village_ranch', 'bedrock_cauldron_bookshelf_pufferfish_lab',
     'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall', 'frost_honey_flaming_tripwire_lab',
@@ -9215,6 +10230,7 @@ const GALLERY_CATS = {
     'cobble_generator', 'concrete_hardener', 'daylight_lamp',
   ]),
   farms: new Set([
+    'lingering_creeper_evoker_arena', 'bee_goat_ravager_village_ranch', 'bedrock_cauldron_bookshelf_pufferfish_lab',
     'witch_shulker_spider_combat_lab', 'nether_gold_blaze_strider_farm', 'milestone_100_aquatic_sniffer_tnt_park',
     'spawner_disc_silverfish_arena', 'frost_dripstone_copper_jukebox_lab', 'nether_piglin_armadillo_ghast_arena',
     'auto_melon_moss_campfire_farm', 'end_portal_stronghold_trading_hall',
@@ -9228,6 +10244,7 @@ const GALLERY_CATS = {
     'dripstone_lava_basalt_farm',
   ]),
   storage: new Set([
+    'bedrock_cauldron_bookshelf_pufferfish_lab',
     'villager_rail_iceboat_cauldron_lab', 'allay_nonstackable_sorter',
     'auto_brewing_station', 'multi_item_sorter_mis_1wide',
     'hopper_minecart_super_smelter', 'auto_crafter_honey_recycler',
@@ -9331,10 +10348,10 @@ function classifyTemplateTags(t) {
   if (/sculk|warden|catalyst|calibrat/.test(text)) tags.add('sculk');
   if (/copper|bulb|lightning|patina|shelf|golem|trial|vault/.test(text)) tags.add('copper');
   if (/nether|piglin|ghast|blaze|strider|hoglin|wither|anchor|basalt|lava|barter|portal/.test(text)) tags.add('nether');
-  if (/farm|arena|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic/.test(text)) tags.add('mob_farm');
-  if (/villager|trading|raid|bell|cure|gossip/.test(text)) tags.add('villager');
+  if (/farm|arena|ranch|spawner|golem|creeper|sheep|wool|bee|frog|slime|enderman|silverfish|armadillo|shulker|witch|spider|sniffer|dolphin|squid|fox|guardian|turtle|combat|aquatic|goat|ocelot|puffer|evoker|ravager|vex|lingering/.test(text)) tags.add('mob_farm');
+  if (/villager|trading|raid|bell|cure|gossip|village/.test(text)) tags.add('villager');
   if (/minecart|rail|cart|boat|station|smelter|unloader|rollercoaster|highway|ice/.test(text)) tags.add('minecart');
-  if (/analog|comparator|redcoder|subtractor|\bss\b|sorter|\bmis\b|crafter|brewing|cauldron|jukebox|lectern|enchant|signal/.test(text)) tags.add('analog');
+  if (/analog|comparator|redcoder|subtractor|\bss\b|sorter|\bmis\b|crafter|brewing|cauldron|jukebox|lectern|bookshelf|enchant|signal/.test(text)) tags.add('analog');
   if (/zero_tick|0-tick|0-gt|instant|wallstone|leafstone/.test(text)) tags.add('zero_tick');
   const meta = state._tplMetaCache.get(name);
   if (meta && meta.ent > 0 && /mob|farm|arena|lab|park/.test(text)) tags.add('mob_farm');
@@ -9683,6 +10700,11 @@ function wireTopbar() {
           toast(hidden ? 'HUD hidden (press H to restore)' : 'HUD visible');
         }
         else if (act === 'import') openQuickDropModal();
+        else if (act === 'import-mca') openMcaFileChooser();
+        else if (act === 'crop-bounds') cropCircuitToNonAirBounds();
+        else if (act === 'rotate-cw') rotateCircuit90CW();
+        else if (act === 'mirror-x') mirrorCircuitAxis('x');
+        else if (act === 'mirror-z') mirrorCircuitAxis('z');
         else if (act === 'export-litematic') await exportCurrentCircuit('litematic');
         else if (act === 'export-schem') await exportCurrentCircuit('schem');
         else if (act === 'export-mcstructure') await exportCurrentCircuit('mcstructure');
@@ -9822,10 +10844,37 @@ function wireTopbar() {
     };
   }
 
-  if ($('btnCloseQuickDrop')) $('btnCloseQuickDrop').onclick = () => $('quickDropModal').close();
+  if ($('btnCloseQuickDrop')) $('btnCloseQuickDrop').onclick = () => { closeMcaRegionPicker(); $('quickDropModal').close(); };
   if ($('btnDropOpenFile')) $('btnDropOpenFile').onclick = () => { $('quickDropModal').close(); $('fileInput').click(); };
   if ($('btnDropMergeFile')) $('btnDropMergeFile').onclick = () => { $('quickDropModal').close(); $('mergeFileInput').click(); };
   if ($('btnDropLoadPack')) $('btnDropLoadPack').onclick = () => { $('quickDropModal').close(); $('packFileInput').click(); };
+  if ($('btnDropOpenMca')) $('btnDropOpenMca').onclick = () => openMcaFileChooser();
+  if ($('btnMcaCancel')) $('btnMcaCancel').onclick = () => closeMcaRegionPicker();
+  if ($('btnMcaImportCrop')) $('btnMcaImportCrop').onclick = guard(() => importMcaCroppedRegion());
+  for (const id of ['mcaMinX', 'mcaMaxX', 'mcaMinY', 'mcaMaxY', 'mcaMinZ', 'mcaMaxZ']) {
+    if ($(id)) $(id).oninput = () => renderMcaChunkMap();
+  }
+  if ($('mcaChunkCanvas')) {
+    $('mcaChunkCanvas').onclick = (e) => {
+      const info = state.mcaPicker?.info;
+      if (!info) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const lx = Math.max(0, Math.min(31, Math.floor(((e.clientX - rect.left) / rect.width) * 32)));
+      const lz = Math.max(0, Math.min(31, Math.floor(((e.clientY - rect.top) / rect.height) * 32)));
+      const cx = info.rx * 32 + lx;
+      const cz = info.rz * 32 + lz;
+      const cur = readMcaCropInputs();
+      writeMcaCropInputs({
+        minX: cx * 16,
+        maxX: cx * 16 + 15,
+        minY: cur.minY,
+        maxY: cur.maxY,
+        minZ: cz * 16,
+        maxZ: cz * 16 + 15,
+      });
+      renderMcaChunkMap();
+    };
+  }
   if ($('btnQuickPasteLoad')) $('btnQuickPasteLoad').onclick = guard(() => loadPastedBuildText($('quickPasteInput').value));
 
   if ($('btnCloseShortcuts')) $('btnCloseShortcuts').onclick = () => $('shortcutsModal').close();
@@ -10035,6 +11084,62 @@ function wireViewport() {
       const [dx, dy, dz] = btn.dataset.nudge.split(',').map(Number);
       btn.onclick = guard(() => regionNudge(dx, dy, dz));
     }
+  }
+  if ($('btnSelPillFlip')) {
+    $('btnSelPillFlip').onclick = guard(() => {
+      if (!state.selectedPos) return;
+      const blk = state.blockByPos.get(posStr(state.selectedPos));
+      if (!blk) return;
+      const t = String(blk.type || '').toLowerCase();
+      if (t === 'lever' || t === 'button' || t.endsWith('_button')) {
+        toggleInteractiveBlock(blk);
+      } else if (t === 'trapdoor' || t.endsWith('_trapdoor') || t === 'iron_door' || t === 'oak_door' || t.endsWith('_door') || t === 'oak_fence_gate' || t.endsWith('_fence_gate')) {
+        toggleOpenableBlock(blk);
+      } else if (t === 'daylight_detector') {
+        const nextInv = !blk.inverted;
+        applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: { ...structuredClone(blk), inverted: nextInv } }], 'Toggle daylight detector');
+        toast(`Daylight Detector: ${nextInv ? 'Night' : 'Day'}`);
+      } else {
+        const nextLit = !(blk.lit === true || blk.props?.lit === 'true');
+        const nextBlk = { ...structuredClone(blk), lit: nextLit, props: { ...(blk.props || {}), lit: nextLit ? 'true' : 'false' } };
+        applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: nextBlk }], 'Toggle lit');
+        toast(`${getBlockLabel(blk.type)}: ${nextLit ? 'LIT' : 'OFF'}`);
+      }
+      updateSelectionPill(state.selectedPos);
+    });
+  }
+  if ($('btnSelPillDelay')) {
+    $('btnSelPillDelay').onclick = guard(() => {
+      if (!state.selectedPos) return;
+      const blk = state.blockByPos.get(posStr(state.selectedPos));
+      if (!blk || blk.type !== 'repeater') return;
+      const nextDelay = ((blk.delay || 1) % 4) + 1;
+      applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: { ...structuredClone(blk), delay: nextDelay } }], `Repeater ${nextDelay}t`);
+      toast(`Repeater delay: ${nextDelay}t`);
+      updateSelectionPill(state.selectedPos);
+    });
+  }
+  if ($('btnSelPillMode')) {
+    $('btnSelPillMode').onclick = guard(() => {
+      if (!state.selectedPos) return;
+      const blk = state.blockByPos.get(posStr(state.selectedPos));
+      if (!blk || blk.type !== 'comparator') return;
+      const nextMode = blk.mode === 'subtract' ? 'compare' : 'subtract';
+      applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: { ...structuredClone(blk), mode: nextMode } }], `Comparator ${nextMode}`);
+      toast(`Comparator: ${nextMode === 'subtract' ? 'Subtract' : 'Compare'}`);
+      updateSelectionPill(state.selectedPos);
+    });
+  }
+  if ($('btnSelPillRot')) {
+    $('btnSelPillRot').onclick = guard(() => {
+      if (!state.selectedPos) return;
+      const blk = state.blockByPos.get(posStr(state.selectedPos));
+      if (!blk) return;
+      const nextBlk = transformBlockOrientation(blk, 'rotY');
+      applyBatchBlockChanges([{ pos: blk.pos, prev: structuredClone(blk), next: nextBlk }], `Rotate ${getBlockLabel(blk.type)} 90 CW`);
+      toast(`Rotated ${getBlockLabel(blk.type)} 90 deg CW`);
+      updateSelectionPill(state.selectedPos);
+    });
   }
   if ($('btnSelPillInspect')) {
     $('btnSelPillInspect').onclick = () => {
@@ -11037,7 +12142,19 @@ async function boot() {
       snapToChunkOrigin,
       nudgeBuildFootprint,
       buildWaveformVcdText,
+      parseVcdText,
       exportDatapackZipBytes,
+      inspectRegionMcaBytes,
+      parseRegionMcaBytes,
+      openMcaRegionPicker,
+      cropCircuitToNonAirBounds,
+      rotateCircuit90CW,
+      mirrorCircuitAxis,
+      launchLingeringRpc,
+      interactCauldronRpc,
+      harvestBeehiveRpc,
+      interactBookshelfRpc,
+      triggerMobCombatRpc,
       parseDatapackZipBytes,
       isDatapackZipBytes,
       splitMcfunction,
@@ -11873,6 +12990,58 @@ function callTimelineTriggerRpc(method, params = {}, okMsg = '') {
   }
 }
 
+// --- Wave 19 Live Engine RPC Helpers ---
+function launchLingeringRpc(opts = {}) {
+  const pos = opts.pos || (state.selectedPos ? [state.selectedPos[0] + 0.5, state.selectedPos[1] + 1.2, state.selectedPos[2] + 0.5] : [2.5, 2.2, 2.5]);
+  const kind = opts.kind || 'lingering_potion';
+  const action = opts.action || 'throw';
+  const potion = opts.potion || 'poison';
+  const payload = { action, kind, pos };
+  if (opts.vel) payload.vel = opts.vel;
+  if (kind !== 'dragon_fireball') payload.potion = potion;
+  if (opts.entity_id !== undefined) payload.entity_id = opts.entity_id;
+  const msg = opts.okMsg !== undefined ? opts.okMsg : (kind === 'dragon_fireball' ? 'Launched Dragon Fireball' : `Launched lingering ${potion} potion`);
+  return callTimelineTriggerRpc('timeline_launch_lingering', payload, msg);
+}
+
+function interactCauldronRpc(opts = {}) {
+  const pos = opts.pos || state.selectedPos || [0, 1, 0];
+  const action = opts.action || 'pour_potion';
+  const payload = { pos, action };
+  if (opts.potion) payload.potion = opts.potion;
+  if (opts.arrow_count !== undefined) payload.arrow_count = opts.arrow_count;
+  const msg = opts.okMsg !== undefined ? opts.okMsg : `Cauldron ${action.replace(/_/g, ' ')} at (${fmtPos(pos)})`;
+  return callTimelineTriggerRpc('timeline_interact_cauldron', payload, msg);
+}
+
+function harvestBeehiveRpc(opts = {}) {
+  const pos = opts.pos || state.selectedPos || [0, 1, 0];
+  const tool = opts.tool || 'shears';
+  const source = opts.source || 'player';
+  const msg = opts.okMsg !== undefined ? opts.okMsg : `Harvested beehive with ${tool.replace(/_/g, ' ')} at (${fmtPos(pos)})`;
+  return callTimelineTriggerRpc('timeline_harvest_beehive', { pos, tool, source }, msg);
+}
+
+function interactBookshelfRpc(opts = {}) {
+  const pos = opts.pos || state.selectedPos || [0, 1, 0];
+  const payload = { pos };
+  if (opts.slot !== undefined) payload.slot = opts.slot;
+  if (opts.book) payload.book = opts.book;
+  if (opts.lectern_action) payload.lectern_action = opts.lectern_action;
+  if (opts.page !== undefined) payload.page = opts.page;
+  if (opts.total_pages !== undefined) payload.total_pages = opts.total_pages;
+  const msg = opts.okMsg !== undefined
+    ? opts.okMsg
+    : (opts.lectern_action ? `Lectern ${opts.lectern_action.replace(/_/g, ' ')} at (${fmtPos(pos)})` : `Bookshelf slot ${(opts.slot ?? 0) + 1} interacted`);
+  return callTimelineTriggerRpc('timeline_interact_bookshelf', payload, msg);
+}
+
+function triggerMobCombatRpc(entityId, action, extra = {}, okMsg = '') {
+  const payload = { entity_id: entityId, action, ...extra };
+  const msg = okMsg || `Mob #${entityId}: ${String(action || '').replace(/_/g, ' ')}`;
+  return callTimelineTriggerRpc('timeline_trigger_mob_combat', payload, msg);
+}
+
 // --- Local Project Library & Auto-Restore Draft (localStorage) ---
 const PROJECTS_STORAGE_KEY = 'rsenginemc_projects_v1';
 const AUTOSAVE_DRAFT_KEY = 'rsenginemc_autosave_draft_v1';
@@ -12175,6 +13344,12 @@ function recordProfilerMspt(mspt) {
   const val = Math.max(0, Number(mspt) || 0);
   p.msptSamples.push(val);
   if (p.msptSamples.length > 60) p.msptSamples.shift();
+  const rs = state.renderer?.getRenderStats ? state.renderer.getRenderStats() : { calls: 0 };
+  p.drawCallSamples.push(Math.max(0, Number(rs?.calls) || 0));
+  if (p.drawCallSamples.length > 60) p.drawCallSamples.shift();
+  const entCount = Array.isArray(state.tlState?.entities) ? state.tlState.entities.length : 0;
+  p.entitySamples.push(entCount);
+  if (p.entitySamples.length > 60) p.entitySamples.shift();
   if (val > p.peakMspt) p.peakMspt = val;
 }
 
@@ -12192,6 +13367,8 @@ function recordProfilerPhases(gt, evs) {
 function resetSimProfiler(silent = false) {
   const p = state.profiler;
   p.msptSamples.length = 0;
+  p.drawCallSamples.length = 0;
+  p.entitySamples.length = 0;
   p.peakMspt = 0;
   p.phaseCounts = [0, 0, 0, 0, 0, 0];
   p.lastPhaseGt = -1;
@@ -12201,6 +13378,147 @@ function resetSimProfiler(silent = false) {
     toast('Reset simulation profiler stats');
   }
   refreshSimProfilerUi(true);
+}
+
+function drawProfilerSparkline(rs) {
+  const canvas = $('profSparkCanvas');
+  if (!canvas) return;
+  const w = Math.max(120, Math.round(canvas.clientWidth || 280));
+  const hgt = Math.max(48, Math.round(canvas.clientHeight || 68));
+  const dpr = window.devicePixelRatio || 1;
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(hgt * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const isLight = document.documentElement.dataset.theme === 'light';
+  const bg = isLight ? '#f4f6fa' : '#0b0e14';
+  const grid = isLight ? '#dfe4ee' : '#1b202c';
+  const dimTxt = isLight ? '#4b5565' : '#8a94a6';
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, hgt);
+
+  const padL = 4;
+  const padR = 4;
+  const padT = 5;
+  const padB = 5;
+  const plotW = Math.max(10, w - padL - padR);
+  const plotH = Math.max(10, hgt - padT - padB);
+
+  // Subtle horizontal grid lines
+  ctx.strokeStyle = grid;
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const gy = Math.floor(padT + (plotH * i) / 4) + 0.5;
+    ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+  }
+
+  const p = state.profiler;
+  const msArr = p.msptSamples;
+  const dcArr = p.drawCallSamples;
+  const entArr = p.entitySamples;
+  const n = msArr.length;
+
+  let maxMs = 55;
+  for (let i = 0; i < n; i++) if (msArr[i] * 1.15 > maxMs) maxMs = msArr[i] * 1.15;
+
+  // 50ms tick budget reference line (dashed red)
+  const y50 = padT + plotH * (1 - Math.min(1, 50 / maxMs));
+  ctx.save();
+  ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(padL, y50);
+  ctx.lineTo(w - padR, y50);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
+  ctx.font = "9px 'JetBrains Mono', ui-monospace, monospace";
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText('50ms', padL + 2, Math.max(1, y50 - 9));
+  ctx.restore();
+
+  if (n === 0) {
+    ctx.fillStyle = dimTxt;
+    ctx.font = "9.5px 'JetBrains Mono', ui-monospace, monospace";
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const curDc = rs?.calls ?? 0;
+    const curEnt = Array.isArray(state.tlState?.entities) ? state.tlState.entities.length : 0;
+    ctx.fillText(`Step or play to sample 60-tick telemetry · DC ${curDc} · ENT ${curEnt}`, w / 2, hgt / 2 + 4);
+    return;
+  }
+
+  let maxRight = 16;
+  for (let i = 0; i < dcArr.length; i++) if (dcArr[i] * 1.15 > maxRight) maxRight = dcArr[i] * 1.15;
+  for (let i = 0; i < entArr.length; i++) if (entArr[i] * 1.15 > maxRight) maxRight = entArr[i] * 1.15;
+
+  const xFor = (idx, total) => {
+    const slots = Math.max(1, 59);
+    const offset = Math.max(0, 60 - total);
+    return padL + ((offset + idx) / slots) * plotW;
+  };
+
+  // MSPT area + crisp cyan stroke (#38bdf8)
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = xFor(i, n);
+    const y = padT + plotH * (1 - Math.min(1, msArr[i] / maxMs));
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.lineTo(xFor(n - 1, n), padT + plotH);
+  ctx.lineTo(xFor(0, n), padT + plotH);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.fill();
+
+  // Draw calls polyline (#f59e0b)
+  if (dcArr.length) {
+    ctx.beginPath();
+    for (let i = 0; i < dcArr.length; i++) {
+      const x = xFor(i, dcArr.length);
+      const y = padT + plotH * (1 - Math.min(1, dcArr[i] / maxRight));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+  }
+
+  // Entity count polyline (#a78bfa)
+  if (entArr.length) {
+    ctx.beginPath();
+    for (let i = 0; i < entArr.length; i++) {
+      const x = xFor(i, entArr.length);
+      const y = padT + plotH * (1 - Math.min(1, entArr[i] / maxRight));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+  }
+
+  // Live latest readout top-right
+  const lastMs = msArr[n - 1] ?? 0;
+  const lastDc = dcArr[dcArr.length - 1] ?? (rs?.calls ?? 0);
+  const lastEnt = entArr[entArr.length - 1] ?? 0;
+  ctx.fillStyle = dimTxt;
+  ctx.font = "9px 'JetBrains Mono', ui-monospace, monospace";
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`${lastMs.toFixed(1)}ms · ${lastDc}DC · ${lastEnt}E`, w - padR - 2, 2);
 }
 
 function refreshSimProfilerUi(force = false) {
@@ -12229,6 +13547,7 @@ function refreshSimProfilerUi(force = false) {
   if ($('profTriangles')) $('profTriangles').textContent = rs.triangles >= 1000 ? `${(rs.triangles / 1000).toFixed(1)}k` : String(rs.triangles);
   if ($('profFps')) $('profFps').textContent = String(rs.fps);
   if ($('profPeakMspt')) $('profPeakMspt').textContent = `${p.peakMspt.toFixed(2)}`;
+  drawProfilerSparkline(rs);
 
   // Stacked P0-P5 sub-tick phase bar
   const phaseNames = ['P0 In', 'P1 Tile', 'P2 BlkEv', 'P3 BE', 'P4 Phys', 'P5 Inst'];
@@ -13229,6 +14548,11 @@ function buildCommandPaletteCatalog() {
     runDelayMatrix();
   });
   add('edit:replaceBlock', 'Edit', 'Replace Block in Region / Circuit...', 'Palette block-swap preserving properties (Undo-tracked)', '', () => openBlockSwapModal({ regionOnly: null }));
+  add('edit:cropBounds', 'Edit', 'Crop to Non-Air Bounds', 'Trim air and shift build origin to (0,0,0)', '', () => cropCircuitToNonAirBounds());
+  add('edit:rotCircuit90', 'Edit', 'Rotate 90 CW', 'Rotate entire circuit 90 deg clockwise around Y', '', () => rotateCircuit90CW());
+  add('edit:mirrorCircuitX', 'Edit', 'Mirror X', 'Mirror entire circuit horizontally across X axis', '', () => mirrorCircuitAxis('x'));
+  add('edit:mirrorCircuitZ', 'Edit', 'Mirror Z', 'Mirror entire circuit horizontally across Z axis', '', () => mirrorCircuitAxis('z'));
+  add('modal:importMca', 'Open', 'Import .mca Region', 'Inspect & crop Java 1.21.4 Anvil region (.mca)', '', () => openMcaFileChooser());
   add('exp:regionLitematic', 'Export', 'Export Selected Region (.litematic)', 'Export active 3D region selection to Litematica', '', () => exportRegionSchematic('litematic', { download: true }));
   add('exp:regionSchem3', 'Export', 'Export Selected Region (.schem v3)', 'Export active 3D region selection to Sponge v3', '', () => exportRegionSchematic('schem3', { download: true }));
   for (const [vId, vName] of [['iso', 'Isometric'], ['top', 'Top (+Y)'], ['bottom', 'Bottom (-Y)'], ['north', 'North (-Z)'], ['south', 'South (+Z)'], ['east', 'East (+X)'], ['west', 'West (-X)']]) {

@@ -351,10 +351,19 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         raw_mc = _get_mc_id(blk)
         if ck == "lectern":
             sig = int(blk.get("signal", 0))
-            has_pages = blk.get("pages") is not None or blk.get("page") is not None
+            has_pages = (
+                blk.get("total_pages") is not None
+                or blk.get("pages") is not None
+                or blk.get("page") is not None
+            )
             has_book = (
                 "true"
-                if (sig > 0 or has_pages or str((extra_props or {}).get("has_book", "")).lower() == "true")
+                if (
+                    blk.get("has_book") is True
+                    or sig > 0
+                    or has_pages
+                    or str((extra_props or {}).get("has_book", "")).lower() == "true"
+                )
                 else "false"
             )
             p_map = {
@@ -390,9 +399,18 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
         if ck == "cauldron":
             mc_id = _clean_mc_id(raw_mc, "")
             contents = str(blk.get("contents") or "").strip().lower()
+            pot_raw = blk.get("potion") or (extra_props or {}).get("potion")
+            pot_s = str(pot_raw).strip().lower() if pot_raw is not None else ""
+            if pot_s.startswith("minecraft:"):
+                pot_s = pot_s[10:]
             if mc_id == "lava_cauldron" or contents == "lava":
                 return "minecraft:lava_cauldron"
-            lvl = max(0, min(3, int(blk.get("signal", blk.get("level", (extra_props or {}).get("level", 0))))))
+            lvl = max(0, min(3, int(blk.get("level", blk.get("signal", (extra_props or {}).get("level", 0))) or 0)))
+            if mc_id == "potion_cauldron" or contents == "potion" or pot_s:
+                eff_lvl = max(1, min(3, lvl if lvl > 0 else 1))
+                if pot_s:
+                    return f"minecraft:potion_cauldron[level={eff_lvl},potion={pot_s}]"
+                return f"minecraft:potion_cauldron[level={eff_lvl}]"
             if lvl == 0:
                 return "minecraft:cauldron"
             if mc_id == "powder_snow_cauldron" or contents == "powder_snow":
@@ -533,6 +551,32 @@ def to_minecraft_blockstate(blk: Dict[str, Any], waterlogged: bool = False) -> s
             waterlogged=False,
             allow_waterlogged=False,
         )
+    if t == "potion_cauldron":
+        lvl = max(1, min(3, int(blk.get("level", blk.get("signal", (extra_props or {}).get("level", 1))) or 1)))
+        pot_raw = blk.get("potion") or (extra_props or {}).get("potion")
+        pot_s = str(pot_raw).strip().lower() if pot_raw is not None else ""
+        if pot_s.startswith("minecraft:"):
+            pot_s = pot_s[10:]
+        if pot_s:
+            return f"minecraft:potion_cauldron[level={lvl},potion={pot_s}]"
+        return f"minecraft:potion_cauldron[level={lvl}]"
+    if t == "chiseled_bookshelf":
+        clean_bs_props = {
+            k: v for k, v in (extra_props or {}).items() if str(k) != "last_interacted_slot"
+        }
+        p_map_bs: Dict[str, str] = {
+            "facing": str(clean_bs_props.get("facing", blk.get("facing", "north"))),
+        }
+        for i_bs in range(6):
+            sk = f"slot_{i_bs}_occupied"
+            if sk in blk:
+                v_bs = blk[sk]
+                p_map_bs[sk] = "true" if (v_bs is True or str(v_bs).lower() == "true") else "false"
+            elif sk in clean_bs_props:
+                p_map_bs[sk] = "true" if str(clean_bs_props[sk]).lower() == "true" else "false"
+            else:
+                p_map_bs[sk] = "false"
+        return _merge_mc_state("chiseled_bookshelf", p_map_bs, extra_props=clean_bs_props)
     if t == "mob_spawner":
         return _merge_mc_state("spawner", {}, extra_props=extra_props, waterlogged=False, allow_waterlogged=False)
     # Universal Minecraft 1.21.4 block preservation (all 1,097+ blocks + blockstate props + waterlogged)
@@ -1370,11 +1414,13 @@ def export_sponge_schem(
     out_path: str | Path,
     version: int = 2,
     we_offset: Optional[Tuple[int, int, int]] = None,
+    biomes: Optional[Any] = None,
 ) -> Path:
     """Write a valid Sponge Schematic v2 or v3 (.schem) gzipped NBT file (Minecraft Java 1.21.4, DataVersion 4189).
 
     Includes full BlockEntities (inventories, lecterns, crafters, furnaces, shulkers, hoppers,
-    droppers, dispensers, barrels, chests, shorthand `items`) AND Entities.
+    droppers, dispensers, barrels, chests, shorthand `items`), Entities, and Sponge v3
+    `Biomes.{Palette,Data}` round-trip support.
     """
     ver = int(version)
     if ver not in (2, 3):
@@ -1592,6 +1638,93 @@ def export_sponge_schem(
             "Entities": nbt_list(_TAG_COMPOUND, schem_entities),
             "Metadata": meta_nbt,
         }
+        # Sponge v3 Biomes.{Palette,Data} encoding (index = (y * length + z) * width + x)
+        eff_biomes = biomes if biomes is not None else circuit.get("biomes")
+        if eff_biomes is not None:
+            def _norm_biome_id(raw_b: Any) -> str:
+                s = str(raw_b or "minecraft:plains").strip().lower()
+                if not s:
+                    return "minecraft:plains"
+                return s if ":" in s else f"minecraft:{s}"
+
+            total_vol = width * height * length
+            b_palette: Dict[str, int] = {}
+            b_data = bytearray()
+
+            def _b_pid(b_name: str) -> int:
+                nm = _norm_biome_id(b_name)
+                pid = b_palette.get(nm)
+                if pid is None:
+                    pid = len(b_palette)
+                    b_palette[nm] = pid
+                return pid
+
+            if isinstance(eff_biomes, str):
+                pid0 = _b_pid(eff_biomes)
+                enc0 = _encode_varint(pid0)
+                for _ in range(total_vol):
+                    b_data.extend(enc0)
+            elif isinstance(eff_biomes, (list, tuple)):
+                default_b = _norm_biome_id(eff_biomes[0]) if eff_biomes else "minecraft:plains"
+                for idx_v in range(total_vol):
+                    b_nm = eff_biomes[idx_v] if idx_v < len(eff_biomes) else default_b
+                    b_data.extend(_encode_varint(_b_pid(b_nm)))
+            elif isinstance(eff_biomes, dict) and "palette" in eff_biomes and "data" in eff_biomes:
+                raw_pal = eff_biomes["palette"]
+                raw_dat = eff_biomes["data"]
+                id_to_name: Dict[int, str] = {}
+                if isinstance(raw_pal, dict):
+                    for k_nm, v_id in raw_pal.items():
+                        id_to_name[int(v_id)] = _norm_biome_id(k_nm)
+                elif isinstance(raw_pal, (list, tuple)):
+                    for i_p, k_nm in enumerate(raw_pal):
+                        id_to_name[i_p] = _norm_biome_id(k_nm)
+                # Preserve exact palette ID ordering
+                for pid_k in sorted(id_to_name.keys()):
+                    b_palette[id_to_name[pid_k]] = pid_k
+                if not b_palette:
+                    b_palette["minecraft:plains"] = 0
+                default_pid = min(b_palette.values())
+                if isinstance(raw_dat, (bytes, bytearray)):
+                    from .schematics import _decode_varints as _dec_vi
+                    dat_ids = _dec_vi(bytes(raw_dat), total_vol)
+                else:
+                    dat_ids = [int(v) for v in (raw_dat or [])]
+                # Support 2D width*length biome arrays by repeating across Y
+                if len(dat_ids) == width * length and height > 1:
+                    expanded_ids: List[int] = []
+                    for _y in range(height):
+                        expanded_ids.extend(dat_ids)
+                    dat_ids = expanded_ids
+                for idx_v in range(total_vol):
+                    pid_v = dat_ids[idx_v] if idx_v < len(dat_ids) else default_pid
+                    b_data.extend(_encode_varint(pid_v))
+            elif isinstance(eff_biomes, dict):
+                default_b = _norm_biome_id(eff_biomes.get("default", "minecraft:plains"))
+                overrides = eff_biomes.get("overrides") if isinstance(eff_biomes.get("overrides"), dict) else eff_biomes
+                coord_map: Dict[Tuple[int, int, int], str] = {}
+                for k_c, v_b in overrides.items():
+                    if k_c in ("default", "overrides"):
+                        continue
+                    if isinstance(k_c, (list, tuple)) and len(k_c) >= 3:
+                        coord_map[(int(k_c[0]) - min_x, int(k_c[1]) - min_y, int(k_c[2]) - min_z)] = _norm_biome_id(v_b)
+                    elif isinstance(k_c, str) and "," in k_c:
+                        parts_c = [p.strip() for p in k_c.split(",")]
+                        if len(parts_c) == 3:
+                            try:
+                                coord_map[(int(parts_c[0]) - min_x, int(parts_c[1]) - min_y, int(parts_c[2]) - min_z)] = _norm_biome_id(v_b)
+                            except ValueError:
+                                pass
+                for y in range(height):
+                    for z in range(length):
+                        for x in range(width):
+                            b_nm = coord_map.get((x, y, z), default_b)
+                            b_data.extend(_encode_varint(_b_pid(b_nm)))
+            if b_palette:
+                schem_v3["Biomes"] = {
+                    "Palette": {bn: nbt_int(pid) for bn, pid in b_palette.items()},
+                    "Data": nbt_byte_array(bytes(b_data)),
+                }
         payload = write_nbt_bytes("", {"Schematic": schem_v3}, compress=True)
 
     path = Path(out_path)
@@ -1754,7 +1887,22 @@ def export_circuit(circuit: Any, fmt: str, out_path: str | Path, **kwargs: Any) 
         return export_litematic(c_dict, out, regions=kwargs.get("regions"), we_offset=kwargs.get("we_offset"))
     if fmt_low in ("schem", "schem_v2", "schem_v3"):
         sver = 2 if fmt_low == "schem_v2" else (3 if fmt_low == "schem_v3" else int(kwargs.get("version", 3)))
-        return export_sponge_schem(c_dict, out, version=sver, we_offset=kwargs.get("we_offset"))
+        return export_sponge_schem(
+            c_dict,
+            out,
+            version=sver,
+            we_offset=kwargs.get("we_offset"),
+            biomes=kwargs.get("biomes"),
+        )
+    if fmt_low in ("mca", "region", "anvil"):
+        from .schematics import write_region_mca
+
+        return write_region_mca(
+            c_dict,
+            out,
+            origin=tuple(kwargs.get("origin", (0, 64, 0))),
+            data_version=int(kwargs.get("data_version", 4189)),
+        )
     if fmt_low in ("mcstructure", "bedrock"):
         from .schematics import save_mcstructure
 

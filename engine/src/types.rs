@@ -3158,7 +3158,7 @@ impl Block {
                     0
                 }),
                 "lava_cauldron" => Some(3),
-                "water_cauldron" | "powder_snow_cauldron" => Some(
+                "water_cauldron" | "powder_snow_cauldron" | "potion_cauldron" => Some(
                     props
                         .get("level")
                         .and_then(|s| s.parse::<u8>().ok())
@@ -3190,12 +3190,21 @@ impl Block {
                         return Some(0);
                     }
                     let page = props.get("page").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                    let pages = props.get("pages").and_then(|s| s.parse::<u32>().ok()).unwrap_or(15).max(1);
+                    let pages = props
+                        .get("total_pages")
+                        .or_else(|| props.get("pages"))
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(15)
+                        .max(1);
                     if pages <= 1 {
                         Some(if props.get("has_book").map(String::as_str) == Some("true") { 15 } else { 0 })
                     } else {
-                        let frac = (page.min(pages - 1) as f64) / ((pages - 1) as f64);
-                        Some((1 + (frac * 14.0).floor() as u8).min(15))
+                        let page_idx = if props.contains_key("total_pages") {
+                            page.saturating_sub(1).min(pages - 1)
+                        } else {
+                            page.min(pages - 1)
+                        };
+                        Some((1 + (page_idx * 14) / (pages - 1)).min(15) as u8)
                     }
                 }
                 "creaking_heart" => {
@@ -3509,6 +3518,9 @@ pub enum MobKind {
     Sniffer,
     Squid,
     GlowSquid,
+    Goat,
+    Ocelot,
+    Pufferfish,
 }
 
 impl MobKind {
@@ -3572,6 +3584,9 @@ impl MobKind {
             MobKind::Sniffer => "sniffer",
             MobKind::Squid => "squid",
             MobKind::GlowSquid => "glow_squid",
+            MobKind::Goat => "goat",
+            MobKind::Ocelot => "ocelot",
+            MobKind::Pufferfish => "pufferfish",
         }
     }
 
@@ -3606,7 +3621,8 @@ impl MobKind {
             "slime" => Some(MobKind::Slime),
             "magma_cube" => Some(MobKind::MagmaCube),
             "shulker" => Some(MobKind::Shulker),
-            "cat" | "ocelot" => Some(MobKind::Cat),
+            "cat" => Some(MobKind::Cat),
+            "ocelot" => Some(MobKind::Ocelot),
             "snow_golem" => Some(MobKind::SnowGolem),
             "bee" => Some(MobKind::Bee),
             "endermite" => Some(MobKind::Endermite),
@@ -3638,15 +3654,18 @@ impl MobKind {
             "sniffer" => Some(MobKind::Sniffer),
             "squid" => Some(MobKind::Squid),
             "glow_squid" => Some(MobKind::GlowSquid),
+            "goat" => Some(MobKind::Goat),
+            "pufferfish" => Some(MobKind::Pufferfish),
             _ => None,
         }
     }
 
     pub const fn max_health(self) -> f32 {
         match self {
+            MobKind::Pufferfish => 3.0,
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
-            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast | MobKind::Dolphin | MobKind::Squid | MobKind::GlowSquid => 10.0,
+            MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Ocelot | MobKind::Goat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast | MobKind::Dolphin | MobKind::Squid | MobKind::GlowSquid => 10.0,
             MobKind::CopperGolem | MobKind::Armadillo | MobKind::CaveSpider => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
@@ -3678,6 +3697,7 @@ impl MobKind {
 
     pub const fn half_width(self) -> f64 {
         match self {
+            MobKind::Pufferfish => 0.175,
             MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex => 0.2,
             MobKind::CopperGolem | MobKind::Frog => 0.25,
             MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo | MobKind::CaveSpider => 0.35,
@@ -3685,8 +3705,8 @@ impl MobKind {
             MobKind::Guardian => 0.425,
             MobKind::ElderGuardian => 0.99875,
             MobKind::Turtle => 0.6,
-            MobKind::Fox | MobKind::Wolf => 0.3,
-            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider => 0.45,
+            MobKind::Fox | MobKind::Wolf | MobKind::Ocelot => 0.3,
+            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider | MobKind::Goat => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::Ghast => 2.0,
             MobKind::IronGolem => 0.7,
@@ -3702,17 +3722,18 @@ impl MobKind {
     pub const fn height(self) -> f64 {
         match self {
             MobKind::Endermite | MobKind::Silverfish => 0.3,
+            MobKind::Pufferfish => 0.35,
             MobKind::Turtle => 0.4,
             MobKind::Frog | MobKind::Phantom | MobKind::CaveSpider => 0.5,
             MobKind::Allay | MobKind::Bee | MobKind::Dolphin => 0.6,
             MobKind::Armadillo => 0.65,
-            MobKind::Chicken | MobKind::Cat | MobKind::Fox => 0.7,
+            MobKind::Chicken | MobKind::Cat | MobKind::Ocelot | MobKind::Fox => 0.7,
             MobKind::Vex | MobKind::Squid | MobKind::GlowSquid => 0.8,
             MobKind::Guardian | MobKind::Wolf => 0.85,
             MobKind::ElderGuardian => 1.9975,
             MobKind::Pig | MobKind::Spider => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
-            MobKind::Sheep => 1.3,
+            MobKind::Sheep | MobKind::Goat => 1.3,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Hoglin | MobKind::Zoglin => 1.4,
             MobKind::Creeper | MobKind::Strider => 1.7,
             MobKind::Sniffer => 1.75,
@@ -3740,6 +3761,69 @@ impl MobKind {
         }
     }
 
+    /// Wave 19 Gap #10: Dynamic half-width accounting for Pufferfish 3-stage inflation (`0.35 -> 0.50 -> 0.70`).
+    #[inline]
+    pub fn dynamic_half_width(self, meta: Option<&EntityMeta>) -> f64 {
+        if self == MobKind::Pufferfish {
+            match meta.map(|m| m.puffer_state).unwrap_or(0) {
+                0 => 0.175,
+                1 => 0.25,
+                _ => 0.35,
+            }
+        } else {
+            self.half_width()
+        }
+    }
+
+    /// Wave 19 Gap #10: Dynamic height accounting for Pufferfish 3-stage inflation (`0.35 -> 0.50 -> 0.70`).
+    #[inline]
+    pub fn dynamic_height(self, meta: Option<&EntityMeta>) -> f64 {
+        if self == MobKind::Pufferfish {
+            match meta.map(|m| m.puffer_state).unwrap_or(0) {
+                0 => 0.35,
+                1 => 0.50,
+                _ => 0.70,
+            }
+        } else {
+            self.height()
+        }
+    }
+
+    /// Complete vanilla Conduit hostile-mob target classification (all 28 hostile mobs!).
+    pub const fn is_hostile_for_conduit(self) -> bool {
+        matches!(
+            self,
+            MobKind::Zombie
+                | MobKind::ZombieVillager
+                | MobKind::Drowned
+                | MobKind::Skeleton
+                | MobKind::Stray
+                | MobKind::WitherSkeleton
+                | MobKind::Bogged
+                | MobKind::Creeper
+                | MobKind::Spider
+                | MobKind::CaveSpider
+                | MobKind::Guardian
+                | MobKind::ElderGuardian
+                | MobKind::Witch
+                | MobKind::Slime
+                | MobKind::MagmaCube
+                | MobKind::Breeze
+                | MobKind::Silverfish
+                | MobKind::Endermite
+                | MobKind::Pillager
+                | MobKind::Vindicator
+                | MobKind::Evoker
+                | MobKind::Ravager
+                | MobKind::Vex
+                | MobKind::Phantom
+                | MobKind::PiglinBrute
+                | MobKind::Blaze
+                | MobKind::Ghast
+                | MobKind::Warden
+        )
+    }
+
     pub const fn is_raider(self) -> bool {
         matches!(
             self,
@@ -3756,6 +3840,7 @@ impl MobKind {
                 | MobKind::Blaze
                 | MobKind::CopperGolem
                 | MobKind::Cat
+                | MobKind::Ocelot
                 | MobKind::Shulker
                 | MobKind::Bee
                 | MobKind::MagmaCube
@@ -3790,6 +3875,7 @@ impl MobKind {
                 | MobKind::Guardian
                 | MobKind::ElderGuardian
                 | MobKind::Turtle
+                | MobKind::Pufferfish
         )
     }
 
@@ -3975,6 +4061,7 @@ impl MobKind {
             MobKind::Ravager => vec![("saddle", 1)],
             MobKind::Ghast => vec![("ghast_tear", 1), ("gunpowder", 2)],
             MobKind::Phantom => vec![("phantom_membrane", 1)],
+            MobKind::Pufferfish => vec![("pufferfish", 1)],
             MobKind::Villager
             | MobKind::Allay
             | MobKind::Bee
@@ -3987,7 +4074,9 @@ impl MobKind {
             | MobKind::Vex
             | MobKind::PiglinBrute
             | MobKind::Armadillo
-            | MobKind::Sniffer => vec![],
+            | MobKind::Sniffer
+            | MobKind::Goat
+            | MobKind::Ocelot => vec![],
         }
     }
 
@@ -4015,7 +4104,10 @@ impl MobKind {
             | MobKind::Dolphin
             | MobKind::Strider
             | MobKind::Squid
-            | MobKind::GlowSquid => 2,
+            | MobKind::GlowSquid
+            | MobKind::Goat
+            | MobKind::Ocelot
+            | MobKind::Pufferfish => 2,
             MobKind::Endermite | MobKind::Vex => 3,
             MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
             MobKind::Ravager | MobKind::PiglinBrute => 20,
@@ -4042,6 +4134,7 @@ pub enum ProjectileKind {
     SplashPotion,
     LingeringPotion,
     ShulkerBullet,
+    DragonFireball,
 }
 
 impl ProjectileKind {
@@ -4061,6 +4154,7 @@ impl ProjectileKind {
             ProjectileKind::SplashPotion => "splash_potion",
             ProjectileKind::LingeringPotion => "lingering_potion",
             ProjectileKind::ShulkerBullet => "shulker_bullet",
+            ProjectileKind::DragonFireball => "dragon_fireball",
         }
     }
 
@@ -4082,6 +4176,7 @@ impl ProjectileKind {
             "splash_potion" | "potion" | "thrown_potion" => Some(ProjectileKind::SplashPotion),
             "lingering_potion" => Some(ProjectileKind::LingeringPotion),
             "shulker_bullet" => Some(ProjectileKind::ShulkerBullet),
+            "dragon_fireball" => Some(ProjectileKind::DragonFireball),
             _ => None,
         }
     }
@@ -4127,6 +4222,21 @@ pub enum EntityKind {
     EndCrystal {
         show_bottom: bool,
         beam_target: Option<Pos>,
+    },
+    AreaEffectCloud {
+        effect: String,
+        radius: f32,
+        radius_per_tick: f32,
+        radius_on_use: f32,
+        duration: u16,
+        wait_time: u16,
+        reapplication_delay: u16,
+        is_dragon_breath: bool,
+    },
+    EvokerFangs {
+        warmup: u8,
+        life: u8,
+        owner_id: u32,
     },
 }
 
@@ -4207,6 +4317,7 @@ pub struct EntityMeta {
     pub wither_skull_charged: bool,
     /// Villager / ZombieVillager trading-hall state: Weakness, Golden Apple curing timer (`3600..=6000` GT), cure count, profession, food & sleep tick.
     pub weakness_ticks: u16,
+    pub weakness_amp: u8,
     pub cure_ticks: u16,
     pub cured_count: u8,
     pub villager_profession: Option<String>,
@@ -4303,6 +4414,49 @@ pub struct EntityMeta {
     pub enderman_held_block: Option<String>,
     /// Wave 18: Bedrock `underwater_tnt` flag on `PrimedTnt` (destroys submerged blocks without Sand).
     pub underwater_tnt: bool,
+    /// Wave 19 Gap #1: Per-entity `AreaEffectCloud` reapplication cooldown map (`entity_id -> next_eligible_gt`).
+    pub cloud_victims: BTreeMap<u32, u64>,
+    /// Wave 19 Gap #2: Autonomous Creeper 30-GT proximity swell (`0..=30`) & flint-and-steel force-ignite lock.
+    pub creeper_swell: u8,
+    pub creeper_ignited: bool,
+    /// Wave 19 Gap #3: Evoker spell cooldowns (`fangs`, `vex`, `wololo`) & Vex 30..119s starvation countdown.
+    pub vex_life_ticks: Option<u16>,
+    pub evoker_spell_cd: u16,
+    pub evoker_vex_cd: u16,
+    pub evoker_wololo_cd: u16,
+    /// Wave 19 Gap #4: Offhand item (`"totem_of_undying"`) & real combat status effects (Regen, Absorption, Strength, Resistance).
+    pub offhand_item: Option<String>,
+    pub regeneration_ticks: u16,
+    pub regeneration_amp: u8,
+    pub absorption_hp: f32,
+    pub absorption_ticks: u16,
+    pub strength_ticks: u16,
+    pub strength_amp: u8,
+    pub resistance_ticks: u16,
+    pub resistance_amp: u8,
+    /// Wave 19 Gap #5: Bee nectar crop-growth counter (`0..=10`), anger timer, stung flag & 200..1200 GT post-sting death timer.
+    pub bee_crops_grown: u8,
+    pub bee_angry_ticks: u16,
+    pub bee_has_stung: bool,
+    pub bee_death_timer: u16,
+    /// Wave 19 Gap #6: Ravager 40-GT shield stun, 20-GT roar countdown, attack cooldown & Goat ramming/horns!
+    pub ravager_stun_ticks: u16,
+    pub ravager_roar_ticks: u16,
+    pub ravager_attack_cd: u8,
+    pub goat_left_horn_lost: bool,
+    pub goat_right_horn_lost: bool,
+    pub goat_screaming: bool,
+    pub goat_ram_target: Option<[f64; 3]>,
+    pub goat_ram_cd: u16,
+    /// Wave 19 Gap #8: Villager 6000-GT breeding cooldown & Iron Golem 600-GT last-seen tick.
+    pub breed_cooldown: u16,
+    pub last_golem_seen_gt: u64,
+    /// Wave 19 Gap #3: Sheep wool color (`0`=white, `11`=blue, `14`=red for Evoker Wololo!).
+    pub sheep_color: u8,
+    /// Wave 19 Gap #10: Pufferfish 3-stage proximity inflation (`0=0.35`, `1=0.50`, `2=0.70`) & inflate/deflate timers.
+    pub puffer_state: u8,
+    pub puffer_inflate_ticks: u16,
+    pub puffer_deflate_ticks: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4351,6 +4505,8 @@ impl Entity {
             EntityKind::ArmorStand => "armor_stand",
             EntityKind::XpOrb { .. } => "xp_orb",
             EntityKind::EndCrystal { .. } => "end_crystal",
+            EntityKind::AreaEffectCloud { .. } => "area_effect_cloud",
+            EntityKind::EvokerFangs { .. } => "evoker_fangs",
         }
     }
 
@@ -4447,7 +4603,29 @@ impl Entity {
                     base
                 }
             }
+            EntityKind::AreaEffectCloud { radius, .. } => *radius as f64,
+            EntityKind::EvokerFangs { .. } => 0.5,
             _ => 0.15,
+        }
+    }
+
+    /// Wave 19 Gap #10: Dynamic half-width accounting for `EntityMeta` (e.g., Pufferfish 3-stage inflation).
+    #[inline]
+    pub fn half_width_with_meta(&self, meta: Option<&EntityMeta>) -> f64 {
+        if let EntityKind::Mob { mob_type: MobKind::Pufferfish, .. } = &self.kind {
+            MobKind::Pufferfish.dynamic_half_width(meta)
+        } else {
+            self.half_width()
+        }
+    }
+
+    /// Wave 19 Gap #10: Dynamic height accounting for `EntityMeta` (e.g., Pufferfish 3-stage inflation).
+    #[inline]
+    pub fn height_with_meta(&self, meta: Option<&EntityMeta>) -> f64 {
+        if let EntityKind::Mob { mob_type: MobKind::Pufferfish, .. } = &self.kind {
+            MobKind::Pufferfish.dynamic_height(meta)
+        } else {
+            self.height()
         }
     }
 
@@ -4473,6 +4651,8 @@ impl Entity {
                     base
                 }
             }
+            EntityKind::AreaEffectCloud { .. } => 0.5,
+            EntityKind::EvokerFangs { .. } => 0.8,
             _ => 0.25,
         }
     }

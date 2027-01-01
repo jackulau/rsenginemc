@@ -2044,7 +2044,7 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 100, "Expected 100 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 103, "Expected 103 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
@@ -3420,7 +3420,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 100, "Expected 100 built-in templates");
+        assert_eq!(all_templates.len(), 103, "Expected 103 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -6045,7 +6045,7 @@ mod tests {
 
         // 0. Total template count == 94!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 100, "Expected 100 templates in Wave 18, got {}", tpls.len());
+        assert_eq!(tpls.len(), 103, "Expected 103 templates in Wave 19, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6251,7 +6251,7 @@ mod tests {
         use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 100, "Expected 100 templates in Wave 18");
+        assert_eq!(list_templates().len(), 103, "Expected 103 templates in Wave 19");
 
         // 1. Template #89 (`nether_portal_fire_anvil_lab`):
         //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
@@ -6529,7 +6529,7 @@ mod tests {
         use crate::versions::MinecraftVersion;
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 100, "Expected 100 templates in Wave 18");
+        assert_eq!(list_templates().len(), 103, "Expected 103 templates in Wave 19");
 
         // 1. Template #92 (`auto_melon_moss_campfire_farm`):
         //    Melon stem fruiting -> Observer+Piston harvest -> stem detach back to age=7 -> HopperMinecart->Barrel +
@@ -6757,7 +6757,7 @@ mod tests {
         use crate::world_logic::{Dimension, WorldEnvironment};
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 100, "Expected 100 templates in Wave 18");
+        assert_eq!(list_templates().len(), 103, "Expected 103 templates in Wave 19");
 
         // 1. Template #95 (`spawner_disc_silverfish_arena`):
         //    Mid-Air Spawner (ignores 6 Chickens same-type cap, light-disable switch, Spawn Egg RPC),
@@ -7010,7 +7010,7 @@ mod tests {
 
         // 0. 100-TEMPLATE MILESTONE!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 100, "Expected 100 templates in Wave 18, got {}", tpls.len());
+        assert_eq!(tpls.len(), 103, "Expected 103 templates in Wave 19, got {}", tpls.len());
 
         // 1. Template #98 (`witch_shulker_spider_combat_lab`):
         //    Witch 85% magic resistance + 32-GT fire_resistance drinking + mid-drink held potion drop,
@@ -7283,6 +7283,241 @@ mod tests {
             );
             assert!(uw_bed.explosions.iter().any(|ex| ex.destroyed_positions.contains(&Pos::new(3, 1, 2))));
             sim.assert_fast_grid_in_sync();
+        }
+    }
+
+    #[test]
+    fn test_wave19_lingering_creeper_evoker_bee_goat_ravager_cauldron_bookshelf_pufferfish() {
+        use crate::library::{get_template, list_templates};
+        use crate::sim::Simulator;
+        use crate::types::{Block, EntityKind, MobKind, Pos};
+        use crate::versions::MinecraftVersion;
+        use std::collections::BTreeMap;
+
+        let tpls = list_templates();
+        assert_eq!(tpls.len(), 103, "Expected 103 templates in Wave 19, got {}", tpls.len());
+
+        // 1. Template #101 (`lingering_creeper_evoker_arena`):
+        //    Lingering AreaEffectCloud + DragonFireball + Bottle Harvest, Creeper Proximity Fuse + Status Cloud + Ocelot Flee,
+        //    Evoker 16-Fang/5+8 Ring + 3-Vex Starvation + Wololo + Totem of Undying!
+        {
+            let arena = get_template("lingering_creeper_evoker_arena").unwrap();
+            let mut sim = Simulator::from_circuit_version(&arena, MinecraftVersion::Java1_21_4);
+            let creeper_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Creeper, .. })).unwrap().id;
+            let evoker_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Evoker, .. })).unwrap().id;
+            let villager_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })).unwrap().id;
+            let sheep_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Sheep, .. })).unwrap().id;
+
+            // Fire lingering_poison dispenser -> spawns AreaEffectCloud (radius 3.0 -> shrinks -0.005/GT)!
+            sim.set_input("FIRE_LINGERING", 1).unwrap();
+            sim.step_ticks(20);
+            let cloud_opt = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::AreaEffectCloud { is_dragon_breath: false, .. }));
+            assert!(cloud_opt.is_some(), "Dispenser lingering_poison must spawn AreaEffectCloud!");
+
+            // Launch DragonFireball -> impacts floor -> spawns expanding Dragon Breath cloud -> bottle harvest returns dragon_breath!
+            let (df_id, _, _) = sim.launch_lingering("throw", "dragon_fireball", [2.5, 2.5, 4.5], [0.0, -0.5, 0.0], "harming").unwrap();
+            assert!(df_id.is_some());
+            sim.step_ticks(6);
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::AreaEffectCloud { is_dragon_breath: true, .. })),
+                "DragonFireball impact must spawn Dragon Breath AreaEffectCloud!"
+            );
+            let (_, harv, rad_after) = sim.launch_lingering("bottle_breath", "dragon_fireball", [2.5, 1.5, 4.5], [0.0, 0.0, 0.0], "").unwrap();
+            assert_eq!(harv.as_deref(), Some("dragon_breath"));
+            assert!(rad_after.unwrap_or(9.0) < 2.7, "Bottling dragon breath must shrink cloud by -0.5! rad={:?}", rad_after);
+
+            // Creeper flees Ocelot South (z increases from 2.5) + proximity fuse swell/cancel + status cloud on detonation!
+            let c_z_after_flee = sim.entities.iter().find(|e| e.id == creeper_id).unwrap().pos[2];
+            assert!(c_z_after_flee > 3.2, "Creeper must flee Ocelot! z={}", c_z_after_flee);
+            // Set Creeper slowness, place player within 3.0 blk for 10 GT -> swell > 0; move player > 7.0 blk -> unwinds to 0!
+            sim.entity_meta.entry(creeper_id).or_default().slowness_ticks = 200;
+            sim.entity_meta_flags |= crate::physics::EM_HAS_STATUS;
+            let cp_now = sim.entities.iter().find(|e| e.id == creeper_id).unwrap().pos;
+            sim.environment.player_pos = Some([cp_now[0], cp_now[1], cp_now[2] + 1.5]);
+            sim.step_ticks(10);
+            let swell1 = sim.entity_meta.get(&creeper_id).map(|m| m.creeper_swell).unwrap_or(0);
+            assert!(swell1 >= 8, "Creeper within 3 blk of player must swell! swell={}", swell1);
+            sim.environment.player_pos = Some([cp_now[0], cp_now[1], cp_now[2] + 15.0]);
+            sim.step_ticks(15);
+            let swell2 = sim.entity_meta.get(&creeper_id).map(|m| m.creeper_swell).unwrap_or(0);
+            assert_eq!(swell2, 0, "Creeper must cancel swell back to 0 when player moves > 7 blk!");
+            // Force-ignite Creeper -> detonates after 30 GT & leaves slowness AreaEffectCloud!
+            let _ = sim.trigger_mob_combat(creeper_id, "ignite_creeper", None, None, true).unwrap();
+            sim.step_ticks(32);
+            assert!(!sim.entities.iter().any(|e| e.id == creeper_id && e.alive), "Ignited Creeper must detonate after 30 GT!");
+            assert!(
+                sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::AreaEffectCloud { effect, .. } if effect == "slowness")),
+                "Status-afflicted Creeper explosion must spawn slowness AreaEffectCloud!"
+            );
+
+            // Evoker Wololo (blue Sheep 11 -> red 14), 16-fang line, 5+8 ring, 3-Vex batch + Totem of Undying resurrection!
+            let mut sim_ev = Simulator::from_circuit_version(&arena, MinecraftVersion::Java1_21_4);
+            sim_ev.entity_meta.entry(sheep_id).or_default().sheep_color = 11;
+            let (wololo_ids, _, _, _) = sim_ev.trigger_mob_combat(evoker_id, "cast_evoker_spell", None, Some("wololo"), true).unwrap();
+            assert_eq!(wololo_ids, vec![sheep_id]);
+            assert_eq!(sim_ev.entity_meta.get(&sheep_id).map(|m| m.sheep_color), Some(14));
+            let (line_ids, _, _, _) = sim_ev.trigger_mob_combat(evoker_id, "cast_evoker_spell", Some([14.5, 1.0, 5.5]), Some("fangs_line"), true).unwrap();
+            assert_eq!(line_ids.len(), 16, "Evoker fangs_line must spawn 16 fangs!");
+            let (ring_ids, _, _, _) = sim_ev.trigger_mob_combat(evoker_id, "cast_evoker_spell", Some([12.5, 1.0, 2.5]), Some("fangs_ring"), true).unwrap();
+            assert_eq!(ring_ids.len(), 13, "Evoker fangs_ring must spawn 5+8=13 fangs!");
+            let (vex_ids, _, _, _) = sim_ev.trigger_mob_combat(evoker_id, "cast_evoker_spell", None, Some("summon_vex"), true).unwrap();
+            assert_eq!(vex_ids.len(), 3, "Evoker summon_vex must spawn batch of 3 Vexes!");
+            for &vid in &vex_ids {
+                let vlt = sim_ev.entity_meta.get(&vid).and_then(|m| m.vex_life_ticks).unwrap_or(0);
+                assert!((600..=2380).contains(&vlt), "Vex starvation timer must be in 600..=2380 GT, got {}", vlt);
+            }
+            // Equip Totem on Villager + inflict Poison -> fatal 50 HP hit resurrects with HP=1.0, Absorption=8.0, Regen=900, FireRes=800, Poison=0!
+            sim_ev.entity_meta.entry(villager_id).or_default().poison_ticks = 200;
+            let (_, _, _, oh) = sim_ev.trigger_mob_combat(villager_id, "equip_totem", None, None, true).unwrap();
+            assert_eq!(oh.as_deref(), Some("totem_of_undying"));
+            let (_, died, _) = sim_ev.damage_mob_ex(villager_id, 50.0);
+            assert!(!died, "Totem of Undying MUST prevent non-void death!");
+            let vm = sim_ev.entity_meta.get(&villager_id).unwrap();
+            assert!(vm.offhand_item.is_none(), "Totem must be consumed!");
+            assert_eq!(vm.poison_ticks, 0, "Totem must clear negative status effects!");
+            assert_eq!(vm.regeneration_ticks, 900);
+            assert_eq!(vm.absorption_hp, 8.0);
+            assert_eq!(vm.fire_resistance_ticks, 800);
+            sim.assert_fast_grid_in_sync();
+            sim_ev.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #102 (`bee_goat_ravager_village_ranch`):
+        //    Bee Nectar Crop Growth + Campfire Pacification vs Dispenser Harvest, Goat Ramming & `#snaps_goat_horn` Drop,
+        //    Ravager 40-GT Shield-Stun -> 20-GT Roar (6 HP + KB), and Villager `last_slept_gt <= 24000` / Bedrock Iron Golem Parity!
+        {
+            let ranch = get_template("bee_goat_ravager_village_ranch").unwrap();
+            let mut sim = Simulator::from_circuit_version(&ranch, MinecraftVersion::Java1_21_4);
+            let goat_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Goat, .. })).unwrap().id;
+            let rav_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Ravager, .. })).unwrap().id;
+            let sheep_id = sim.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Sheep, .. })).unwrap().id;
+
+            // Pacified hive (1,2,5) above campfire: player harvest angers 0 bees!
+            let (pac1, cpos1, lvl1, item1, cnt1, ang1) = sim.harvest_beehive(Pos::new(1, 2, 5), "shears", "player").unwrap();
+            assert!(pac1 && cpos1 == Some(Pos::new(1, 1, 5)) && lvl1 == 0 && item1 == "honeycomb" && cnt1 == 3 && ang1 == 0);
+            // Unpacified hive (4,2,5): dispenser harvest angers 0 bees; refill & player harvest angers >= 1 bee!
+            let (pac2, _, _, item2, cnt2, ang2) = sim.harvest_beehive(Pos::new(4, 2, 5), "glass_bottle", "dispenser").unwrap();
+            assert!(!pac2 && item2 == "honey_bottle" && cnt2 == 1 && ang2 == 0, "Dispenser harvest must NEVER anger bees!");
+            if let Some(Block::Custom { props, .. }) = sim.blocks.get_mut(&Pos::new(4, 2, 5)) {
+                props.insert("honey_level".into(), "5".into());
+            }
+            let (pac3, _, _, _, _, ang3) = sim.harvest_beehive(Pos::new(4, 2, 5), "shears", "player").unwrap();
+            assert!(!pac3 && ang3 >= 1, "Player harvest without campfire MUST anger nearby bees! angered={}", ang3);
+
+            // Goat rams into packed_ice at (6,2,6) -> snaps left horn & drops goat_horn!
+            let _ = sim.trigger_mob_combat(goat_id, "trigger_goat_ram", Some([6.5, 2.02, 6.5]), None, true).unwrap();
+            // Ravager shield-block -> 40-GT stun -> roar at +50 GT dealing 6.0 HP + KB to nearby Sheep!
+            let (_, stun_t, _, _) = sim.trigger_mob_combat(rav_id, "shield_block_ravager", None, None, true).unwrap();
+            assert_eq!(stun_t, 40);
+            let sheep_hp0 = match sim.entities.iter().find(|e| e.id == sheep_id).unwrap().kind {
+                EntityKind::Mob { health, .. } => health,
+                _ => 0.0,
+            };
+            sim.step_ticks(60);
+            assert!(
+                sim.entity_meta.get(&goat_id).map(|m| m.goat_left_horn_lost).unwrap_or(false),
+                "Goat slamming packed_ice must snap left horn!"
+            );
+            let horn_dropped_or_collected = sim.entities.iter().any(|e| e.alive && matches!(&e.kind, EntityKind::Item { name, .. } if name == "goat_horn"))
+                || sim.inventories.get(&Pos::new(6, 1, 5)).map(|inv| inv.total_items() > 0).unwrap_or(false)
+                || sim.inventories.get(&Pos::new(7, 1, 5)).map(|inv| inv.total_items() > 0).unwrap_or(false);
+            assert!(horn_dropped_or_collected, "Snapped goat_horn must drop and/or enter hopper/chest!");
+            let sheep_hp1 = match sim.entities.iter().find(|e| e.id == sheep_id).unwrap().kind {
+                EntityKind::Mob { health, .. } => health,
+                _ => 0.0,
+            };
+            assert!(sheep_hp1 <= sheep_hp0 - 5.9, "Ravager post-stun roar must deal 6.0 HP to nearby Sheep! {} -> {}", sheep_hp0, sheep_hp1);
+
+            // Iron Golem sleep & Bedrock parity: sleep-deprived (`gt = 30000, last_slept_gt = 0`) Java villagers spawn 0 golems; Bedrock (<10 villagers) spawns 0 golems!
+            let mut sim_stale = Simulator::from_circuit_version(&ranch, MinecraftVersion::Java1_21_4);
+            sim_stale.gt = 30_000;
+            sim_stale.step_ticks(40);
+            assert!(
+                !sim_stale.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. })),
+                "Sleep-deprived Java villagers (gt - last_slept > 24000) must NOT summon Iron Golem!"
+            );
+            let mut sim_bed = Simulator::from_circuit_version(&ranch, MinecraftVersion::Bedrock1_21);
+            sim_bed.step_ticks(40);
+            assert!(
+                !sim_bed.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. })),
+                "Bedrock 1.21 with < 10 villagers must NOT summon Iron Golem via Java panic shortcut!"
+            );
+            sim.assert_fast_grid_in_sync();
+        }
+
+        // 3. Template #103 (`bedrock_cauldron_bookshelf_pufferfish_lab`):
+        //    Bedrock vs Java Potion Cauldron + 16/32/64 Tipped Arrows + Fizz Evaporation,
+        //    Chiseled Bookshelf 6-Slot Persistence & Lectern Exact Formula + 2-GT Pulse,
+        //    and Pufferfish 3-Stage Proximity Hitbox-Expansion Wireless Detector!
+        {
+            let lab = get_template("bedrock_cauldron_bookshelf_pufferfish_lab").unwrap();
+            // Bedrock Potion Cauldron: pour x3 -> SS=3 -> dip 64 arrows -> 64 tipped_arrow_swiftness & SS=0; cross-potion -> fizz!
+            let mut sim_b = Simulator::from_circuit_version(&lab, MinecraftVersion::Bedrock1_21);
+            for exp_lvl in 1..=3u8 {
+                let (allowed, _, lvl, _, _, _, _, ss) = sim_b.interact_cauldron(Pos::new(1, 1, 3), "pour_potion", Some("swiftness"), 16).unwrap();
+                assert!(allowed && lvl == exp_lvl && ss == exp_lvl);
+            }
+            sim_b.step_ticks(4);
+            assert_eq!(sim_b.read_output("OUT_CAULDRON_SS"), Some(3));
+            let (allowed, _, lvl_after, _, _, ret_item, ret_cnt, ss_after) = sim_b.interact_cauldron(Pos::new(1, 1, 3), "dip_arrows", None, 64).unwrap();
+            assert!(allowed && lvl_after == 0 && ss_after == 0 && ret_item.as_deref() == Some("tipped_arrow_swiftness") && ret_cnt == 64);
+            let _ = sim_b.interact_cauldron(Pos::new(1, 1, 3), "pour_potion", Some("swiftness"), 16).unwrap();
+            let (_, _, lvl_ev, _, evap, _, _, _) = sim_b.interact_cauldron(Pos::new(1, 1, 3), "pour_potion", Some("poison"), 16).unwrap();
+            assert!(evap && lvl_ev == 0, "Mixing mismatched potions in Bedrock cauldron must fizz-evaporate!");
+
+            // Java 1.21.4: Potion cauldron rejected (`allowed == false`), Chiseled Bookshelf, Lectern, and Pufferfish all exact!
+            let mut sim_j = Simulator::from_circuit_version(&lab, MinecraftVersion::Java1_21_4);
+            let (allowed_j, _, _, _, _, _, _, _) = sim_j.interact_cauldron(Pos::new(1, 1, 3), "pour_potion", Some("swiftness"), 16).unwrap();
+            assert!(!allowed_j, "Java Edition must reject potion cauldron storage!");
+
+            // Chiseled Bookshelf slot 4 insert -> SS=5 & Observer toggles bulb; extract slot 4 -> SS STILL 5!
+            let (_, act_in, _, last1, _, _, _, ss1, _) = sim_j.interact_bookshelf(Pos::new(6, 1, 2), Some(4), Some("book"), None, None, None).unwrap();
+            assert_eq!(act_in, "insert");
+            assert_eq!(last1, Some(5));
+            assert_eq!(ss1, 5);
+            sim_j.step_ticks(6);
+            assert_eq!(sim_j.read_output("OUT_BOOKSHELF_SS"), Some(5));
+            assert_eq!(sim_j.read_output("OUT_SLOT_OBS"), Some(1));
+            let (_, act_ex, _, last2, _, _, item_ex, ss2, _) = sim_j.interact_bookshelf(Pos::new(6, 1, 2), Some(4), None, None, None, None).unwrap();
+            assert_eq!(act_ex, "extract");
+            assert_eq!(item_ex.as_deref(), Some("book"));
+            assert_eq!(last2, Some(5));
+            assert_eq!(ss2, 5, "Chiseled Bookshelf last_interacted_slot must persist after removing last book!");
+
+            // Lectern place_book(15) + turn_page(8) -> SS=8 + 2-GT pulse on OUT_LECTERN_PULSE!
+            let _ = sim_j.interact_bookshelf(Pos::new(6, 1, 6), None, Some("written_book"), Some("place_book"), Some(1), Some(15)).unwrap();
+            let (_, _, _, _, pg, tp, _, lss, pulsed) = sim_j.interact_bookshelf(Pos::new(6, 1, 6), None, None, Some("turn_page"), Some(8), Some(15)).unwrap();
+            assert!(pulsed && pg == Some(8) && tp == Some(15) && lss == 8);
+            assert_eq!(sim_j.read_output("OUT_LECTERN_PULSE"), Some(1), "Lectern turn_page must emit immediate 2-GT pulse!");
+            sim_j.step_ticks(4);
+            assert_eq!(sim_j.read_output("OUT_LECTERN_SS"), Some(8));
+            assert_eq!(sim_j.read_output("OUT_LECTERN_PULSE"), Some(0), "Lectern 2-GT pulse must clear after 2 GT!");
+
+            // Pufferfish silent wireless proximity detector: deflated = OFF, player within 3.5 blk -> inflates 0->1->2 -> hitbox crosses plate -> ON!
+            sim_j.step_ticks(10);
+            assert_eq!(sim_j.read_output("OUT_PUFFER_DETECT"), Some(0), "Deflated Pufferfish must NOT trigger adjacent plate!");
+            sim_j.environment.player_pos = Some([14.5, 1.0, 3.5]);
+            sim_j.step_ticks(45);
+            let p_id = sim_j.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pufferfish, .. })).unwrap().id;
+            assert_eq!(sim_j.entity_meta.get(&p_id).map(|m| m.puffer_state), Some(2), "Pufferfish must reach puff_state=2 after 40 GT!");
+            assert_eq!(sim_j.read_output("OUT_PUFFER_DETECT"), Some(1), "Full-puffed Pufferfish (0.70) must expand onto (13,1,3) plate and toggle OUT_PUFFER_DETECT!");
+
+            // Subtle Bug #4 & #5 regressions: CaveSpider Poison immunity + deoxidizing exposed_copper_bulb -> native Block::CopperBulb!
+            assert!(crate::physics::is_poison_immune(MobKind::Spider) && crate::physics::is_poison_immune(MobKind::CaveSpider));
+            assert!(MobKind::Wither.is_undead_mob() && MobKind::Phantom.is_undead_mob() && MobKind::ZombieVillager.is_undead_mob());
+            let mut bulb_c = Circuit::new("bulb_deox");
+            bulb_c.set(Pos::new(2, 0, 2), Block::solid());
+            let mut ebp = BTreeMap::new();
+            ebp.insert("lit".into(), "true".into());
+            bulb_c.set(Pos::new(2, 1, 2), Block::custom("exposed_copper_bulb", ebp));
+            let mut bsim = Simulator::from_circuit_version(&bulb_c, MinecraftVersion::Java1_21_4);
+            bsim.strike_lightning(Pos::new(2, 1, 2));
+            assert!(
+                matches!(bsim.blocks.get(&Pos::new(2, 1, 2)), Some(Block::CopperBulb { lit: true, .. })),
+                "Lightning deoxidizing exposed_copper_bulb must restore native Block::CopperBulb! got {:?}",
+                bsim.blocks.get(&Pos::new(2, 1, 2))
+            );
+            sim_j.assert_fast_grid_in_sync();
         }
     }
 }

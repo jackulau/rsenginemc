@@ -1142,6 +1142,33 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
                 o.insert("beam_target", pos_to_json(*bt));
             }
         }
+        EntityKind::AreaEffectCloud {
+            effect,
+            radius,
+            radius_per_tick,
+            radius_on_use,
+            duration,
+            wait_time,
+            reapplication_delay,
+            is_dragon_breath,
+        } => {
+            o.insert("effect", Json::Str(effect.clone()));
+            o.insert("potion", Json::Str(effect.clone()));
+            o.insert("radius", Json::Num(*radius as f64));
+            o.insert("radius_per_tick", Json::Num(*radius_per_tick as f64));
+            o.insert("radius_on_use", Json::Num(*radius_on_use as f64));
+            o.insert("duration", Json::Num(*duration as f64));
+            o.insert("wait_time", Json::Num(*wait_time as f64));
+            o.insert("reapplication_delay", Json::Num(*reapplication_delay as f64));
+            if *is_dragon_breath {
+                o.insert("is_dragon_breath", Json::Bool(true));
+            }
+        }
+        EntityKind::EvokerFangs { warmup, life, owner_id } => {
+            o.insert("warmup", Json::Num(*warmup as f64));
+            o.insert("life", Json::Num(*life as f64));
+            o.insert("owner_id", Json::Num(*owner_id as f64));
+        }
     }
     if let Some(m) = meta {
         if let Some(ref hi) = m.allay_held_item {
@@ -1389,6 +1416,81 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.underwater_tnt {
             o.insert("underwater_tnt", Json::Bool(true));
         }
+        if m.creeper_swell > 0 {
+            o.insert("creeper_swell", Json::Num(m.creeper_swell as f64));
+        }
+        if m.creeper_ignited {
+            o.insert("creeper_ignited", Json::Bool(true));
+        }
+        if let Some(vl) = m.vex_life_ticks {
+            o.insert("vex_life_ticks", Json::Num(vl as f64));
+        }
+        if let Some(ref oh) = m.offhand_item {
+            o.insert("offhand_item", Json::Str(oh.clone()));
+        }
+        if m.regeneration_ticks > 0 {
+            o.insert("regeneration_ticks", Json::Num(m.regeneration_ticks as f64));
+            o.insert("regeneration_amp", Json::Num(m.regeneration_amp as f64));
+        }
+        if m.absorption_hp > 0.0 {
+            o.insert("absorption_hp", Json::Num(m.absorption_hp as f64));
+        }
+        if m.absorption_ticks > 0 {
+            o.insert("absorption_ticks", Json::Num(m.absorption_ticks as f64));
+        }
+        if m.strength_ticks > 0 {
+            o.insert("strength_ticks", Json::Num(m.strength_ticks as f64));
+            o.insert("strength_amp", Json::Num(m.strength_amp as f64));
+        }
+        if m.resistance_ticks > 0 {
+            o.insert("resistance_ticks", Json::Num(m.resistance_ticks as f64));
+            o.insert("resistance_amp", Json::Num(m.resistance_amp as f64));
+        }
+        if m.bee_crops_grown > 0 {
+            o.insert("bee_crops_grown", Json::Num(m.bee_crops_grown as f64));
+        }
+        if m.bee_angry_ticks > 0 {
+            o.insert("bee_angry_ticks", Json::Num(m.bee_angry_ticks as f64));
+        }
+        if m.bee_has_stung {
+            o.insert("bee_has_stung", Json::Bool(true));
+        }
+        if m.bee_death_timer > 0 {
+            o.insert("bee_death_timer", Json::Num(m.bee_death_timer as f64));
+        }
+        if m.ravager_stun_ticks > 0 {
+            o.insert("ravager_stun_ticks", Json::Num(m.ravager_stun_ticks as f64));
+        }
+        if m.ravager_roar_ticks > 0 {
+            o.insert("ravager_roar_ticks", Json::Num(m.ravager_roar_ticks as f64));
+        }
+        if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Goat, .. }) {
+            o.insert("goat_left_horn", Json::Bool(!m.goat_left_horn_lost));
+            o.insert("goat_right_horn", Json::Bool(!m.goat_right_horn_lost));
+            if m.goat_screaming {
+                o.insert("goat_screaming", Json::Bool(true));
+            }
+            if let Some(rt) = m.goat_ram_target {
+                o.insert("goat_ram_target", Json::Arr(vec![Json::Num(rt[0]), Json::Num(rt[1]), Json::Num(rt[2])]));
+            }
+        }
+        if m.breed_cooldown > 0 {
+            o.insert("breed_cooldown", Json::Num(m.breed_cooldown as f64));
+        }
+        if m.last_slept_gt > 0 {
+            o.insert("last_slept_gt", Json::Num(m.last_slept_gt as f64));
+        }
+        if m.sheep_color > 0 {
+            o.insert("sheep_color", Json::Num(m.sheep_color as f64));
+        }
+        if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pufferfish, .. }) || m.puffer_state > 0 {
+            o.insert("puffer_state", Json::Num(m.puffer_state as f64));
+        }
+    } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Goat, .. }) {
+        o.insert("goat_left_horn", Json::Bool(true));
+        o.insert("goat_right_horn", Json::Bool(true));
+    } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pufferfish, .. }) {
+        o.insert("puffer_state", Json::Num(0.0));
     }
     o
 }
@@ -1720,6 +1822,78 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.underwater_tnt = true;
         any = true;
     }
+    if let Some(v) = j.get("creeper_swell").and_then(Json::as_u64) {
+        if v > 0 { m.creeper_swell = v.min(30) as u8; any = true; }
+    }
+    if j.get("creeper_ignited").and_then(Json::as_bool).unwrap_or(false) {
+        m.creeper_ignited = true;
+        any = true;
+    }
+    if let Some(v) = j.get("vex_life_ticks").and_then(Json::as_u64) {
+        m.vex_life_ticks = Some(v.min(65535) as u16);
+        any = true;
+    }
+    if let Some(s) = j.get("offhand_item").and_then(Json::as_str) {
+        let clean = s.strip_prefix("minecraft:").unwrap_or(s).to_ascii_lowercase();
+        if !clean.is_empty() { m.offhand_item = Some(clean); any = true; }
+    }
+    if let Some(v) = j.get("regeneration_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.regeneration_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("regeneration_amp").and_then(Json::as_u64) {
+        if v > 0 { m.regeneration_amp = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("absorption_hp").and_then(Json::as_f64) {
+        if v > 0.0 { m.absorption_hp = v as f32; any = true; }
+    }
+    if let Some(v) = j.get("absorption_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.absorption_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("strength_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.strength_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("strength_amp").and_then(Json::as_u64) {
+        if v > 0 { m.strength_amp = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("resistance_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.resistance_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("resistance_amp").and_then(Json::as_u64) {
+        if v > 0 { m.resistance_amp = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("bee_angry_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.bee_angry_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("ravager_stun_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.ravager_stun_ticks = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("ravager_roar_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.ravager_roar_ticks = v.min(65535) as u16; any = true; }
+    }
+    if j.get("goat_left_horn").and_then(Json::as_bool) == Some(false) {
+        m.goat_left_horn_lost = true;
+        any = true;
+    }
+    if j.get("goat_right_horn").and_then(Json::as_bool) == Some(false) {
+        m.goat_right_horn_lost = true;
+        any = true;
+    }
+    if j.get("goat_screaming").and_then(Json::as_bool).unwrap_or(false) {
+        m.goat_screaming = true;
+        any = true;
+    }
+    if let Some(v) = j.get("breed_cooldown").and_then(Json::as_u64) {
+        if v > 0 { m.breed_cooldown = v.min(65535) as u16; any = true; }
+    }
+    if let Some(v) = j.get("last_slept_gt").and_then(Json::as_u64) {
+        if v > 0 { m.last_slept_gt = v; any = true; }
+    }
+    if let Some(v) = j.get("sheep_color").and_then(Json::as_u64) {
+        if v > 0 { m.sheep_color = v.min(15) as u8; any = true; }
+    }
+    if let Some(v) = j.get("puffer_state").and_then(Json::as_u64) {
+        if v > 0 { m.puffer_state = v.min(2) as u8; any = true; }
+    }
     if any { Some(m) } else { None }
 }
 
@@ -1826,7 +2000,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
             }
         }
-        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" | "shulker_bullet" => EntityKind::Projectile {
+        "trident" | "egg" | "snowball" | "ender_pearl" | "wind_charge" | "small_fireball" | "fire_charge" | "large_fireball" | "fireball" | "shulker_bullet" | "dragon_fireball" => EntityKind::Projectile {
             kind: ProjectileKind::from_str(clean).unwrap(),
             stuck: j.get("stuck").and_then(Json::as_bool).unwrap_or(false),
         },
@@ -1898,6 +2072,37 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         "end_crystal" | "ender_crystal" => EntityKind::EndCrystal {
             show_bottom: j.get("show_bottom").and_then(Json::as_bool).unwrap_or(true),
             beam_target: j.get("beam_target").and_then(|v| pos_from_json(v).ok()),
+        },
+        "area_effect_cloud" => {
+            let eff = j
+                .get("effect")
+                .or_else(|| j.get("potion"))
+                .and_then(Json::as_str)
+                .unwrap_or("poison")
+                .to_string();
+            let radius = j.get("radius").and_then(Json::as_f64).unwrap_or(3.0) as f32;
+            let duration = j.get("duration").and_then(Json::as_u64).unwrap_or(600) as u16;
+            let is_db = j.get("is_dragon_breath").and_then(Json::as_bool).unwrap_or(false);
+            let rpt = j
+                .get("radius_per_tick")
+                .and_then(Json::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or_else(|| if is_db { 4.0 / 600.0 } else { -radius / (duration.max(1) as f32) });
+            EntityKind::AreaEffectCloud {
+                effect: eff,
+                radius,
+                radius_per_tick: rpt,
+                radius_on_use: j.get("radius_on_use").and_then(Json::as_f64).unwrap_or(-0.5) as f32,
+                duration,
+                wait_time: j.get("wait_time").and_then(Json::as_u64).unwrap_or(if is_db { 0 } else { 10 }) as u16,
+                reapplication_delay: j.get("reapplication_delay").and_then(Json::as_u64).unwrap_or(if is_db { 10 } else { 20 }) as u16,
+                is_dragon_breath: is_db,
+            }
+        }
+        "evoker_fangs" => EntityKind::EvokerFangs {
+            warmup: j.get("warmup").and_then(Json::as_u64).unwrap_or(0).min(255) as u8,
+            life: j.get("life").and_then(Json::as_u64).unwrap_or(22).min(255) as u8,
+            owner_id: j.get("owner_id").and_then(Json::as_u64).unwrap_or(0) as u32,
         },
         other => {
             if let Some(pk) = ProjectileKind::from_str(other) {

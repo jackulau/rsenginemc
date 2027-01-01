@@ -1732,19 +1732,307 @@ pub fn armadillo_shell_damage(dmg: f32) -> f32 {
 
 #[inline]
 pub const fn is_undead_mob(mk: MobKind) -> bool {
-    matches!(
-        mk,
-        MobKind::Zombie
-            | MobKind::ZombieVillager
-            | MobKind::Drowned
-            | MobKind::Skeleton
-            | MobKind::Stray
-            | MobKind::Bogged
-            | MobKind::WitherSkeleton
-            | MobKind::ZombifiedPiglin
-            | MobKind::Zoglin
-            | MobKind::Phantom
-    )
+    mk.is_undead_mob()
+}
+
+/// Wave 19 Bug #4: Vanilla Spider & CaveSpider (`Spider.canBeAffected`) plus all undead are 100% Poison-immune.
+#[inline]
+pub const fn is_poison_immune(mk: MobKind) -> bool {
+    mk.is_undead_mob() || matches!(mk, MobKind::Spider | MobKind::CaveSpider)
+}
+
+/// Wave 19 Gap #6: Vanilla `#minecraft:snaps_goat_horn` solid block check.
+pub fn is_snaps_goat_horn_block(b: &Block) -> bool {
+    match b {
+        Block::Solid {
+            material: Material::Stone | Material::PackedIce | Material::OakLog,
+        } => true,
+        Block::Custom { id, .. } => {
+            matches!(
+                id.as_str(),
+                "stone" | "packed_ice" | "iron_ore" | "coal_ore" | "copper_ore" | "emerald_ore"
+            ) || id.ends_with("_log")
+        }
+        _ => false,
+    }
+}
+
+/// Wave 19 Gap #5: Exact Mojang `CampfireBlock.isSmokeyPos` — scans `dy in 1..=5` below `hive_pos`
+/// for a lit `campfire`/`soul_campfire` with zero full-cube solid occluders in between (carpets/trapdoors allow smoke!).
+pub fn is_beehive_pacified(blocks: &BTreeMap<Pos, Block>, hive_pos: Pos) -> Option<Pos> {
+    for dy in 1..=5 {
+        let p = Pos::new(hive_pos.x, hive_pos.y - dy, hive_pos.z);
+        let blk = get_block(blocks, p);
+        if let Block::Custom { id, props, .. } = blk {
+            if matches!(id.as_str(), "campfire" | "soul_campfire")
+                && props.get("lit").map(String::as_str) != Some("false")
+            {
+                return Some(p);
+            }
+        }
+        if blk.is_suffocating() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Wave 19 Gap #4: Apply Resistance status reduction & Absorption HP buffer before depleting `health`.
+pub fn apply_damage_with_status(
+    base_dmg: f32,
+    health: &mut f32,
+    mob_id: u32,
+    bypass_resistance: bool,
+    entity_meta: &mut FastMap<u32, EntityMeta>,
+) -> f32 {
+    let mut dmg = base_dmg.max(0.0);
+    if dmg <= 0.0 {
+        return 0.0;
+    }
+    if let Some(m) = entity_meta.get_mut(&mob_id) {
+        if !bypass_resistance && m.resistance_ticks > 0 {
+            let mult = (1.0 - 0.2 * ((m.resistance_amp as f32) + 1.0)).max(0.0);
+            dmg *= mult;
+        }
+        if dmg > 0.0 && m.absorption_hp > 0.0 {
+            let absorbed = m.absorption_hp.min(dmg);
+            m.absorption_hp -= absorbed;
+            dmg -= absorbed;
+        }
+    }
+    if dmg > 0.0 {
+        *health -= dmg;
+    }
+    dmg
+}
+
+/// Wave 19 Gap #4: Vanilla Totem of Undying resurrection (`health <= 0` outside void when holding `totem_of_undying`).
+pub fn try_totem_resurrection(
+    health: &mut f32,
+    mob_id: u32,
+    pos_y: f64,
+    rules: VersionRules,
+    entity_meta: &mut FastMap<u32, EntityMeta>,
+    meta_flags: &mut u8,
+) -> bool {
+    if !rules.has_evoker_and_totem || *health > 0.0 || pos_y < (rules.min_world_y as f64) {
+        return false;
+    }
+    let has_totem = entity_meta.get(&mob_id).map(|m| {
+        m.offhand_item.as_deref() == Some("totem_of_undying")
+            || m.allay_held_item.as_deref() == Some("totem_of_undying")
+    }).unwrap_or(false);
+    if !has_totem {
+        return false;
+    }
+    let m = entity_meta.entry(mob_id).or_default();
+    if m.offhand_item.as_deref() == Some("totem_of_undying") {
+        m.offhand_item = None;
+    } else if m.allay_held_item.as_deref() == Some("totem_of_undying") {
+        m.allay_held_item = None;
+    }
+    *health = 1.0;
+    // Clear ALL active status effects before granting Totem buffs!
+    m.poison_ticks = 0;
+    m.wither_ticks = 0;
+    m.weakness_ticks = 0;
+    m.slowness_ticks = 0;
+    m.levitation_ticks = 0;
+    m.infested_ticks = 0;
+    m.oozing_ticks = 0;
+    m.weaving_ticks = 0;
+    m.wind_charged_ticks = 0;
+    m.glowing_ticks = 0;
+    m.strength_ticks = 0;
+    m.resistance_ticks = 0;
+    m.swiftness_ticks = 0;
+    m.water_breathing_ticks = 0;
+    m.dolphins_grace_ticks = 0;
+    // Vanilla Totem buffs: Regeneration II (900 GT), Absorption II (8.0 HP, 100 GT), Fire Resistance I (800 GT in 1.16+ & Bedrock)
+    m.regeneration_ticks = 900;
+    m.regeneration_amp = 1;
+    m.absorption_ticks = 100;
+    m.absorption_hp = 8.0;
+    if rules.totem_grants_fire_resistance {
+        m.fire_resistance_ticks = 800;
+    }
+    *meta_flags |= EM_HAS_STATUS;
+    true
+}
+
+/// Wave 19 Gap #1: Spawn an `AreaEffectCloud` (Lingering Potion, Dragon Breath, or Status Creeper explosion).
+pub fn make_area_effect_cloud(
+    id: u32,
+    pos: [f64; 3],
+    effect: String,
+    radius: f32,
+    duration: u16,
+    wait_time: u16,
+    is_dragon_breath: bool,
+) -> Entity {
+    let rpt = if is_dragon_breath {
+        4.0 / (duration.max(1) as f32)
+    } else {
+        -radius / (duration.max(1) as f32)
+    };
+    Entity {
+        id,
+        pos,
+        vel: [0.0, 0.0, 0.0],
+        kind: EntityKind::AreaEffectCloud {
+            effect,
+            radius,
+            radius_per_tick: rpt,
+            radius_on_use: -0.5,
+            duration,
+            wait_time,
+            reapplication_delay: if is_dragon_breath { 10 } else { 20 },
+            is_dragon_breath,
+        },
+        age: 0,
+        on_ground: true,
+        alive: true,
+    }
+}
+
+/// Wave 19 Gap #3: Spawn vanilla Evoker Fangs spell (5+8 ring when `<= 3.0` blk or 16-fang line when `> 3.0` blk).
+pub fn spawn_evoker_fangs_spell(
+    caster_pos: [f64; 3],
+    target_pos: [f64; 3],
+    owner_id: u32,
+    force_mode: Option<&str>,
+    blocks: &BTreeMap<Pos, Block>,
+    next_entity_id: &mut u32,
+    out: &mut Vec<Entity>,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let dx = target_pos[0] - caster_pos[0];
+    let dz = target_pos[2] - caster_pos[2];
+    let dist = (dx * dx + dz * dz).sqrt();
+    let base_angle = dz.atan2(dx);
+    let snap_y = |x: f64, y_hint: f64, z: f64| -> f64 {
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let by = y_hint.floor() as i32;
+        for dy in (-1..=2).rev() {
+            let bp = Pos::new(bx, by + dy, bz);
+            if get_block(blocks, bp).is_collidable() && !get_block(blocks, bp.offset(Dir::Up)).is_collidable() {
+                return (by + dy + 1) as f64;
+            }
+        }
+        y_hint
+    };
+    let use_ring = match force_mode {
+        Some("fangs_ring") => true,
+        Some("fangs_line") => false,
+        _ => dist <= 3.0,
+    };
+    if use_ring {
+        for k in 0..5 {
+            let a = base_angle + (k as f64) * std::f64::consts::TAU / 5.0;
+            let fx = caster_pos[0] + a.cos() * 1.5;
+            let fz = caster_pos[2] + a.sin() * 1.5;
+            let fy = snap_y(fx, caster_pos[1], fz);
+            let fid = *next_entity_id;
+            *next_entity_id += 1;
+            out.push(Entity {
+                id: fid,
+                pos: [fx, fy, fz],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::EvokerFangs { warmup: 0, life: 22, owner_id },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            ids.push(fid);
+        }
+        for k in 0..8 {
+            let a = base_angle + (k as f64) * std::f64::consts::TAU / 8.0 + 0.3927;
+            let fx = caster_pos[0] + a.cos() * 2.5;
+            let fz = caster_pos[2] + a.sin() * 2.5;
+            let fy = snap_y(fx, caster_pos[1], fz);
+            let fid = *next_entity_id;
+            *next_entity_id += 1;
+            out.push(Entity {
+                id: fid,
+                pos: [fx, fy, fz],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::EvokerFangs { warmup: 3, life: 22, owner_id },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            ids.push(fid);
+        }
+    } else {
+        for k in 0..16u8 {
+            let d = 1.25 * ((k as f64) + 1.0);
+            let fx = caster_pos[0] + base_angle.cos() * d;
+            let fz = caster_pos[2] + base_angle.sin() * d;
+            let fy = snap_y(fx, target_pos[1], fz);
+            let fid = *next_entity_id;
+            *next_entity_id += 1;
+            out.push(Entity {
+                id: fid,
+                pos: [fx, fy, fz],
+                vel: [0.0, 0.0, 0.0],
+                kind: EntityKind::EvokerFangs { warmup: k, life: 22, owner_id },
+                age: 0,
+                on_ground: true,
+                alive: true,
+            });
+            ids.push(fid);
+        }
+    }
+    ids
+}
+
+/// Wave 19 Gap #3: Spawn batch of 3 Vexes with exact vanilla `30..=119s` (`600..=2380 GT`) starvation lifetime.
+pub fn spawn_evoker_vex_batch(
+    caster_pos: [f64; 3],
+    next_entity_id: &mut u32,
+    entity_meta: &mut FastMap<u32, EntityMeta>,
+    meta_flags: &mut u8,
+    rng: &mut u64,
+    out: &mut Vec<Entity>,
+) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(3);
+    let offsets = [[-0.5, 1.2, 0.0], [0.5, 1.2, 0.0], [0.0, 1.4, 0.5]];
+    for off in offsets {
+        let vid = *next_entity_id;
+        *next_entity_id += 1;
+        let life_gt = (20 * (30 + (splitmix64(rng) % 90))) as u16; // 600..=2380 GT!
+        out.push(Entity::new_mob(
+            vid,
+            [caster_pos[0] + off[0], caster_pos[1] + off[1], caster_pos[2] + off[2]],
+            [0.0, 0.04, 0.0],
+            MobKind::Vex,
+        ));
+        entity_meta.entry(vid).or_default().vex_life_ticks = Some(life_gt);
+        *meta_flags |= EM_HAS_STATUS;
+        ids.push(vid);
+    }
+    ids
+}
+
+/// Extract the primary active status effect & half remaining duration from a Creeper for explosion cloud spawning.
+pub fn creeper_status_cloud_effect(m: &EntityMeta) -> Option<(&'static str, u16)> {
+    if m.poison_ticks > 0 { return Some(("poison", (m.poison_ticks / 2).max(20))); }
+    if m.slowness_ticks > 0 { return Some(("slowness", (m.slowness_ticks / 2).max(20))); }
+    if m.weakness_ticks > 0 { return Some(("weakness", (m.weakness_ticks / 2).max(20))); }
+    if m.wither_ticks > 0 { return Some(("wither", (m.wither_ticks / 2).max(20))); }
+    if m.regeneration_ticks > 0 { return Some(("regeneration", (m.regeneration_ticks / 2).max(20))); }
+    if m.swiftness_ticks > 0 { return Some(("swiftness", (m.swiftness_ticks / 2).max(20))); }
+    if m.strength_ticks > 0 { return Some(("strength", (m.strength_ticks / 2).max(20))); }
+    if m.resistance_ticks > 0 { return Some(("resistance", (m.resistance_ticks / 2).max(20))); }
+    if m.fire_resistance_ticks > 0 { return Some(("fire_resistance", (m.fire_resistance_ticks / 2).max(20))); }
+    if m.water_breathing_ticks > 0 { return Some(("water_breathing", (m.water_breathing_ticks / 2).max(20))); }
+    if m.levitation_ticks > 0 { return Some(("levitation", (m.levitation_ticks / 2).max(20))); }
+    if m.oozing_ticks > 0 { return Some(("oozing", (m.oozing_ticks / 2).max(20))); }
+    if m.weaving_ticks > 0 { return Some(("weaving", (m.weaving_ticks / 2).max(20))); }
+    if m.wind_charged_ticks > 0 { return Some(("wind_charged", (m.wind_charged_ticks / 2).max(20))); }
+    if m.infested_ticks > 0 { return Some(("infested", (m.infested_ticks / 2).max(20))); }
+    None
 }
 
 /// Exact vanilla `PointedDripstoneBlock` vertical column `thickness` sync (`tip`, `tip_merge`, `frustum`, `middle`, `base`).
@@ -1901,7 +2189,7 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
 }
 
 #[inline]
-fn stuck_projectile_still_supported_fast(
+pub fn stuck_projectile_still_supported_fast(
     blocks: &BTreeMap<Pos, Block>,
     fg: Option<&DenseGrid3D<FastCell>>,
     pos: [f64; 3],
@@ -2346,6 +2634,8 @@ pub fn tick_entities_full_cached(
         ArmorStand,
         XpOrb,
         EndCrystal,
+        AreaEffectCloud,
+        EvokerFangs,
     }
 
     let orig_len = entities.len();
@@ -2392,6 +2682,8 @@ pub fn tick_entities_full_cached(
             EntityKind::ArmorStand => EntityDispatch::ArmorStand,
             EntityKind::XpOrb { .. } => EntityDispatch::XpOrb,
             EntityKind::EndCrystal { .. } => EntityDispatch::EndCrystal,
+            EntityKind::AreaEffectCloud { .. } => EntityDispatch::AreaEffectCloud,
+            EntityKind::EvokerFangs { .. } => EntityDispatch::EvokerFangs,
         };
 
         match dispatch {
@@ -3112,7 +3404,7 @@ pub fn tick_entities_full_cached(
                                         let (shooter_k, eff_opt) = if (*meta_flags & EM_HAS_STATUS) != 0 {
                                             entity_meta
                                                 .get(&arrow_eid)
-                                                .map(|m| (m.arrow_shooter_kind, m.arrow_effect.clone()))
+                                                .map(|m| (m.arrow_shooter_kind, m.arrow_effect.clone().or_else(|| m.potion_effect.clone())))
                                                 .unwrap_or((None, None))
                                         } else {
                                             (None, None)
@@ -3124,20 +3416,77 @@ pub fn tick_entities_full_cached(
                                         } else {
                                             4.0
                                         };
-                                        *health -= raw_dmg;
+                                        apply_damage_with_status(raw_dmg, health, target_eid, false, entity_meta);
                                         *hurt_cooldown = 10;
                                         external_damaged_mobs.push(target_eid);
                                         if let Some(sk) = shooter_k {
                                             entity_meta.entry(target_eid).or_default().last_attacker_kind = Some(sk);
                                         }
                                         if let Some(eff) = eff_opt {
-                                            let tm = entity_meta.entry(target_eid).or_default();
-                                            if eff == "slowness" {
-                                                tm.slowness_ticks = tm.slowness_ticks.max(600);
-                                                *meta_flags |= EM_HAS_STATUS;
-                                            } else if eff == "poison" {
-                                                tm.poison_ticks = tm.poison_ticks.max(80);
-                                                *meta_flags |= EM_HAS_STATUS;
+                                            // Wave 19 Gap #7: Live Tipped Arrows apply 1/8 drinkable duration (or full instant potency)!
+                                            let eclean = eff.strip_prefix("tipped_arrow_").unwrap_or(&eff);
+                                            if eclean.contains("healing") {
+                                                if mob_type.is_undead_mob() {
+                                                    *health -= 6.0;
+                                                } else {
+                                                    *health = (*health + 4.0).min(*max_health);
+                                                }
+                                            } else if eclean.contains("harming") {
+                                                if mob_type.is_undead_mob() {
+                                                    *health = (*health + 6.0).min(*max_health);
+                                                } else {
+                                                    let hdmg = if *mob_type == MobKind::Witch { 6.0 * 0.15 } else { 6.0 };
+                                                    *health -= hdmg;
+                                                }
+                                            } else {
+                                                let tm = entity_meta.entry(target_eid).or_default();
+                                                if eclean.contains("slowness") {
+                                                    tm.slowness_ticks = tm.slowness_ticks.max(if shooter_k == Some(MobKind::Stray) { 600 } else { 225 });
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("poison") {
+                                                    if !is_poison_immune(*mob_type) {
+                                                        tm.poison_ticks = tm.poison_ticks.max(if shooter_k == Some(MobKind::Bogged) { 80 } else { 112 });
+                                                        *meta_flags |= EM_HAS_STATUS;
+                                                    }
+                                                } else if eclean.contains("swiftness") {
+                                                    tm.swiftness_ticks = tm.swiftness_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("weakness") {
+                                                    tm.weakness_ticks = tm.weakness_ticks.max(225);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("regeneration") {
+                                                    if !mob_type.is_undead_mob() {
+                                                        tm.regeneration_ticks = tm.regeneration_ticks.max(112);
+                                                        *meta_flags |= EM_HAS_STATUS;
+                                                    }
+                                                } else if eclean.contains("strength") {
+                                                    tm.strength_ticks = tm.strength_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("resistance") {
+                                                    tm.resistance_ticks = tm.resistance_ticks.max(225);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("fire_resistance") {
+                                                    tm.fire_resistance_ticks = tm.fire_resistance_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("water_breathing") {
+                                                    tm.water_breathing_ticks = tm.water_breathing_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("wither") {
+                                                    tm.wither_ticks = tm.wither_ticks.max(100);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("oozing") && rules.has_trial_spawner && *mob_type != MobKind::Slime {
+                                                    tm.oozing_ticks = tm.oozing_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("weaving") && rules.has_trial_spawner {
+                                                    tm.weaving_ticks = tm.weaving_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("wind_charged") && rules.has_trial_spawner {
+                                                    tm.wind_charged_ticks = tm.wind_charged_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                } else if eclean.contains("infested") && rules.has_trial_spawner && *mob_type != MobKind::Silverfish {
+                                                    tm.infested_ticks = tm.infested_ticks.max(450);
+                                                    *meta_flags |= EM_HAS_STATUS;
+                                                }
                                             }
                                         }
                                         if *mob_type == MobKind::Silverfish && *health > 0.0 {
@@ -3517,6 +3866,7 @@ pub fn tick_entities_full_cached(
                         | ProjectileKind::LargeFireball
                         | ProjectileKind::WitherSkull
                         | ProjectileKind::ShulkerBullet
+                        | ProjectileKind::DragonFireball
                 ) {
                     entities[i].vel[1] -= 0.03;
                 }
@@ -3761,6 +4111,44 @@ pub fn tick_entities_full_cached(
                                     }
                                 }
                                 entities[i].alive = false;
+                            } else if pkind == ProjectileKind::DragonFireball {
+                                entities[i].alive = false;
+                                if rules.has_lingering_potion {
+                                    let cid = *next_entity_id;
+                                    *next_entity_id += 1;
+                                    newly_spawned.push(make_area_effect_cloud(
+                                        cid,
+                                        [sx, sy, sz],
+                                        "harming".into(),
+                                        3.0,
+                                        600,
+                                        0,
+                                        true,
+                                    ));
+                                }
+                                let hbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
+                                vibrations.push((hbp, VIB_EXPLOSION));
+                            } else if pkind == ProjectileKind::LingeringPotion {
+                                let pot_eff = entity_meta
+                                    .get(&entities[i].id)
+                                    .and_then(|m| m.potion_effect.clone())
+                                    .unwrap_or_else(|| "poison".to_string());
+                                entities[i].alive = false;
+                                if rules.has_lingering_potion {
+                                    let cid = *next_entity_id;
+                                    *next_entity_id += 1;
+                                    newly_spawned.push(make_area_effect_cloud(
+                                        cid,
+                                        [sx, sy, sz],
+                                        pot_eff,
+                                        3.0,
+                                        600,
+                                        10,
+                                        false,
+                                    ));
+                                }
+                                let hbp = Pos::new(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
+                                vibrations.push((hbp, VIB_PROJECTILE_LAND));
                             } else if pkind == ProjectileKind::WitherSkull {
                                 let is_charged = entity_meta
                                     .get(&entities[i].id)
@@ -4154,7 +4542,45 @@ pub fn tick_entities_full_cached(
                             });
                             vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
                         }
-                        ProjectileKind::SplashPotion | ProjectileKind::LingeringPotion => {
+                        ProjectileKind::LingeringPotion => {
+                            let pot_eff = entity_meta
+                                .get(&entities[i].id)
+                                .and_then(|m| m.potion_effect.clone())
+                                .unwrap_or_else(|| "poison".to_string());
+                            entities[i].alive = false;
+                            if rules.has_lingering_potion {
+                                let cid = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(make_area_effect_cloud(
+                                    cid,
+                                    [hx, hy, hz],
+                                    pot_eff,
+                                    3.0,
+                                    600,
+                                    10,
+                                    false,
+                                ));
+                            }
+                            vibrations.push((hit_bp, VIB_PROJECTILE_LAND));
+                        }
+                        ProjectileKind::DragonFireball => {
+                            entities[i].alive = false;
+                            if rules.has_lingering_potion {
+                                let cid = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(make_area_effect_cloud(
+                                    cid,
+                                    [hx, hy, hz],
+                                    "harming".into(),
+                                    3.0,
+                                    600,
+                                    0,
+                                    true,
+                                ));
+                            }
+                            vibrations.push((hit_bp, VIB_EXPLOSION));
+                        }
+                        ProjectileKind::SplashPotion => {
                             let pot_eff = entity_meta
                                 .get(&entities[i].id)
                                 .and_then(|m| m.potion_effect.clone())
@@ -4212,28 +4638,54 @@ pub fn tick_entities_full_cached(
                                         entity_meta.entry(tid).or_default().slowness_ticks = 1800;
                                         *meta_flags |= EM_HAS_STATUS;
                                     } else if pot_eff.contains("poison") {
-                                        if !is_undead_mob(*mk) {
+                                        if !is_poison_immune(*mk) {
                                             entity_meta.entry(tid).or_default().poison_ticks = 900;
                                             *meta_flags |= EM_HAS_STATUS;
                                         }
                                     } else if pot_eff.contains("harming") {
-                                        if is_undead_mob(*mk) || *mk == MobKind::Wither {
+                                        if mk.is_undead_mob() {
                                             *mh = (*mh + 6.0).min(*mmh);
                                         } else {
                                             // Wave 18 Gap #1: Witch has 85% magic damage resistance!
                                             let dmg = if *mk == MobKind::Witch { 6.0 * 0.15 } else { 6.0 };
-                                            *mh -= dmg;
+                                            apply_damage_with_status(dmg, mh, tid, false, entity_meta);
                                             *mhc = 10;
                                             external_damaged_mobs.push(tid);
                                         }
                                     } else if pot_eff.contains("healing") {
-                                        if is_undead_mob(*mk) || *mk == MobKind::Wither {
-                                            *mh -= 6.0;
+                                        if mk.is_undead_mob() {
+                                            apply_damage_with_status(6.0, mh, tid, false, entity_meta);
                                             *mhc = 10;
                                             external_damaged_mobs.push(tid);
                                         } else {
                                             *mh = (*mh + 6.0).min(*mmh);
                                         }
+                                    } else if pot_eff.contains("regeneration") {
+                                        if !mk.is_undead_mob() {
+                                            let m = entity_meta.entry(tid).or_default();
+                                            m.regeneration_ticks = m.regeneration_ticks.max(900);
+                                            *meta_flags |= EM_HAS_STATUS;
+                                        }
+                                    } else if pot_eff.contains("strength") {
+                                        let m = entity_meta.entry(tid).or_default();
+                                        m.strength_ticks = m.strength_ticks.max(3600);
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else if pot_eff.contains("resistance") {
+                                        let m = entity_meta.entry(tid).or_default();
+                                        m.resistance_ticks = m.resistance_ticks.max(1800);
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else if pot_eff.contains("swiftness") {
+                                        let m = entity_meta.entry(tid).or_default();
+                                        m.swiftness_ticks = m.swiftness_ticks.max(3600);
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else if pot_eff.contains("fire_resistance") {
+                                        let m = entity_meta.entry(tid).or_default();
+                                        m.fire_resistance_ticks = m.fire_resistance_ticks.max(3600);
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else if pot_eff.contains("water_breathing") {
+                                        let m = entity_meta.entry(tid).or_default();
+                                        m.water_breathing_ticks = m.water_breathing_ticks.max(3600);
+                                        *meta_flags |= EM_HAS_STATUS;
                                     } else if pot_eff.contains("wither") {
                                         entity_meta.entry(tid).or_default().wither_ticks = 800;
                                         *meta_flags |= EM_HAS_STATUS;
@@ -4276,6 +4728,7 @@ pub fn tick_entities_full_cached(
                             | ProjectileKind::SmallFireball
                             | ProjectileKind::WitherSkull
                             | ProjectileKind::ShulkerBullet
+                            | ProjectileKind::DragonFireball
                     ) {
                         1.0 // Vanilla AbstractWindCharge, SmallFireball, WitherSkull & ShulkerBullet have zero air drag!
                     } else if pkind == ProjectileKind::Trident {
@@ -5473,6 +5926,7 @@ pub fn tick_entities_full_cached(
                     && entities[i].pos[1] >= rules.min_world_y as f64
                     && (!baby || mob_type != MobKind::Turtle)
                     && (!rules.has_shelf_and_copper_golem || mob_type != MobKind::CopperGolem)
+                    && (mob_type != MobKind::Creeper || env.player_pos.is_none())
                     && matches!(
                         mob_type,
                         MobKind::Bee
@@ -5531,6 +5985,12 @@ pub fn tick_entities_full_cached(
                         }
                     } else {
                         fall_distance
+                    };
+                    let eff_fall = if mob_type == MobKind::Goat {
+                        // Wave 19 Gap #6: Vanilla Goat reduces fall damage by 10 blocks!
+                        (eff_fall - 10.0).max(0.0)
+                    } else {
+                        eff_fall
                     };
                     if !mob_type.immune_to_fall_damage() && eff_fall > 1.0 {
                         let landing_blk = get_block(blocks, below_bp);
@@ -5909,7 +6369,7 @@ pub fn tick_entities_full_cached(
                                 }
                             }
                         }
-                    } else if matches!(mob_type, MobKind::Squid | MobKind::GlowSquid) {
+                    } else if matches!(mob_type, MobKind::Squid | MobKind::GlowSquid | MobKind::Pufferfish) {
                         if in_water || head_in_water {
                             if (*meta_flags & EM_HAS_STATUS) != 0 {
                                 if let Some(m) = entity_meta.get_mut(&mob_id) {
@@ -6540,10 +7000,63 @@ pub fn tick_entities_full_cached(
                             // Handled every tick above (exact held-item filter + 3D flight/pickup/toss + rising-edge Note Block binding in `emit_vibration`!).
                             ai_timer = 20;
                         }
-                        // Bee pollination -> increments beehive/bee_nest honey_level 0..5!
+                        // Bee pollination -> nectar crop fertilization (<=10 crops/trip) + honey_level 0..5 + angry stinging!
                         // Vanilla: Overworld bees shelter during night (12000..23541) & Rain/Thunder; Nether/End bees pollinate 24/7!
                         MobKind::Bee => {
-                            ai_timer = 15;
+                            let (is_angry, has_stung) = entity_meta
+                                .get(&mob_id)
+                                .map(|m| (m.bee_angry_ticks > 0, m.bee_has_stung))
+                                .unwrap_or((false, false));
+                            if is_angry && !has_stung {
+                                ai_timer = 4;
+                                // Wave 19 Gap #5: Angry Bee pursues nearest non-Bee living mob (or player) and stings!
+                                let mut best_t: Option<(usize, f64)> = None;
+                                for j in 0..orig_len {
+                                    if j == i || !entities[j].alive { continue; }
+                                    if matches!(entities[j].kind, EntityKind::Mob { mob_type: mk2, .. } if mk2 != MobKind::Bee) {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dy = entities[j].pos[1] - entities[i].pos[1];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2 <= 256.0 && best_t.map_or(true, |(_, bd)| d2 < bd) {
+                                            best_t = Some((j, d2));
+                                        }
+                                    }
+                                }
+                                if let Some((j, d2)) = best_t {
+                                    let d = d2.sqrt().max(0.05);
+                                    if d <= 1.35 {
+                                        let tid = entities[j].id;
+                                        let sdmg = if env.is_hard() { 3.0 } else { 2.0 };
+                                        let p_dur = if env.is_hard() { 360 } else { 200 };
+                                        if let EntityKind::Mob { mob_type: tmk, health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                            if *thc == 0 {
+                                                apply_damage_with_status(sdmg, th, tid, false, entity_meta);
+                                                *thc = 10;
+                                                external_damaged_mobs.push(tid);
+                                            }
+                                            if !is_poison_immune(*tmk) {
+                                                let tm = entity_meta.entry(tid).or_default();
+                                                tm.poison_ticks = tm.poison_ticks.max(p_dur);
+                                                *meta_flags |= EM_HAS_STATUS;
+                                            }
+                                        }
+                                        let bm = entity_meta.entry(mob_id).or_default();
+                                        bm.bee_has_stung = true;
+                                        bm.bee_angry_ticks = 0;
+                                        bm.bee_death_timer = (200 + (splitmix64(&mut phys_rng) % 1001)) as u16;
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dy = (entities[j].pos[1] + 0.5) - entities[i].pos[1];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        entities[i].vel[0] += (dx / d) * 0.22;
+                                        entities[i].vel[1] += (dy / d) * 0.16;
+                                        entities[i].vel[2] += (dz / d) * 0.22;
+                                    }
+                                }
+                            } else {
+                            ai_timer = 10;
                             let tod = env.time_of_day % 24000;
                             let overworld_sheltered = env.dimension == Dimension::Overworld
                                 && (matches!(env.weather, Weather::Rain | Weather::Thunder)
@@ -6551,7 +7064,10 @@ pub fn tick_entities_full_cached(
                             if overworld_sheltered {
                                 // Bees remain inside their hive during Overworld night or rain!
                             } else {
-                            let has_pollen = entity_meta.get(&mob_id).map(|m| m.bee_pollen).unwrap_or(false);
+                            let (has_pollen, crops_grown) = entity_meta
+                                .get(&mob_id)
+                                .map(|m| (m.bee_pollen, m.bee_crops_grown))
+                                .unwrap_or((false, 0));
                             if !has_pollen {
                                 let flower = if let Some(ref c) = caches {
                                     c.flowers.iter().copied().find(|&fp| {
@@ -6583,13 +7099,67 @@ pub fn tick_entities_full_cached(
                                     let dz = (fp.z as f64 + 0.5) - entities[i].pos[2];
                                     let d = (dx * dx + dz * dz).sqrt();
                                     if d <= 1.8 {
-                                        entity_meta.entry(mob_id).or_default().bee_pollen = true;
+                                        let bm = entity_meta.entry(mob_id).or_default();
+                                        bm.bee_pollen = true;
+                                        bm.bee_crops_grown = 0;
                                     } else {
-                                        entities[i].vel[0] += (dx / d) * 0.14;
-                                        entities[i].vel[2] += (dz / d) * 0.14;
+                                        entities[i].vel[0] += (dx / d) * 0.16;
+                                        entities[i].vel[2] += (dz / d) * 0.16;
                                     }
                                 }
                             } else {
+                                // Wave 19 Gap #5: Bee nectar crop fertilization (up to 10 crops/trip)!
+                                if rules.has_bees && crops_grown < 10 {
+                                    let mut check_pts = [feet_bp, feet_bp.offset(Dir::Down), feet_bp.add(0, -2, 0)];
+                                    let check_len = if get_block(blocks, check_pts[1]).is_air() { 3 } else { 2 };
+                                    for &cp in &check_pts[..check_len] {
+                                        let max_age_opt: Option<u8> = match get_block(blocks, cp) {
+                                            Block::Custom { id, props, .. } => match id.as_str() {
+                                                "wheat" | "carrots" | "potatoes" | "melon_stem" | "pumpkin_stem" => Some(7),
+                                                "beetroots" | "sweet_berry_bush" => Some(3),
+                                                "torchflower_crop" => Some(1),
+                                                "pitcher_crop" => Some(4),
+                                                "cave_vines" | "cave_vines_plant" => {
+                                                    if props.get("berries").map(String::as_str) != Some("true") {
+                                                        Some(255) // sentinel for berries=true
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                _ => None,
+                                            },
+                                            _ => None,
+                                        };
+                                        if let Some(max_a) = max_age_opt {
+                                            if max_a == 255 {
+                                                note_dirty_opt(&mut dirty_orig, blocks, cp);
+                                                if let Some(Block::Custom { props, .. }) = blocks.get_mut(&cp) {
+                                                    props.insert("berries".into(), "true".into());
+                                                }
+                                                changed.push(cp);
+                                                entity_meta.entry(mob_id).or_default().bee_crops_grown += 1;
+                                                break;
+                                            } else {
+                                                let cur_a = match get_block(blocks, cp) {
+                                                    Block::Custom { props, .. } => {
+                                                        props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0)
+                                                    }
+                                                    _ => max_a,
+                                                };
+                                                if cur_a < max_a {
+                                                    note_dirty_opt(&mut dirty_orig, blocks, cp);
+                                                    if let Some(Block::Custom { props, .. }) = blocks.get_mut(&cp) {
+                                                        props.insert("age".into(), (cur_a + 1).to_string());
+                                                    }
+                                                    changed.push(cp);
+                                                    entity_meta.entry(mob_id).or_default().bee_crops_grown += 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = &mut check_pts;
+                                }
                                 let hive = if let Some(ref c) = caches {
                                     c.beehives.iter().copied().find(|&hp| {
                                         (hp.x - feet_bp.x).abs() <= 8
@@ -6627,12 +7197,15 @@ pub fn tick_entities_full_cached(
                                                 changed.push(hp);
                                             }
                                         }
-                                        entity_meta.entry(mob_id).or_default().bee_pollen = false;
+                                        let bm = entity_meta.entry(mob_id).or_default();
+                                        bm.bee_pollen = false;
+                                        bm.bee_crops_grown = 0;
                                     } else {
-                                        entities[i].vel[0] += (dx / d) * 0.14;
-                                        entities[i].vel[2] += (dz / d) * 0.14;
+                                        entities[i].vel[0] += (dx / d) * 0.16;
+                                        entities[i].vel[2] += (dz / d) * 0.16;
                                     }
                                 }
+                            }
                             }
                             }
                         }
@@ -7109,13 +7682,22 @@ pub fn tick_entities_full_cached(
                             }
                             }
                         }
-                        // Cat Fear: Creepers flee directly away from any Cat within 6 blocks!
+                        // Cat & Ocelot Fear: Creepers flee directly away from any Cat or Ocelot within 6 blocks!
                         MobKind::Creeper => {
                             ai_timer = 3;
                             let mut flee: Option<[f64; 2]> = None;
                             let mut best_d2 = 36.0_f64;
                             for j in 0..orig_len {
-                                if j != i && entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Cat, .. }) {
+                                if j != i
+                                    && entities[j].alive
+                                    && matches!(
+                                        entities[j].kind,
+                                        EntityKind::Mob {
+                                            mob_type: MobKind::Cat | MobKind::Ocelot,
+                                            ..
+                                        }
+                                    )
+                                {
                                     let dx = entities[i].pos[0] - entities[j].pos[0];
                                     let dz = entities[i].pos[2] - entities[j].pos[2];
                                     let d2 = dx * dx + dz * dz;
@@ -7617,6 +8199,13 @@ pub fn tick_entities_full_cached(
                                     && (entities[j].pos[1] - entities[i].pos[1]).abs() <= 16.0
                                     && (entities[j].pos[2] - entities[i].pos[2]).abs() <= 16.0
                             }) || newly_spawned.iter().any(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. }));
+                            if has_golem {
+                                entity_meta.entry(mob_id).or_default().last_golem_seen_gt = gt;
+                            }
+                            let golem_seen_recently = entity_meta
+                                .get(&mob_id)
+                                .map(|m| m.last_golem_seen_gt > 0 && gt.saturating_sub(m.last_golem_seen_gt) < 600)
+                                .unwrap_or(false);
                             let bed_cnt = blocks
                                 .iter()
                                 .filter(|(&bp, blk)| {
@@ -7626,10 +8215,47 @@ pub fn tick_entities_full_cached(
                                         && (bp.z - feet_bp.z).abs() <= 16
                                 })
                                 .count();
-                            if ((has_threat && villager_cnt >= 3 && bed_cnt >= 3)
-                                || (villager_cnt >= 5 && bed_cnt >= 5))
-                                && !has_golem
-                            {
+                            // Wave 19 Gap #8: Valid breeding beds require 2 air/non-collidable blocks above the bed head!
+                            let valid_breed_bed_cnt = blocks
+                                .iter()
+                                .filter(|(&bp, blk)| {
+                                    matches!(blk, Block::Custom { id, props, .. } if id.ends_with("_bed") && props.get("part").map(String::as_str) != Some("foot"))
+                                        && (bp.x - feet_bp.x).abs() <= 16
+                                        && (bp.y - feet_bp.y).abs() <= 8
+                                        && (bp.z - feet_bp.z).abs() <= 16
+                                        && !get_block(blocks, bp.offset(Dir::Up)).is_collidable()
+                                        && !get_block(blocks, bp.add(0, 2, 0)).is_collidable()
+                                })
+                                .count();
+                            // Wave 19 Gap #8: Java `last_slept_gt <= 24000` & 600-GT golem-seen vs Bedrock (>=10 villagers, >=20 beds, >=75% worked)!
+                            let slept_villager_cnt = (0..orig_len)
+                                .filter(|&j| {
+                                    entities[j].alive
+                                        && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })
+                                        && (entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                            + (entities[j].pos[1] - entities[i].pos[1]).powi(2)
+                                            + (entities[j].pos[2] - entities[i].pos[2]).powi(2)
+                                            <= 100.0
+                                        && {
+                                            let ls = entity_meta.get(&entities[j].id).map(|m| m.last_slept_gt).unwrap_or(0);
+                                            gt.saturating_sub(ls) <= 24_000
+                                        }
+                                })
+                                .count();
+                            let can_summon_golem = if rules.bedrock_iron_golem_rules {
+                                let worked_cnt = (0..orig_len)
+                                    .filter(|&j| {
+                                        entities[j].alive
+                                            && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })
+                                            && entity_meta.get(&entities[j].id).and_then(|m| m.workstation_pos).is_some()
+                                    })
+                                    .count();
+                                villager_cnt >= 10 && bed_cnt >= 20 && worked_cnt * 4 >= villager_cnt * 3
+                            } else {
+                                (has_threat && slept_villager_cnt >= 3 && bed_cnt >= 3)
+                                    || (slept_villager_cnt >= 5 && bed_cnt >= 5)
+                            };
+                            if can_summon_golem && !has_golem && !golem_seen_recently {
                                 'golem_spawn: for dy in (0..=6).chain((-6..0).rev()) {
                                     for dx in -8..=8 {
                                         for dz in -8..=8 {
@@ -7847,25 +8473,76 @@ pub fn tick_entities_full_cached(
                                     }
                                 }
                                 let my_food = entity_meta.get(&mob_id).map(|m| m.villager_food).unwrap_or(0);
+                                // Wave 19 Gap #8: Surplus food tossing (>= 24 food pts -> toss 3 bread to hungry villager within 8 blocks!)
+                                if my_food >= 24 {
+                                    let mut needy: Option<(usize, f64)> = None;
+                                    for j in 0..orig_len {
+                                        if j == i || !entities[j].alive { continue; }
+                                        if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, baby: false, .. }) {
+                                            let jf = entity_meta.get(&entities[j].id).map(|m| m.villager_food).unwrap_or(0);
+                                            if jf < 12 {
+                                                let dx = entities[j].pos[0] - entities[i].pos[0];
+                                                let dz = entities[j].pos[2] - entities[i].pos[2];
+                                                let d2 = dx * dx + dz * dz;
+                                                if d2 <= 64.0 && needy.map_or(true, |(_, bd)| d2 < bd) {
+                                                    needy = Some((j, d2));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some((j, d2)) = needy {
+                                        let d = d2.sqrt().max(0.2);
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        entity_meta.entry(mob_id).or_default().villager_food -= 12;
+                                        let fid = *next_entity_id;
+                                        *next_entity_id += 1;
+                                        newly_spawned.push(Entity {
+                                            id: fid,
+                                            pos: [entities[i].pos[0] + (dx / d) * 0.4, entities[i].pos[1] + 1.2, entities[i].pos[2] + (dz / d) * 0.4],
+                                            vel: [(dx / d) * 0.25, 0.12, (dz / d) * 0.25],
+                                            kind: EntityKind::Item { name: "bread".into(), count: 3 },
+                                            age: 0,
+                                            on_ground: false,
+                                            alive: true,
+                                        });
+                                    }
+                                }
+                                let my_food = entity_meta.get(&mob_id).map(|m| m.villager_food).unwrap_or(0);
+                                let my_breed_cd = entity_meta.get(&mob_id).map(|m| m.breed_cooldown).unwrap_or(0);
                                 let already_has_baby = newly_spawned.iter().any(|e| {
                                     matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Villager, baby: true, .. })
                                 });
-                                if my_food >= 12 && bed_cnt > villager_cnt && !already_has_baby {
+                                if my_food >= 12 && my_breed_cd == 0 && valid_breed_bed_cnt > villager_cnt && !already_has_baby {
                                     let mut mate_id: Option<u32> = None;
                                     for j in 0..orig_len {
                                         if j == i || !entities[j].alive { continue; }
                                         if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, baby: false, .. }) {
                                             let d2 = (entities[j].pos[0] - entities[i].pos[0]).powi(2)
                                                 + (entities[j].pos[2] - entities[i].pos[2]).powi(2);
-                                            if d2 <= 36.0 && entity_meta.get(&entities[j].id).map(|m| m.villager_food).unwrap_or(0) >= 12 {
+                                            let mate_ok = entity_meta
+                                                .get(&entities[j].id)
+                                                .map(|m| m.villager_food >= 12 && m.breed_cooldown == 0)
+                                                .unwrap_or(false);
+                                            if d2 <= 36.0 && mate_ok {
                                                 mate_id = Some(entities[j].id);
                                                 break;
                                             }
                                         }
                                     }
                                     if let Some(mid) = mate_id {
-                                        entity_meta.entry(mob_id).or_default().villager_food -= 12;
-                                        entity_meta.entry(mid).or_default().villager_food -= 12;
+                                        let bcd = if env.random_tick_speed >= 4096 { 60 } else { 6000 };
+                                        {
+                                            let m0 = entity_meta.entry(mob_id).or_default();
+                                            m0.villager_food -= 12;
+                                            m0.breed_cooldown = bcd;
+                                        }
+                                        {
+                                            let m1 = entity_meta.entry(mid).or_default();
+                                            m1.villager_food -= 12;
+                                            m1.breed_cooldown = bcd;
+                                        }
+                                        *meta_flags |= EM_HAS_STATUS;
                                         let bid = *next_entity_id;
                                         *next_entity_id += 1;
                                         let mut baby_vil = Entity::new_mob(bid, entities[i].pos, [0.0, 0.05, 0.0], MobKind::Villager);
@@ -8361,43 +9038,209 @@ pub fn tick_entities_full_cached(
                             }
                         }
                         MobKind::Evoker => {
-                            ai_timer = 30;
-                            let vex_cnt = (0..orig_len)
-                                .filter(|&j| entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Vex, .. }))
-                                .count()
-                                + newly_spawned.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Vex, .. })).count();
-                            let has_foe = (0..orig_len).any(|j| {
-                                j != i
-                                    && entities[j].alive
-                                    && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager | MobKind::IronGolem, .. })
-                                    && (entities[j].pos[0] - entities[i].pos[0]).powi(2)
-                                        + (entities[j].pos[2] - entities[i].pos[2]).powi(2)
-                                        <= 256.0
-                            });
-                            if has_foe && vex_cnt < 3 {
-                                let vid = *next_entity_id;
-                                *next_entity_id += 1;
-                                newly_spawned.push(Entity::new_mob(
-                                    vid,
-                                    [entities[i].pos[0], entities[i].pos[1] + 1.2, entities[i].pos[2]],
-                                    [0.05, 0.04, 0.0],
-                                    MobKind::Vex,
-                                ));
+                            ai_timer = 10;
+                            if rules.has_evoker_and_totem {
+                                let (spell_cd, vex_cd, wololo_cd) = entity_meta
+                                    .get(&mob_id)
+                                    .map(|m| (m.evoker_spell_cd, m.evoker_vex_cd, m.evoker_wololo_cd))
+                                    .unwrap_or((0, 0, 0));
+                                let mut best_foe: Option<([f64; 3], f64)> = None;
+                                for j in 0..orig_len {
+                                    if j != i
+                                        && entities[j].alive
+                                        && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager | MobKind::IronGolem, .. })
+                                    {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d2 = dx * dx + dz * dz;
+                                        if d2 <= 256.0 && best_foe.map_or(true, |(_, bd)| d2 < bd) {
+                                            best_foe = Some((entities[j].pos, d2));
+                                        }
+                                    }
+                                }
+                                if let Some(pp) = env.player_pos {
+                                    if !env.is_peaceful() {
+                                        let d2 = (pp[0] - entities[i].pos[0]).powi(2) + (pp[2] - entities[i].pos[2]).powi(2);
+                                        if d2 <= 256.0 && best_foe.map_or(true, |(_, bd)| d2 < bd) {
+                                            best_foe = Some((pp, d2));
+                                        }
+                                    }
+                                }
+                                if let Some((fpos, _)) = best_foe {
+                                    let vex_cnt = (0..orig_len)
+                                        .filter(|&j| {
+                                            entities[j].alive
+                                                && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Vex, .. })
+                                                && (entities[j].pos[0] - entities[i].pos[0]).abs() <= 8.0
+                                                && (entities[j].pos[1] - entities[i].pos[1]).abs() <= 8.0
+                                                && (entities[j].pos[2] - entities[i].pos[2]).abs() <= 8.0
+                                        })
+                                        .count()
+                                        + newly_spawned.iter().filter(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Vex, .. })).count();
+                                    if vex_cd == 0 && vex_cnt < 3 {
+                                        let _ = spawn_evoker_vex_batch(
+                                            entities[i].pos,
+                                            next_entity_id,
+                                            entity_meta,
+                                            meta_flags,
+                                            &mut phys_rng,
+                                            &mut newly_spawned,
+                                        );
+                                        entity_meta.entry(mob_id).or_default().evoker_vex_cd = 340;
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else if spell_cd == 0 {
+                                        let _ = spawn_evoker_fangs_spell(
+                                            entities[i].pos,
+                                            fpos,
+                                            mob_id,
+                                            None,
+                                            blocks,
+                                            next_entity_id,
+                                            &mut newly_spawned,
+                                        );
+                                        entity_meta.entry(mob_id).or_default().evoker_spell_cd = 100;
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    }
+                                } else if wololo_cd == 0 {
+                                    // Wololo: convert nearest blue Sheep (`sheep_color == 11`) within 16 blocks to red (`14`)!
+                                    let mut best_sheep: Option<(u32, f64)> = None;
+                                    for j in 0..orig_len {
+                                        if j != i && entities[j].alive && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Sheep, .. }) {
+                                            if entity_meta.get(&entities[j].id).map(|m| m.sheep_color == 11).unwrap_or(false) {
+                                                let d2 = (entities[j].pos[0] - entities[i].pos[0]).powi(2)
+                                                    + (entities[j].pos[2] - entities[i].pos[2]).powi(2);
+                                                if d2 <= 256.0 && best_sheep.map_or(true, |(_, bd)| d2 < bd) {
+                                                    best_sheep = Some((entities[j].id, d2));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some((sid, _)) = best_sheep {
+                                        entity_meta.entry(sid).or_default().sheep_color = 14;
+                                        entity_meta.entry(mob_id).or_default().evoker_wololo_cd = 140;
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    }
+                                }
+                            }
+                        }
+                        MobKind::Vex => {
+                            // Wave 19 Gap #3: Vex noclip Charge AI (`0.35 blk/GT`, `9.0` Normal / `13.5` Hard / `5.5` Easy on 20-GT CD)!
+                            ai_timer = 1;
+                            let mut best_t: Option<(usize, f64)> = None;
+                            for j in 0..orig_len {
+                                if j == i || !entities[j].alive { continue; }
+                                if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager | MobKind::IronGolem, .. }) {
+                                    let dx = entities[j].pos[0] - entities[i].pos[0];
+                                    let dy = entities[j].pos[1] - entities[i].pos[1];
+                                    let dz = entities[j].pos[2] - entities[i].pos[2];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if d2 <= 256.0 && best_t.map_or(true, |(_, bd)| d2 < bd) {
+                                        best_t = Some((j, d2));
+                                    }
+                                }
+                            }
+                            if let Some((j, d2)) = best_t {
+                                let d = d2.sqrt().max(0.05);
+                                if d <= 1.25 {
+                                    let tid = entities[j].id;
+                                    let base_dmg = if env.is_hard() { 13.5 } else if env.difficulty.eq_ignore_ascii_case("easy") { 5.5 } else { 9.0 };
+                                    let (str_bonus, weak_pen) = entity_meta.get(&mob_id).map(|m| {
+                                        let sb = if m.strength_ticks > 0 { 3.0 * ((m.strength_amp as f32) + 1.0) } else { 0.0 };
+                                        let wp = if m.weakness_ticks > 0 { 4.0 * ((m.weakness_amp as f32) + 1.0) } else { 0.0 };
+                                        (sb, wp)
+                                    }).unwrap_or((0.0, 0.0));
+                                    let eff_dmg = (base_dmg + str_bonus - weak_pen).max(0.0);
+                                    if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                        if *thc == 0 && eff_dmg > 0.0 {
+                                            apply_damage_with_status(eff_dmg, th, tid, false, entity_meta);
+                                            *thc = 10;
+                                            external_damaged_mobs.push(tid);
+                                            ai_timer = 20;
+                                        }
+                                    }
+                                } else {
+                                    let dx = entities[j].pos[0] - entities[i].pos[0];
+                                    let dy = (entities[j].pos[1] + 0.8) - entities[i].pos[1];
+                                    let dz = entities[j].pos[2] - entities[i].pos[2];
+                                    entities[i].vel = [(dx / d) * 0.35, (dy / d) * 0.35, (dz / d) * 0.35];
+                                }
+                            } else if let Some(pp) = env.player_pos {
+                                if !env.is_peaceful() {
+                                    let dx = pp[0] - entities[i].pos[0];
+                                    let dy = (pp[1] + 0.8) - entities[i].pos[1];
+                                    let dz = pp[2] - entities[i].pos[2];
+                                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                                    if d <= 16.0 && d > 0.5 {
+                                        entities[i].vel = [(dx / d) * 0.35, (dy / d) * 0.35, (dz / d) * 0.35];
+                                    }
+                                }
                             }
                         }
                         MobKind::Ravager => {
-                            ai_timer = 6;
-                            for dy in 0..=2 {
-                                for dz in -1..=1 {
-                                    for dx in -1..=1 {
-                                        let lp = feet_bp.add(dx, dy, dz);
-                                        let is_breakable = matches!(get_block(blocks, lp), Block::Leaves { .. })
-                                            || matches!(get_block(blocks, lp), Block::Custom { id, .. } if id.ends_with("_leaves") || matches!(id.as_str(), "wheat" | "carrots" | "potatoes" | "beetroots"));
-                                        if is_breakable {
-                                            note_dirty_opt(&mut dirty_orig, blocks, lp);
-                                            blocks.remove(&lp);
-                                            changed.push(lp);
+                            ai_timer = 4;
+                            let stunned = entity_meta.get(&mob_id).map(|m| m.ravager_stun_ticks > 0 || m.ravager_roar_ticks > 0).unwrap_or(false);
+                            if !stunned {
+                                for dy in 0..=2 {
+                                    for dz in -1..=1 {
+                                        for dx in -1..=1 {
+                                            let lp = feet_bp.add(dx, dy, dz);
+                                            let is_breakable = matches!(get_block(blocks, lp), Block::Leaves { .. })
+                                                || matches!(get_block(blocks, lp), Block::Custom { id, .. } if id.ends_with("_leaves") || matches!(id.as_str(), "wheat" | "carrots" | "potatoes" | "beetroots"));
+                                            if is_breakable {
+                                                note_dirty_opt(&mut dirty_orig, blocks, lp);
+                                                blocks.remove(&lp);
+                                                changed.push(lp);
+                                            }
                                         }
+                                    }
+                                }
+                                // Wave 19 Gap #6: Ravager melee (`12.0` Normal / `18.0` Hard / `7.0` Easy + `1.5` KB every 20 GT)
+                                let mut best_t: Option<(usize, f64)> = None;
+                                for j in 0..orig_len {
+                                    if j == i || !entities[j].alive { continue; }
+                                    if matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager | MobKind::IronGolem, .. }) {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        let d2 = dx * dx + dz * dz;
+                                        if d2 <= 256.0 && best_t.map_or(true, |(_, bd)| d2 < bd) {
+                                            best_t = Some((j, d2));
+                                        }
+                                    }
+                                }
+                                if let Some((j, d2)) = best_t {
+                                    let d = d2.sqrt().max(0.05);
+                                    let atk_cd = entity_meta.get(&mob_id).map(|m| m.ravager_attack_cd).unwrap_or(0);
+                                    if d <= 2.35 && atk_cd == 0 {
+                                        let tid = entities[j].id;
+                                        let base_dmg = if env.is_hard() { 18.0 } else if env.difficulty.eq_ignore_ascii_case("easy") { 7.0 } else { 12.0 };
+                                        let (str_bonus, weak_pen) = entity_meta.get(&mob_id).map(|m| {
+                                            let sb = if m.strength_ticks > 0 { 3.0 * ((m.strength_amp as f32) + 1.0) } else { 0.0 };
+                                            let wp = if m.weakness_ticks > 0 { 4.0 * ((m.weakness_amp as f32) + 1.0) } else { 0.0 };
+                                            (sb, wp)
+                                        }).unwrap_or((0.0, 0.0));
+                                        let eff_dmg = (base_dmg + str_bonus - weak_pen).max(0.0);
+                                        let mut kb_mult = 1.0_f64;
+                                        if let EntityKind::Mob { mob_type: tmk, health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                            if *thc == 0 && eff_dmg > 0.0 {
+                                                apply_damage_with_status(eff_dmg, th, tid, false, entity_meta);
+                                                *thc = 10;
+                                                external_damaged_mobs.push(tid);
+                                            }
+                                            kb_mult = (1.0 - tmk.knockback_resistance()).clamp(0.0, 1.0);
+                                        }
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        entities[j].vel[0] += (dx / d) * 1.5 * kb_mult;
+                                        entities[j].vel[1] += 0.25 * kb_mult;
+                                        entities[j].vel[2] += (dz / d) * 1.5 * kb_mult;
+                                        entities[j].on_ground = false;
+                                        entity_meta.entry(mob_id).or_default().ravager_attack_cd = 20;
+                                        *meta_flags |= EM_HAS_STATUS;
+                                    } else if d > 2.0 {
+                                        let dx = entities[j].pos[0] - entities[i].pos[0];
+                                        let dz = entities[j].pos[2] - entities[i].pos[2];
+                                        entities[i].vel[0] += (dx / d) * 0.16;
+                                        entities[i].vel[2] += (dz / d) * 0.16;
                                     }
                                 }
                             }
@@ -8716,12 +9559,348 @@ pub fn tick_entities_full_cached(
                         if meta.dolphins_grace_ticks > 0 { meta.dolphins_grace_ticks -= 1; }
                         if meta.zombified_piglin_anger > 0 { meta.zombified_piglin_anger -= 1; }
                         if meta.last_hurt_by_player_ticks > 0 { meta.last_hurt_by_player_ticks -= 1; }
+                        if meta.evoker_spell_cd > 0 { meta.evoker_spell_cd -= 1; }
+                        if meta.evoker_vex_cd > 0 { meta.evoker_vex_cd -= 1; }
+                        if meta.evoker_wololo_cd > 0 { meta.evoker_wololo_cd -= 1; }
+                        if meta.strength_ticks > 0 { meta.strength_ticks -= 1; }
+                        if meta.resistance_ticks > 0 { meta.resistance_ticks -= 1; }
+                        if meta.absorption_ticks > 0 {
+                            meta.absorption_ticks -= 1;
+                            if meta.absorption_ticks == 0 {
+                                meta.absorption_hp = 0.0;
+                            }
+                        }
+                        if meta.regeneration_ticks > 0 {
+                            meta.regeneration_ticks -= 1;
+                            let step = (50u16 >> (meta.regeneration_amp.min(5))).max(1);
+                            if meta.regeneration_ticks % step == 0 && health > 0.0 && health < max_health && !mob_type.is_undead_mob() {
+                                health = (health + 1.0).min(max_health);
+                            }
+                        }
+                        if meta.bee_angry_ticks > 0 { meta.bee_angry_ticks -= 1; }
+                        if meta.bee_has_stung && meta.bee_death_timer > 0 {
+                            meta.bee_death_timer -= 1;
+                            if meta.bee_death_timer == 0 {
+                                health = 0.0;
+                            }
+                        }
+                        if meta.ravager_attack_cd > 0 { meta.ravager_attack_cd -= 1; }
+                        if meta.goat_ram_cd > 0 { meta.goat_ram_cd -= 1; }
+                        if meta.breed_cooldown > 0 { meta.breed_cooldown -= 1; }
+                        if let Some(ref mut vlt) = meta.vex_life_ticks {
+                            if *vlt > 0 {
+                                *vlt -= 1;
+                            } else if gt % 20 == 0 && health > 0.0 {
+                                // Wave 19 Gap #3: Vex 1.0 HP starvation every 20 GT once lifetime expires!
+                                health -= 1.0;
+                            }
+                        }
                         if meta.poison_ticks > 0 {
                             meta.poison_ticks -= 1;
-                            if meta.poison_ticks % 25 == 0 && health > 1.0 && !is_undead_mob(mob_type) {
+                            if meta.poison_ticks % 25 == 0 && health > 1.0 && !is_poison_immune(mob_type) {
                                 // Wave 18 Gap #1: Witch has 85% magic damage resistance!
                                 let pdmg = if mob_type == MobKind::Witch { 0.15 } else { 1.0 };
                                 health = (health - pdmg).max(1.0);
+                            }
+                        }
+                    }
+                }
+                // Wave 19 Gap #2: Autonomous Creeper 30-GT proximity fuse (`<=3.0` blk with LOS; cancels `>7.0` unless ignited) + Status Cloud!
+                if mob_type == MobKind::Creeper && health > 0.0 {
+                    let ignited = entity_meta.get(&mob_id).map(|m| m.creeper_ignited).unwrap_or(false);
+                    let cur_swell = entity_meta.get(&mob_id).map(|m| m.creeper_swell).unwrap_or(0);
+                    let mut should_swell = ignited;
+                    let mut should_cancel = false;
+                    if !ignited {
+                        if let Some(pp) = env.player_pos {
+                            if !env.is_peaceful() {
+                                let dx = pp[0] - entities[i].pos[0];
+                                let dy = pp[1] - entities[i].pos[1];
+                                let dz = pp[2] - entities[i].pos[2];
+                                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                let los = dist <= 7.0
+                                    && has_blast_los(
+                                        blocks,
+                                        [entities[i].pos[0], entities[i].pos[1] + 1.4, entities[i].pos[2]],
+                                        [pp[0], pp[1] + 1.5, pp[2]],
+                                    );
+                                if dist <= 3.0 && los {
+                                    should_swell = true;
+                                } else if cur_swell > 0 && dist <= 7.0 && los {
+                                    should_swell = true;
+                                } else if cur_swell > 0 {
+                                    should_cancel = true;
+                                }
+                            } else if cur_swell > 0 {
+                                should_cancel = true;
+                            }
+                        } else if cur_swell > 0 {
+                            should_cancel = true;
+                        }
+                    }
+                    if should_swell || should_cancel {
+                        let m = entity_meta.entry(mob_id).or_default();
+                        if should_swell {
+                            m.creeper_swell = m.creeper_swell.saturating_add(1);
+                            entities[i].vel[0] *= 0.2;
+                            entities[i].vel[2] *= 0.2;
+                        } else {
+                            m.creeper_swell = m.creeper_swell.saturating_sub(1);
+                        }
+                        *meta_flags |= EM_HAS_STATUS;
+                        if m.creeper_swell >= 30 {
+                            let is_ch = m.charged;
+                            let status_cloud = if rules.has_lingering_potion {
+                                creeper_status_cloud_effect(m)
+                            } else {
+                                None
+                            };
+                            entities[i].alive = false;
+                            let cpos = [entities[i].pos[0], entities[i].pos[1] + 0.5, entities[i].pos[2]];
+                            explode_events.push((
+                                cpos,
+                                if is_ch { 6.0 } else { 3.0 },
+                                ExplosionOpts {
+                                    causes_fire: false,
+                                    drop_decay: rules.tnt_explosion_drop_decay,
+                                    is_wither_blue: false,
+                                    ignore_water: false,
+                                },
+                            ));
+                            if let Some((eff_name, half_dur)) = status_cloud {
+                                let cid = *next_entity_id;
+                                *next_entity_id += 1;
+                                newly_spawned.push(make_area_effect_cloud(
+                                    cid,
+                                    cpos,
+                                    eff_name.into(),
+                                    2.5,
+                                    half_dur.max(600),
+                                    10,
+                                    false,
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Wave 19 Gap #6: Ravager 40-GT shield-block stun -> 20-GT Roar (`6.0 HP` + radial KB within 4.0 blk at `roar == 10`)!
+                if mob_type == MobKind::Ravager && health > 0.0 && (*meta_flags & EM_HAS_STATUS) != 0 {
+                    let mut do_roar = false;
+                    if let Some(m) = entity_meta.get_mut(&mob_id) {
+                        if m.ravager_stun_ticks > 0 {
+                            entities[i].vel[0] = 0.0;
+                            entities[i].vel[2] = 0.0;
+                            m.ravager_stun_ticks -= 1;
+                            if m.ravager_stun_ticks == 0 {
+                                m.ravager_roar_ticks = 20;
+                            }
+                        } else if m.ravager_roar_ticks > 0 {
+                            entities[i].vel[0] = 0.0;
+                            entities[i].vel[2] = 0.0;
+                            m.ravager_roar_ticks -= 1;
+                            if m.ravager_roar_ticks == 10 {
+                                do_roar = true;
+                            }
+                        }
+                    }
+                    if do_roar {
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive { continue; }
+                            if let EntityKind::Mob { mob_type: tmk, .. } = entities[j].kind {
+                                if tmk == MobKind::Ravager { continue; }
+                                let dx = entities[j].pos[0] - entities[i].pos[0];
+                                let dy = entities[j].pos[1] - entities[i].pos[1];
+                                let dz = entities[j].pos[2] - entities[i].pos[2];
+                                let d2 = dx * dx + dy * dy + dz * dz;
+                                if d2 <= 16.0 {
+                                    let d = d2.sqrt().max(0.1);
+                                    let tid = entities[j].id;
+                                    let kb_mult = (1.0 - tmk.knockback_resistance()).clamp(0.0, 1.0);
+                                    if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                        apply_damage_with_status(6.0, th, tid, false, entity_meta);
+                                        *thc = 10;
+                                        external_damaged_mobs.push(tid);
+                                    }
+                                    entities[j].vel[0] += (dx / d) * 2.0 * kb_mult;
+                                    entities[j].vel[1] += 0.2 * kb_mult;
+                                    entities[j].vel[2] += (dz / d) * 2.0 * kb_mult;
+                                    entities[j].on_ground = false;
+                                }
+                            }
+                        }
+                        vibrations.push((feet_bp, VIB_EXPLOSION));
+                    }
+                }
+                // Wave 19 Gap #6: Goat Ramming (`0.5 blk/GT`, `2/3 HP` + 9-blk KB, `#snaps_goat_horn` drop!)
+                if mob_type == MobKind::Goat && health > 0.0 && (*meta_flags & EM_HAS_STATUS) != 0 {
+                    if let Some(tpos) = entity_meta.get(&mob_id).and_then(|m| m.goat_ram_target) {
+                        let dx = tpos[0] - entities[i].pos[0];
+                        let dz = tpos[2] - entities[i].pos[2];
+                        let d = (dx * dx + dz * dz).sqrt();
+                        if d < 0.25 {
+                            if let Some(m) = entity_meta.get_mut(&mob_id) {
+                                m.goat_ram_target = None;
+                            }
+                        } else {
+                            let ux = dx / d;
+                            let uz = dz / d;
+                            entities[i].vel[0] = ux * 0.5;
+                            entities[i].vel[2] = uz * 0.5;
+                            let mut hit_target = false;
+                            // 1. Check mob collision along charge
+                            for j in 0..orig_len {
+                                if j == i || !entities[j].alive { continue; }
+                                if let EntityKind::Mob { mob_type: tmk, .. } = entities[j].kind {
+                                    let mdx = entities[j].pos[0] - entities[i].pos[0];
+                                    let mdy = (entities[j].pos[1] - entities[i].pos[1]).abs();
+                                    let mdz = entities[j].pos[2] - entities[i].pos[2];
+                                    if mdx * mdx + mdz * mdz <= 1.25 && mdy <= 1.5 {
+                                        let tid = entities[j].id;
+                                        let rdmg = if env.is_hard() { 3.0 } else { 2.0 };
+                                        let kb_mult = (1.0 - tmk.knockback_resistance()).clamp(0.0, 1.0);
+                                        if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                            apply_damage_with_status(rdmg, th, tid, false, entity_meta);
+                                            *thc = 10;
+                                            external_damaged_mobs.push(tid);
+                                        }
+                                        entities[j].vel[0] += ux * 2.5 * kb_mult;
+                                        entities[j].vel[1] += 0.35 * kb_mult;
+                                        entities[j].vel[2] += uz * 2.5 * kb_mult;
+                                        entities[j].on_ground = false;
+                                        hit_target = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            // 2. Check solid `#snaps_goat_horn` block impact ahead!
+                            if !hit_target {
+                                let probe_bp = Pos::new(
+                                    (entities[i].pos[0] + ux * 0.72).floor() as i32,
+                                    (entities[i].pos[1] + 0.5).floor() as i32,
+                                    (entities[i].pos[2] + uz * 0.72).floor() as i32,
+                                );
+                                let pblk = get_block(blocks, probe_bp);
+                                if pblk.is_collidable() {
+                                    hit_target = true;
+                                    if rules.has_goat_horns && is_snaps_goat_horn_block(pblk) {
+                                        let snapped = {
+                                            let m = entity_meta.entry(mob_id).or_default();
+                                            if !m.goat_left_horn_lost {
+                                                m.goat_left_horn_lost = true;
+                                                true
+                                            } else if !m.goat_right_horn_lost {
+                                                m.goat_right_horn_lost = true;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if snapped {
+                                            let hid = *next_entity_id;
+                                            *next_entity_id += 1;
+                                            newly_spawned.push(Entity {
+                                                id: hid,
+                                                pos: [entities[i].pos[0], entities[i].pos[1] + 0.4, entities[i].pos[2]],
+                                                vel: [-ux * 0.08, 0.15, -uz * 0.08],
+                                                kind: EntityKind::Item { name: "goat_horn".into(), count: 1 },
+                                                age: 0,
+                                                on_ground: false,
+                                                alive: true,
+                                            });
+                                            vibrations.push((probe_bp, VIB_BLOCK_CHANGE));
+                                        }
+                                    }
+                                }
+                            }
+                            if hit_target {
+                                entities[i].vel[0] = 0.0;
+                                entities[i].vel[2] = 0.0;
+                                if let Some(m) = entity_meta.get_mut(&mob_id) {
+                                    m.goat_ram_target = None;
+                                    m.goat_ram_cd = if m.goat_screaming { 150 } else { 600 };
+                                }
+                            }
+                        }
+                    }
+                }
+                // Wave 19 Gap #10: Pufferfish 3-stage proximity inflation (`0->1` at 1 GT, `1->2` at 40 GT; deflate `60/100 GT`) + sting!
+                if mob_type == MobKind::Pufferfish && health > 0.0 && rules.has_pufferfish {
+                    let mut threat_near = false;
+                    if let Some(pp) = env.player_pos {
+                        if (pp[0] - entities[i].pos[0]).abs() <= 3.5
+                            && (pp[1] - entities[i].pos[1]).abs() <= 3.5
+                            && (pp[2] - entities[i].pos[2]).abs() <= 3.5
+                        {
+                            threat_near = true;
+                        }
+                    }
+                    if !threat_near {
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive { continue; }
+                            if let EntityKind::Mob { mob_type: mk2, .. } = entities[j].kind {
+                                if !mk2.is_aquatic()
+                                    && (entities[j].pos[0] - entities[i].pos[0]).abs() <= 3.5
+                                    && (entities[j].pos[1] - entities[i].pos[1]).abs() <= 3.5
+                                    && (entities[j].pos[2] - entities[i].pos[2]).abs() <= 3.5
+                                {
+                                    threat_near = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let p_state = {
+                        let m = entity_meta.entry(mob_id).or_default();
+                        if threat_near {
+                            m.puffer_deflate_ticks = 0;
+                            m.puffer_inflate_ticks = m.puffer_inflate_ticks.saturating_add(1);
+                            if m.puffer_state == 0 && m.puffer_inflate_ticks >= 1 {
+                                m.puffer_state = 1;
+                            } else if m.puffer_state == 1 && m.puffer_inflate_ticks >= 40 {
+                                m.puffer_state = 2;
+                            }
+                            *meta_flags |= EM_HAS_STATUS;
+                        } else if m.puffer_state > 0 {
+                            m.puffer_inflate_ticks = 0;
+                            m.puffer_deflate_ticks = m.puffer_deflate_ticks.saturating_add(1);
+                            if m.puffer_state == 2 && m.puffer_deflate_ticks >= 60 {
+                                m.puffer_state = 1;
+                            } else if m.puffer_state == 1 && m.puffer_deflate_ticks >= 100 {
+                                m.puffer_state = 0;
+                                m.puffer_deflate_ticks = 0;
+                            }
+                        }
+                        m.puffer_state
+                    };
+                    // Contact sting when puffed (`puff_state >= 1`): 2.0/3.0 HP + Poison I (60/120 GT)
+                    if p_state >= 1 {
+                        let phw = MobKind::Pufferfish.dynamic_half_width(entity_meta.get(&mob_id));
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive { continue; }
+                            if let EntityKind::Mob { mob_type: mk2, .. } = entities[j].kind {
+                                if mk2.is_aquatic() { continue; }
+                                let reach = phw + entities[j].half_width() + 0.1;
+                                if (entities[j].pos[0] - entities[i].pos[0]).abs() <= reach
+                                    && (entities[j].pos[2] - entities[i].pos[2]).abs() <= reach
+                                    && (entities[j].pos[1] - entities[i].pos[1]).abs() <= 0.8
+                                {
+                                    let tid = entities[j].id;
+                                    let sdmg = if p_state >= 2 { 3.0 } else { 2.0 };
+                                    let pdur = if p_state >= 2 { 120 } else { 60 };
+                                    if let EntityKind::Mob { health: ref mut th, hurt_cooldown: ref mut thc, .. } = &mut entities[j].kind {
+                                        if *thc == 0 {
+                                            apply_damage_with_status(sdmg, th, tid, false, entity_meta);
+                                            *thc = 10;
+                                            external_damaged_mobs.push(tid);
+                                            if !is_poison_immune(mk2) {
+                                                let tm = entity_meta.entry(tid).or_default();
+                                                tm.poison_ticks = tm.poison_ticks.max(pdur);
+                                                *meta_flags |= EM_HAS_STATUS;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -8995,8 +10174,12 @@ pub fn tick_entities_full_cached(
                     }
                 }
 
-                // Mob death -> Trial Chamber death effects (Oozing/Weaving/Wind Charged) + Slime split + loot + XP!
+                // Wave 19 Gap #4: Totem of Undying resurrection cancels fatal non-void damage!
                 let void_y = rules.min_world_y as f64;
+                if health <= 0.0 && entities[i].pos[1] >= void_y {
+                    let _ = try_totem_resurrection(&mut health, mob_id, entities[i].pos[1], rules, entity_meta, meta_flags);
+                }
+                // Mob death -> Trial Chamber death effects (Oozing/Weaving/Wind Charged) + Slime split + loot + XP!
                 if health <= 0.0 || entities[i].pos[1] < void_y {
                     entities[i].alive = false;
                     if entities[i].pos[1] >= void_y {
@@ -9537,6 +10720,215 @@ pub fn tick_entities_full_cached(
                     if let EntityKind::EndCrystal { ref mut beam_target, .. } = entities[i].kind {
                         *beam_target = new_target;
                     }
+                }
+            }
+            EntityDispatch::AreaEffectCloud => {
+                // Wave 19 Gap #1: Lingering Potion / Dragon Breath / Status-Creeper AreaEffectCloud!
+                entities[i].vel = [0.0, 0.0, 0.0];
+                let cid = entities[i].id;
+                let cpos = entities[i].pos;
+                let cage = entities[i].age;
+                let (eff, mut rad, rpt, rou, dur, wt, reap, is_db) = match &entities[i].kind {
+                    EntityKind::AreaEffectCloud {
+                        effect,
+                        radius,
+                        radius_per_tick,
+                        radius_on_use,
+                        duration,
+                        wait_time,
+                        reapplication_delay,
+                        is_dragon_breath,
+                    } => (
+                        effect.clone(),
+                        *radius,
+                        *radius_per_tick,
+                        *radius_on_use,
+                        *duration,
+                        *wait_time,
+                        *reapplication_delay,
+                        *is_dragon_breath,
+                    ),
+                    _ => continue,
+                };
+                if cage >= (wt as u64) + (dur as u64) {
+                    entities[i].alive = false;
+                    continue;
+                }
+                if cage > wt as u64 {
+                    rad += rpt;
+                }
+                if rad < 0.5 {
+                    entities[i].alive = false;
+                    continue;
+                }
+                let check_cadence: u64 = if is_db { 10 } else { 5 };
+                if cage >= wt as u64 && (cage - wt as u64) % check_cadence == 0 {
+                    let mut hit_any = false;
+                    for j in 0..orig_len {
+                        if j == i || !entities[j].alive { continue; }
+                        if !matches!(entities[j].kind, EntityKind::Mob { .. }) { continue; }
+                        let dx = entities[j].pos[0] - cpos[0];
+                        let dy = entities[j].pos[1] - cpos[1];
+                        let dz = entities[j].pos[2] - cpos[2];
+                        if dx * dx + dz * dz > (rad as f64) * (rad as f64) || dy < -0.75 || dy > 1.75 {
+                            continue;
+                        }
+                        let tid = entities[j].id;
+                        let ready = entity_meta
+                            .get(&cid)
+                            .and_then(|m| m.cloud_victims.get(&tid).copied())
+                            .map(|next_gt| gt >= next_gt)
+                            .unwrap_or(true);
+                        if !ready { continue; }
+                        let mut applied = false;
+                        if let EntityKind::Mob { mob_type: mk, health: ref mut mh, max_health: mmh, hurt_cooldown: ref mut mhc, .. } = &mut entities[j].kind {
+                            if is_db {
+                                let dmg = if *mk == MobKind::Witch { 6.0 * 0.15 } else { 6.0 };
+                                apply_damage_with_status(dmg, mh, tid, false, entity_meta);
+                                *mhc = 10;
+                                external_damaged_mobs.push(tid);
+                                applied = true;
+                            } else if eff.contains("harming") {
+                                if mk.is_undead_mob() {
+                                    *mh = (*mh + 3.0).min(*mmh);
+                                } else {
+                                    let dmg = if *mk == MobKind::Witch { 3.0 * 0.15 } else { 3.0 };
+                                    apply_damage_with_status(dmg, mh, tid, false, entity_meta);
+                                    *mhc = 10;
+                                    external_damaged_mobs.push(tid);
+                                }
+                                applied = true;
+                            } else if eff.contains("healing") {
+                                if mk.is_undead_mob() {
+                                    apply_damage_with_status(3.0, mh, tid, false, entity_meta);
+                                    *mhc = 10;
+                                    external_damaged_mobs.push(tid);
+                                } else {
+                                    *mh = (*mh + 2.0).min(*mmh);
+                                }
+                                applied = true;
+                            } else if eff.contains("poison") {
+                                if !is_poison_immune(*mk) {
+                                    entity_meta.entry(tid).or_default().poison_ticks = 225; // 1/4 of 900 GT!
+                                    *meta_flags |= EM_HAS_STATUS;
+                                    applied = true;
+                                }
+                            } else if eff.contains("slowness") {
+                                entity_meta.entry(tid).or_default().slowness_ticks = 450; // 1/4 of 1800 GT!
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("weakness") {
+                                entity_meta.entry(tid).or_default().weakness_ticks = 450;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("regeneration") {
+                                if !mk.is_undead_mob() {
+                                    entity_meta.entry(tid).or_default().regeneration_ticks = 225;
+                                    *meta_flags |= EM_HAS_STATUS;
+                                    applied = true;
+                                }
+                            } else if eff.contains("swiftness") {
+                                entity_meta.entry(tid).or_default().swiftness_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("strength") {
+                                entity_meta.entry(tid).or_default().strength_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("resistance") {
+                                entity_meta.entry(tid).or_default().resistance_ticks = 450;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("fire_resistance") {
+                                entity_meta.entry(tid).or_default().fire_resistance_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("water_breathing") {
+                                entity_meta.entry(tid).or_default().water_breathing_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("wither") {
+                                entity_meta.entry(tid).or_default().wither_ticks = 200;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("oozing") && rules.has_trial_spawner && *mk != MobKind::Slime {
+                                entity_meta.entry(tid).or_default().oozing_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("weaving") && rules.has_trial_spawner {
+                                entity_meta.entry(tid).or_default().weaving_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("wind_charged") && rules.has_trial_spawner {
+                                entity_meta.entry(tid).or_default().wind_charged_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            } else if eff.contains("infested") && rules.has_trial_spawner && *mk != MobKind::Silverfish {
+                                entity_meta.entry(tid).or_default().infested_ticks = 900;
+                                *meta_flags |= EM_HAS_STATUS;
+                                applied = true;
+                            }
+                        }
+                        if applied {
+                            entity_meta.entry(cid).or_default().cloud_victims.insert(tid, gt + (reap as u64));
+                            rad += rou;
+                            hit_any = true;
+                            if rad < 0.5 {
+                                entities[i].alive = false;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = hit_any;
+                }
+                if entities[i].alive {
+                    if let EntityKind::AreaEffectCloud { ref mut radius, .. } = entities[i].kind {
+                        *radius = rad;
+                    }
+                }
+            }
+            EntityDispatch::EvokerFangs => {
+                // Wave 19 Gap #3: EvokerFangs warmup -> 22-GT snap (`6.0 HP` armor-piercing magic at `life == 14`, ignores Illagers & owner)!
+                entities[i].vel = [0.0, 0.0, 0.0];
+                let fpos = entities[i].pos;
+                let (mut wu, mut lf, owner_id) = match entities[i].kind {
+                    EntityKind::EvokerFangs { warmup, life, owner_id } => (warmup, life, owner_id),
+                    _ => continue,
+                };
+                if wu > 0 {
+                    wu -= 1;
+                } else {
+                    if lf == 14 {
+                        for j in 0..orig_len {
+                            if j == i || !entities[j].alive || entities[j].id == owner_id { continue; }
+                            let tid = entities[j].id;
+                            let epos = entities[j].pos;
+                            if let EntityKind::Mob { mob_type: mk, health: ref mut mh, hurt_cooldown: ref mut mhc, .. } = &mut entities[j].kind {
+                                if matches!(mk, MobKind::Evoker | MobKind::Vindicator | MobKind::Pillager | MobKind::Ravager | MobKind::Vex) {
+                                    continue;
+                                }
+                                let dx = (epos[0] - fpos[0]).abs();
+                                let dy = epos[1] - fpos[1];
+                                let dz = (epos[2] - fpos[2]).abs();
+                                if dx <= 0.8 && dz <= 0.8 && dy >= -0.4 && dy <= 1.6 {
+                                    // 6.0 HP armor-piercing magic (bypasses armor, honors Resistance/Absorption/Witch 85% magic resist)
+                                    let dmg = if *mk == MobKind::Witch { 6.0 * 0.15 } else { 6.0 };
+                                    apply_damage_with_status(dmg, mh, tid, false, entity_meta);
+                                    *mhc = 10;
+                                    external_damaged_mobs.push(tid);
+                                }
+                            }
+                        }
+                    }
+                    if lf <= 1 {
+                        entities[i].alive = false;
+                        continue;
+                    }
+                    lf -= 1;
+                }
+                if let EntityKind::EvokerFangs { ref mut warmup, ref mut life, .. } = entities[i].kind {
+                    *warmup = wu;
+                    *life = lf;
                 }
             }
         }
@@ -12053,6 +13445,29 @@ pub fn update_entity_sensors_cached(
     sensor_hold_until: &mut FastMap<Pos, u64>,
     enforce_min_hold: bool,
     sensor_positions: &[Pos],
+    dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Vec<Pos> {
+    update_entity_sensors_cached_meta(
+        gt,
+        blocks,
+        entities,
+        None,
+        sensor_hold_until,
+        enforce_min_hold,
+        sensor_positions,
+        dirty_orig,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_entity_sensors_cached_meta(
+    gt: u64,
+    blocks: &mut BTreeMap<Pos, Block>,
+    entities: &[Entity],
+    entity_meta: Option<&FastMap<u32, EntityMeta>>,
+    sensor_hold_until: &mut FastMap<Pos, u64>,
+    enforce_min_hold: bool,
+    sensor_positions: &[Pos],
     mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
 ) -> Vec<Pos> {
     let mut changed = Vec::new();
@@ -12061,9 +13476,18 @@ pub fn update_entity_sensors_cached(
     }
 
     #[inline]
-    fn entity_overlaps_inset(e: &Entity, bp: Pos, inset_xz: f64, max_h: f64) -> bool {
-        let hw = e.half_width();
-        let h = e.height();
+    fn entity_overlaps_inset(
+        e: &Entity,
+        meta: Option<&EntityMeta>,
+        bp: Pos,
+        inset_xz: f64,
+        max_h: f64,
+    ) -> bool {
+        if matches!(e.kind, EntityKind::AreaEffectCloud { .. } | EntityKind::EvokerFangs { .. }) {
+            return false;
+        }
+        let hw = e.half_width_with_meta(meta);
+        let h = e.height_with_meta(meta);
         let bx0 = bp.x as f64 + inset_xz;
         let bx1 = bp.x as f64 + 1.0 - inset_xz;
         let by0 = bp.y as f64;
@@ -12099,7 +13523,8 @@ pub fn update_entity_sensors_cached(
                 };
                 let mut count = 0usize;
                 for e in entities {
-                    if !e.alive || !entity_overlaps_inset(e, spos, 0.125, 0.25) {
+                    let em = entity_meta.and_then(|m| m.get(&e.id));
+                    if !e.alive || !entity_overlaps_inset(e, em, spos, 0.125, 0.25) {
                         continue;
                     }
                     let matches_plate = match kind {
@@ -12147,7 +13572,10 @@ pub fn update_entity_sensors_cached(
                 }
             }
             Some((1, _, _, triggered)) => {
-                let hit = entities.iter().any(|e| e.alive && entity_overlaps_inset(e, spos, 0.0, 0.5));
+                let hit = entities.iter().any(|e| {
+                    let em = entity_meta.and_then(|m| m.get(&e.id));
+                    e.alive && entity_overlaps_inset(e, em, spos, 0.0, 0.5)
+                });
                 if hit != triggered {
                     note_dirty_opt(&mut dirty_orig, blocks, spos);
                     if let Some(Block::Tripwire { triggered: t }) = blocks.get_mut(&spos) {
@@ -12159,7 +13587,10 @@ pub fn update_entity_sensors_cached(
             Some((2, _, _, powered)) => {
                 let hit = entities
                     .iter()
-                    .any(|e| e.alive && matches!(e.kind, EntityKind::Minecart { .. }) && entity_overlaps_inset(e, spos, 0.2, 0.5));
+                    .any(|e| {
+                        let em = entity_meta.and_then(|m| m.get(&e.id));
+                        e.alive && matches!(e.kind, EntityKind::Minecart { .. }) && entity_overlaps_inset(e, em, spos, 0.2, 0.5)
+                    });
                 if hit && enforce_min_hold {
                     sensor_hold_until.insert(spos, gt + 20);
                 }

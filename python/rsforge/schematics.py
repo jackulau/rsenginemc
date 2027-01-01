@@ -538,7 +538,10 @@ def from_minecraft_blockstate(name: str, props: Optional[Dict[str, str]] = None)
         if keep:
             blk["props"] = keep
     elif short == "lectern":
-        blk = {"type": "container", "kind": "lectern", "signal": 1 if _bool_prop(props, "has_book", False) else 0}
+        has_bk = _bool_prop(props, "has_book", False)
+        blk = {"type": "container", "kind": "lectern", "signal": 1 if has_bk else 0}
+        if has_bk:
+            blk["has_book"] = True
         keep = _pick_props(props, ("facing", "has_book", "powered"))
         if keep:
             blk["props"] = keep
@@ -546,6 +549,22 @@ def from_minecraft_blockstate(name: str, props: Optional[Dict[str, str]] = None)
         blk = {"type": "container", "kind": "composter", "signal": _int_prop(props, "level", 0)}
     elif short == "lava_cauldron":
         blk = {"type": "container", "kind": "cauldron", "_mc_id": "lava_cauldron", "signal": 3}
+    elif short == "potion_cauldron":
+        lvl = max(1, min(3, _int_prop(props, "level", 1)))
+        pot_val = _strip_ns(str(props.get("potion") or "")).lower()
+        pc_props: Dict[str, str] = {"level": str(lvl)}
+        if pot_val:
+            pc_props["potion"] = pot_val
+        blk = {
+            "type": "container",
+            "kind": "cauldron",
+            "_mc_id": "potion_cauldron",
+            "signal": lvl,
+            "level": lvl,
+            "props": pc_props,
+        }
+        if pot_val:
+            blk["potion"] = pot_val
     elif short == "powder_snow_cauldron":
         lvl = max(1, min(3, _int_prop(props, "level", 1)))
         blk = {
@@ -776,6 +795,7 @@ _KNOWN_MOB_IDS = {
     "wither", "ender_dragon", "ravager", "vex", "piglin_brute", "elder_guardian",
     "zombie_villager", "fox", "turtle", "axolotl", "strider", "wolf", "armadillo",
     "dolphin", "sniffer", "squid", "glow_squid",
+    "goat", "ocelot", "pufferfish",
 }
 
 _WAVE18_EFFECT_TICK_FIELDS: Tuple[Tuple[str, str, str], ...] = (
@@ -783,6 +803,9 @@ _WAVE18_EFFECT_TICK_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("dolphins_grace", "dolphins_grace_ticks", "DolphinsGraceTicks"),
     ("fire_resistance", "fire_resistance_ticks", "FireResistanceTicks"),
     ("water_breathing", "water_breathing_ticks", "WaterBreathingTicks"),
+    ("regeneration", "regeneration_ticks", "RegenerationTicks"),
+    ("strength", "strength_ticks", "StrengthTicks"),
+    ("resistance", "resistance_ticks", "ResistanceTicks"),
 )
 
 _HELMET_MAX_DURABILITY: Dict[str, int] = {
@@ -1024,6 +1047,11 @@ _LEGACY_ENTITY_ID_MAP: Dict[str, str] = {
     "glow_frame": "glow_item_frame",
     "villager_v2": "villager",
     "zombie_villager_v2": "zombie_villager",
+    "ozelot": "ocelot",
+    "areaeffectcloud": "area_effect_cloud",
+    "evocation_fangs": "evoker_fangs",
+    "evocationfangs": "evoker_fangs",
+    "dragonfireball": "dragon_fireball",
 }
 
 _DYE_COLORS_16: Tuple[str, ...] = (
@@ -1475,6 +1503,74 @@ def _parse_entity_nbt(
             ent["on_fire"] = True
         if rot is not None:
             ent["rotation"] = rot
+    elif short == "dragon_fireball":
+        ent = {"type": "dragon_fireball", "pos": pos, "vel": vel}
+        if ("Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0) or bool(ent_nbt.get("on_fire")):
+            ent["on_fire"] = True
+        if rot is not None:
+            ent["rotation"] = rot
+    elif short == "area_effect_cloud":
+        ent = {"type": "area_effect_cloud", "pos": pos, "vel": vel}
+        for nbt_k, ent_k in (
+            ("Radius", "radius"),
+            ("RadiusPerTick", "radius_per_tick"),
+            ("RadiusOnUse", "radius_on_use"),
+        ):
+            if nbt_k in ent_nbt:
+                ent[ent_k] = float(ent_nbt[nbt_k])
+            elif ent_k in ent_nbt:
+                ent[ent_k] = float(ent_nbt[ent_k])
+        for nbt_k, ent_k in (
+            ("Duration", "duration"),
+            ("WaitTime", "wait_time"),
+            ("ReapplicationDelay", "reapplication_delay"),
+        ):
+            if nbt_k in ent_nbt:
+                ent[ent_k] = int(ent_nbt[nbt_k])
+            elif ent_k in ent_nbt:
+                ent[ent_k] = int(ent_nbt[ent_k])
+        pc_aec = ent_nbt.get("potion_contents")
+        eff_aec: Optional[str] = None
+        if isinstance(pc_aec, dict):
+            if pc_aec.get("potion") is not None:
+                eff_aec = _strip_ns(str(pc_aec["potion"])).lower()
+            elif isinstance(pc_aec.get("custom_effects"), list) and pc_aec["custom_effects"]:
+                fe = pc_aec["custom_effects"][0]
+                if isinstance(fe, dict) and (fe.get("id") or fe.get("effect")):
+                    eff_aec = _strip_ns(str(fe.get("id") or fe.get("effect"))).lower()
+        if eff_aec is None:
+            for pk in ("Potion", "potion", "effect"):
+                if ent_nbt.get(pk) is not None and str(ent_nbt[pk]).strip():
+                    eff_aec = _strip_ns(str(ent_nbt[pk])).lower()
+                    break
+        if eff_aec:
+            ent["effect"] = eff_aec
+        part_raw = ent_nbt.get("Particle") if "Particle" in ent_nbt else ent_nbt.get("particle")
+        part_type = ""
+        if isinstance(part_raw, dict):
+            part_type = _strip_ns(str(part_raw.get("type") or "")).lower()
+        elif isinstance(part_raw, str):
+            part_type = _strip_ns(part_raw).lower()
+        if ent_nbt.get("IsDragonBreath") or ent_nbt.get("is_dragon_breath") or part_type == "dragon_breath":
+            ent["is_dragon_breath"] = True
+        if rot is not None:
+            ent["rotation"] = rot
+    elif short == "evoker_fangs":
+        ent = {"type": "evoker_fangs", "pos": pos, "vel": vel}
+        if "Warmup" in ent_nbt:
+            ent["warmup"] = int(ent_nbt["Warmup"])
+        elif "warmup" in ent_nbt:
+            ent["warmup"] = int(ent_nbt["warmup"])
+        if "Life" in ent_nbt:
+            ent["life"] = int(ent_nbt["Life"])
+        elif "life" in ent_nbt:
+            ent["life"] = int(ent_nbt["life"])
+        if "OwnerId" in ent_nbt:
+            ent["owner_id"] = int(ent_nbt["OwnerId"])
+        elif "owner_id" in ent_nbt:
+            ent["owner_id"] = int(ent_nbt["owner_id"])
+        if rot is not None:
+            ent["rotation"] = rot
     elif short == "shulker_bullet":
         ent = {"type": "shulker_bullet", "pos": pos, "vel": vel}
         if "Steps" in ent_nbt:
@@ -1730,6 +1826,11 @@ def _parse_entity_nbt(
                 raw_tk = ent_nbt.get(nbt_tag_name) if nbt_tag_name in ent_nbt else ent_nbt.get(field_name)
                 if raw_tk is not None and int(raw_tk) > 0:
                     ent[field_name] = int(raw_tk)
+        # Wave 19 absorption_hp (`AbsorptionAmount`)
+        if "AbsorptionAmount" in ent_nbt and float(ent_nbt["AbsorptionAmount"]) > 0.0:
+            ent["absorption_hp"] = float(ent_nbt["AbsorptionAmount"])
+        elif "absorption_hp" in ent_nbt and float(ent_nbt["absorption_hp"]) > 0.0:
+            ent["absorption_hp"] = float(ent_nbt["absorption_hp"])
         # Wave 18 air_lost (drowning / aquatic air supply loss)
         if "AirLost" in ent_nbt and int(ent_nbt["AirLost"]) > 0:
             ent["air_lost"] = int(ent_nbt["AirLost"])
@@ -1754,6 +1855,47 @@ def _parse_entity_nbt(
                 ent["fuse"] = int(ent_nbt["Fuse"])
             if "ExplosionRadius" in ent_nbt:
                 ent["explosion_radius"] = int(ent_nbt["ExplosionRadius"])
+            for sw_k in ("CreeperSwell", "creeper_swell", "Swell"):
+                if sw_k in ent_nbt and int(ent_nbt[sw_k]) > 0:
+                    ent["creeper_swell"] = int(ent_nbt[sw_k])
+                    break
+            if ent_nbt.get("ignited") or ent_nbt.get("creeper_ignited"):
+                ent["creeper_ignited"] = True
+        elif short == "goat":
+            has_left = True
+            has_right = True
+            if "HasLeftHorn" in ent_nbt:
+                has_left = bool(ent_nbt["HasLeftHorn"])
+            elif ent_nbt.get("goat_left_horn_lost"):
+                has_left = False
+            if "HasRightHorn" in ent_nbt:
+                has_right = bool(ent_nbt["HasRightHorn"])
+            elif ent_nbt.get("goat_right_horn_lost"):
+                has_right = False
+            ent["has_left_horn"] = has_left
+            ent["has_right_horn"] = has_right
+            if not has_left:
+                ent["goat_left_horn_lost"] = True
+            if not has_right:
+                ent["goat_right_horn_lost"] = True
+            if ent_nbt.get("IsScreamingGoat") or ent_nbt.get("is_screaming_goat") or ent_nbt.get("goat_screaming"):
+                ent["is_screaming_goat"] = True
+                ent["goat_screaming"] = True
+        elif short == "ocelot":
+            if ent_nbt.get("Trusting") or ent_nbt.get("trusting"):
+                ent["trusting"] = True
+        elif short == "pufferfish":
+            for pf_k in ("PuffState", "puff_state", "puffer_state"):
+                if pf_k in ent_nbt:
+                    ps_v = max(0, min(2, int(ent_nbt[pf_k])))
+                    ent["puff_state"] = ps_v
+                    ent["puffer_state"] = ps_v
+                    break
+        elif short == "vex":
+            for vl_k in ("LifeTicks", "vex_life_ticks"):
+                if vl_k in ent_nbt and int(ent_nbt[vl_k]) >= 0:
+                    ent["vex_life_ticks"] = int(ent_nbt[vl_k])
+                    break
         elif short == "sheep":
             if "Color" in ent_nbt:
                 ent["color"] = max(0, min(15, int(ent_nbt["Color"])))
@@ -2308,6 +2450,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                     )
         if ae_items_j:
             comp["active_effects"] = nbt_list(TAG_COMPOUND, ae_items_j)
+        if ent.get("absorption_hp") is not None and float(ent["absorption_hp"]) > 0.0:
+            comp["AbsorptionAmount"] = nbt_float(float(ent["absorption_hp"]))
         if ent.get("air_lost") is not None and int(ent["air_lost"]) > 0:
             al_i = int(ent["air_lost"])
             comp["Air"] = nbt_short(max(-20, 300 - al_i))
@@ -2324,6 +2468,39 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                 comp["Fuse"] = nbt_short(int(ent["fuse"]))
             if ent.get("explosion_radius") is not None:
                 comp["ExplosionRadius"] = nbt_byte(int(ent["explosion_radius"]))
+            if ent.get("creeper_swell") is not None and int(ent["creeper_swell"]) > 0:
+                sw_i = int(ent["creeper_swell"])
+                comp["CreeperSwell"] = nbt_int(sw_i)
+                comp["Swell"] = nbt_byte(max(0, min(127, sw_i)))
+            if ent.get("creeper_ignited"):
+                comp["ignited"] = nbt_byte(1)
+        elif mob_name == "goat":
+            if "has_left_horn" in ent:
+                has_l = bool(ent["has_left_horn"])
+            elif "goat_left_horn_lost" in ent:
+                has_l = not bool(ent["goat_left_horn_lost"])
+            else:
+                has_l = True
+            if "has_right_horn" in ent:
+                has_r = bool(ent["has_right_horn"])
+            elif "goat_right_horn_lost" in ent:
+                has_r = not bool(ent["goat_right_horn_lost"])
+            else:
+                has_r = True
+            comp["HasLeftHorn"] = nbt_byte(1 if has_l else 0)
+            comp["HasRightHorn"] = nbt_byte(1 if has_r else 0)
+            if ent.get("is_screaming_goat") or ent.get("goat_screaming"):
+                comp["IsScreamingGoat"] = nbt_byte(1)
+        elif mob_name == "ocelot":
+            if ent.get("trusting"):
+                comp["Trusting"] = nbt_byte(1)
+        elif mob_name == "pufferfish":
+            ps_raw = ent.get("puff_state") if ent.get("puff_state") is not None else ent.get("puffer_state")
+            if ps_raw is not None:
+                comp["PuffState"] = nbt_int(max(0, min(2, int(ps_raw))))
+        elif mob_name == "vex":
+            if ent.get("vex_life_ticks") is not None:
+                comp["LifeTicks"] = nbt_int(max(0, int(ent["vex_life_ticks"])))
         elif mob_name == "sheep":
             if ent.get("color") is not None:
                 raw_col = ent["color"]
@@ -2453,6 +2630,41 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
         elif mob_name == "zombified_piglin":
             if ent.get("zombified_piglin_anger") is not None and int(ent["zombified_piglin_anger"]) > 0:
                 comp["AngerTime"] = nbt_int(int(ent["zombified_piglin_anger"]))
+    elif etype == "dragon_fireball":
+        if ent.get("on_fire"):
+            fire_raw_df = ent.get("on_fire")
+            comp["Fire"] = nbt_short(100 if fire_raw_df is True else max(1, int(fire_raw_df)))
+    elif etype == "area_effect_cloud":
+        if ent.get("radius") is not None:
+            comp["Radius"] = nbt_float(float(ent["radius"]))
+        if ent.get("radius_per_tick") is not None:
+            comp["RadiusPerTick"] = nbt_float(float(ent["radius_per_tick"]))
+        if ent.get("radius_on_use") is not None:
+            comp["RadiusOnUse"] = nbt_float(float(ent["radius_on_use"]))
+        if ent.get("duration") is not None:
+            comp["Duration"] = nbt_int(int(ent["duration"]))
+        if ent.get("wait_time") is not None:
+            comp["WaitTime"] = nbt_int(int(ent["wait_time"]))
+        if ent.get("reapplication_delay") is not None:
+            comp["ReapplicationDelay"] = nbt_int(int(ent["reapplication_delay"]))
+        eff_raw = ent.get("effect") or ent.get("potion")
+        if eff_raw is None and isinstance(ent.get("potion_contents"), dict):
+            eff_raw = ent["potion_contents"].get("potion")
+        if eff_raw is not None and str(eff_raw).strip():
+            eff_s = _strip_ns(str(eff_raw)).lower()
+            eff_mc = f"minecraft:{eff_s}"
+            comp["potion_contents"] = {"potion": nbt_str(eff_mc)}
+            comp["Potion"] = nbt_str(eff_mc)
+        if ent.get("is_dragon_breath"):
+            comp["IsDragonBreath"] = nbt_byte(1)
+            comp["Particle"] = {"type": nbt_str("minecraft:dragon_breath")}
+    elif etype == "evoker_fangs":
+        if ent.get("warmup") is not None:
+            comp["Warmup"] = nbt_int(int(ent["warmup"]))
+        if ent.get("life") is not None:
+            comp["Life"] = nbt_int(int(ent["life"]))
+        if ent.get("owner_id") is not None:
+            comp["OwnerId"] = nbt_int(int(ent["owner_id"]))
     elif etype == "shulker_bullet":
         if ent.get("steps") is not None:
             comp["Steps"] = nbt_int(int(ent["steps"]))
@@ -2891,6 +3103,15 @@ def _build_spawner_tile_entity_nbt(blk: Dict[str, Any], rx: int, ry: int, rz: in
     return te
 
 
+def _is_cauldron_block(blk: Dict[str, Any]) -> bool:
+    t = str(blk.get("type") or "").strip().lower()
+    if t in ("cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron", "potion_cauldron"):
+        return True
+    if t == "container" and str(blk.get("kind") or "").strip().lower() == "cauldron":
+        return True
+    return False
+
+
 def _bookshelf_occupied_set(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] = None) -> set:
     """Return occupied slot indices (0..5) for a chiseled_bookshelf from inventory, `occupied_slots`, or blockstate props."""
     if isinstance(inv, dict) and inv.get("slots") is not None:
@@ -2899,14 +3120,19 @@ def _bookshelf_occupied_set(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] =
             for i, st in enumerate(inv.get("slots") or [])
             if isinstance(st, dict) and int(st.get("count", 0)) > 0 and 0 <= int(st.get("slot", i)) < 6
         }
+    occ: set = set()
     raw_occ = blk.get("occupied_slots")
     if raw_occ is not None:
         if isinstance(raw_occ, int) and not isinstance(raw_occ, bool):
-            return {i for i in range(6) if (raw_occ >> i) & 1}
-        if isinstance(raw_occ, (list, tuple, set)):
-            return {int(i) for i in raw_occ if 0 <= int(i) < 6}
+            occ |= {i for i in range(6) if (raw_occ >> i) & 1}
+        elif isinstance(raw_occ, (list, tuple, set)):
+            occ |= {int(i) for i in raw_occ if 0 <= int(i) < 6}
     props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
-    return {i for i in range(6) if str(props.get(f"slot_{i}_occupied", "")).lower() == "true"}
+    for i in range(6):
+        sk = f"slot_{i}_occupied"
+        if blk.get(sk) is True or str(blk.get(sk, "")).lower() == "true" or str(props.get(sk, "")).lower() == "true":
+            occ.add(i)
+    return occ
 
 
 def _synthesize_bookshelf_inventory(blk: Dict[str, Any], inv: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
@@ -2929,7 +3155,8 @@ def _synthesize_bookshelf_inventory(blk: Dict[str, Any], inv: Optional[Dict[str,
             occ |= {int(i) for i in raw_occ if 0 <= int(i) < 6}
     props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
     for i in range(6):
-        if str(props.get(f"slot_{i}_occupied", "")).lower() == "true":
+        sk = f"slot_{i}_occupied"
+        if blk.get(sk) is True or str(blk.get(sk, "")).lower() == "true" or str(props.get(sk, "")).lower() == "true":
             occ.add(i)
     if not occ:
         return inv
@@ -2946,9 +3173,11 @@ def _synthesize_bookshelf_inventory(blk: Dict[str, Any], inv: Optional[Dict[str,
 def _lectern_has_book(blk: Dict[str, Any]) -> bool:
     if not _is_lectern_block(blk):
         return False
+    if blk.get("has_book") is True:
+        return True
     if int(blk.get("signal", 0)) > 0:
         return True
-    if blk.get("pages") is not None or blk.get("page") is not None:
+    if blk.get("total_pages") is not None or blk.get("pages") is not None or blk.get("page") is not None:
         return True
     props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
     return str(props.get("has_book", "")).lower() == "true"
@@ -2956,7 +3185,7 @@ def _lectern_has_book(blk: Dict[str, Any]) -> bool:
 
 def _resolve_lectern_page_and_total(blk: Dict[str, Any]) -> Tuple[int, int]:
     """Resolve exact `(page_index, total_pages)` for a Lectern, preserving custom page counts or falling back to 15 pages."""
-    raw_pages = blk.get("pages")
+    raw_pages = blk.get("total_pages") if blk.get("total_pages") is not None else blk.get("pages")
     raw_page = blk.get("page")
     sig = max(1, min(15, int(blk.get("signal", 1) or 1)))
     if raw_pages is not None:
@@ -2990,7 +3219,8 @@ def _sync_blockstate_for_export(blk: Dict[str, Any], inv: Optional[Dict[str, Any
     if _is_chiseled_bookshelf_block(blk):
         has_inv = isinstance(inv, dict) and inv.get("slots") is not None
         has_occ_mask = blk.get("occupied_slots") is not None
-        if has_inv or has_occ_mask:
+        has_top_slots = any(f"slot_{i}_occupied" in blk for i in range(6))
+        if has_inv or has_occ_mask or has_top_slots:
             nb = dict(blk)
             props = dict(blk.get("props") or {}) if isinstance(blk.get("props"), dict) else {}
             occ = _bookshelf_occupied_set(blk, inv if has_inv else None)
@@ -3525,6 +3755,28 @@ def _collect_block_entities_nbt(
                 collected.append((rel, _build_spawner_tile_entity_nbt(blk, rx, ry, rz)))
             continue
 
+        # 5g. Potion Cauldron metadata (Bedrock/Wave 19 lossless Potion + FillLevel)
+        if _is_cauldron_block(blk):
+            props_pc = blk.get("props") if isinstance(blk.get("props"), dict) else {}
+            pot_val = blk.get("potion") or props_pc.get("potion")
+            if pot_val is not None and str(pot_val).strip():
+                pot_short = _strip_ns(str(pot_val)).lower()
+                lvl_pc = max(1, min(3, int(blk.get("level", blk.get("signal", props_pc.get("level", 1))) or 1)))
+                collected.append(
+                    (
+                        rel,
+                        {
+                            "id": nbt_str("minecraft:cauldron"),
+                            "x": nbt_int(rx),
+                            "y": nbt_int(ry),
+                            "z": nbt_int(rz),
+                            "Potion": nbt_str(f"minecraft:{pot_short}"),
+                            "FillLevel": nbt_int(lvl_pc),
+                        },
+                    )
+                )
+            continue
+
         # 6. Brewing Stand (Items / BrewTime / Fuel)
         if _is_brewing_stand_block(blk):
             props = blk.get("props") if isinstance(blk.get("props"), dict) else {}
@@ -3635,9 +3887,11 @@ def _extract_inventory_from_nbt(te: Dict[str, Any], blk: Dict[str, Any]) -> Opti
                 if not book_author and btag.get("author") is not None:
                     book_author = str(btag.get("author"))
             blk["page"] = page
+            blk["has_book"] = True
             if pages_list is not None:
                 total_pages = max(1, len(pages_list))
                 blk["pages"] = total_pages
+                blk["total_pages"] = total_pages
                 if total_pages > 1:
                     sig = int(math.floor((page / float(total_pages - 1)) * 14.0)) + 1
                     blk["signal"] = max(1, min(15, sig))
@@ -3653,6 +3907,25 @@ def _extract_inventory_from_nbt(te: Dict[str, Any], blk: Dict[str, Any]) -> Opti
             props_l["has_book"] = "true"
         else:
             blk["signal"] = 0
+            blk["has_book"] = False
+        return None
+
+    # 1b. Potion Cauldron BlockEntity metadata (Potion / FillLevel)
+    if _is_cauldron_block(blk):
+        pot_raw = te.get("Potion") if te.get("Potion") is not None else te.get("potion")
+        if pot_raw is not None and str(pot_raw).strip():
+            pot_s = _strip_ns(str(pot_raw)).lower()
+            blk["potion"] = pot_s
+            blk["_mc_id"] = "potion_cauldron"
+            lvl_raw = te.get("FillLevel") if "FillLevel" in te else te.get("level")
+            if lvl_raw is not None:
+                lvl_i = max(1, min(3, int(lvl_raw)))
+                blk["level"] = lvl_i
+                blk["signal"] = lvl_i
+            props_pc = blk.setdefault("props", {})
+            props_pc["potion"] = pot_s
+            if "level" in blk:
+                props_pc["level"] = str(blk["level"])
         return None
 
     # 2. Signs & Hanging Signs (1.20+ front_text/back_text AND legacy Text1..4)
@@ -4487,7 +4760,7 @@ def export_litematic(
             eff_regions = [{"name": str(k), **v} for k, v in regions.items() if isinstance(v, dict)]
     elif isinstance(regions, (list, tuple)) and len(regions) > 0:
         eff_regions = list(regions)
-    elif isinstance(circuit.get("regions"), list) and len(circuit["regions"]) > 1:
+    elif isinstance(circuit.get("regions"), list) and len(circuit["regions"]) >= 1:
         eff_regions = list(circuit["regions"])
 
     now_ms = int(time.time() * 1000)
@@ -4852,6 +5125,44 @@ def load_schem(path: str | Path) -> Dict[str, Any]:
                 {"fluid": fl_nm, "pos": [tx, ty, tz], "time": t_val, "priority": p_val, "sub_tick": st_val}
             )
 
+    # Parse Sponge v3 Biomes.{Palette,Data} (and v2 BiomePalette/BiomeData)
+    biomes_out: Optional[Dict[str, Any]] = None
+    raw_biomes_v3 = root.get("Biomes") if isinstance(root.get("Biomes"), dict) else None
+    if raw_biomes_v3 is not None and isinstance(raw_biomes_v3.get("Palette"), dict):
+        bpal_raw = raw_biomes_v3.get("Palette") or {}
+        bdata_raw = bytes(raw_biomes_v3.get("Data") or b"")
+        b_id_to_name = {int(pid): str(bn) for bn, pid in bpal_raw.items()}
+        ordered_bpal = [b_id_to_name.get(i, "minecraft:plains") for i in range(max(b_id_to_name.keys(), default=-1) + 1)]
+        b_ids = _decode_varints(bdata_raw, total) if bdata_raw else []
+        b_counts: Dict[str, int] = {}
+        for pid_b in b_ids:
+            bn = b_id_to_name.get(pid_b, "minecraft:plains")
+            b_counts[bn] = b_counts.get(bn, 0) + 1
+        biomes_out = {
+            "palette": ordered_bpal,
+            "data": b_ids,
+            "size": [width, height, length],
+            "unique": sorted(b_id_to_name.values()),
+            "counts": dict(sorted(b_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        }
+    elif isinstance(root.get("BiomePalette"), dict) and root.get("BiomeData") is not None:
+        bpal_raw = root.get("BiomePalette") or {}
+        bdata_raw = bytes(root.get("BiomeData") or b"")
+        b_id_to_name = {int(pid): str(bn) for bn, pid in bpal_raw.items()}
+        ordered_bpal = [b_id_to_name.get(i, "minecraft:plains") for i in range(max(b_id_to_name.keys(), default=-1) + 1)]
+        b_ids = _decode_varints(bdata_raw, width * length) if bdata_raw else []
+        b_counts = {}
+        for pid_b in b_ids:
+            bn = b_id_to_name.get(pid_b, "minecraft:plains")
+            b_counts[bn] = b_counts.get(bn, 0) + 1
+        biomes_out = {
+            "palette": ordered_bpal,
+            "data": b_ids,
+            "size": [width, 1, length],
+            "unique": sorted(b_id_to_name.values()),
+            "counts": dict(sorted(b_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        }
+
     meta = root.get("Metadata", {}) if isinstance(root.get("Metadata"), dict) else {}
     name = str(meta.get("Name") or p.stem)
     blocks = [blk for _, blk in sorted(block_map.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]))]
@@ -4869,6 +5180,8 @@ def load_schem(path: str | Path) -> Dict[str, Any]:
         out["pending_block_ticks"] = pending_block_ticks
     if pending_fluid_ticks:
         out["pending_fluid_ticks"] = pending_fluid_ticks
+    if biomes_out is not None:
+        out["biomes"] = biomes_out
     return out
 
 
@@ -6904,6 +7217,41 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
         if ent.get("on_fire"):
             fire_raw_fb = ent.get("on_fire")
             comp["Fire"] = nbt_short(100 if fire_raw_fb is True else max(1, int(fire_raw_fb)))
+    elif etype == "dragon_fireball":
+        if ent.get("on_fire"):
+            fire_raw_df = ent.get("on_fire")
+            comp["Fire"] = nbt_short(100 if fire_raw_df is True else max(1, int(fire_raw_df)))
+    elif etype == "area_effect_cloud":
+        if ent.get("radius") is not None:
+            comp["Radius"] = nbt_float(float(ent["radius"]))
+        if ent.get("radius_per_tick") is not None:
+            comp["RadiusPerTick"] = nbt_float(float(ent["radius_per_tick"]))
+        if ent.get("radius_on_use") is not None:
+            comp["RadiusOnUse"] = nbt_float(float(ent["radius_on_use"]))
+        if ent.get("duration") is not None:
+            comp["Duration"] = nbt_int(int(ent["duration"]))
+        if ent.get("wait_time") is not None:
+            comp["WaitTime"] = nbt_int(int(ent["wait_time"]))
+        if ent.get("reapplication_delay") is not None:
+            comp["ReapplicationDelay"] = nbt_int(int(ent["reapplication_delay"]))
+        eff_raw = ent.get("effect") or ent.get("potion")
+        if eff_raw is None and isinstance(ent.get("potion_contents"), dict):
+            eff_raw = ent["potion_contents"].get("potion")
+        if eff_raw is not None and str(eff_raw).strip():
+            eff_s = _strip_ns(str(eff_raw)).lower()
+            eff_mc = f"minecraft:{eff_s}"
+            comp["potion_contents"] = {"potion": nbt_str(eff_mc)}
+            comp["Potion"] = nbt_str(eff_mc)
+        if ent.get("is_dragon_breath"):
+            comp["IsDragonBreath"] = nbt_byte(1)
+            comp["Particle"] = {"type": nbt_str("minecraft:dragon_breath")}
+    elif etype == "evoker_fangs":
+        if ent.get("warmup") is not None:
+            comp["Warmup"] = nbt_int(int(ent["warmup"]))
+        if ent.get("life") is not None:
+            comp["Life"] = nbt_int(int(ent["life"]))
+        if ent.get("owner_id") is not None:
+            comp["OwnerId"] = nbt_int(int(ent["owner_id"]))
     elif etype == "shulker_bullet":
         if ent.get("steps") is not None:
             comp["Steps"] = nbt_int(int(ent["steps"]))
@@ -7085,6 +7433,8 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                     )
         if ae_items_b:
             comp["ActiveEffects"] = nbt_list(TAG_COMPOUND, ae_items_b)
+        if ent.get("absorption_hp") is not None and float(ent["absorption_hp"]) > 0.0:
+            comp["AbsorptionAmount"] = nbt_float(float(ent["absorption_hp"]))
         if ent.get("air_lost") is not None and int(ent["air_lost"]) > 0:
             al_i = int(ent["air_lost"])
             comp["Air"] = nbt_short(max(-20, 300 - al_i))
@@ -7102,6 +7452,29 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 comp["Fuse"] = nbt_short(int(ent["fuse"]))
             if ent.get("explosion_radius") is not None:
                 comp["ExplosionRadius"] = nbt_byte(int(ent["explosion_radius"]))
+            if ent.get("creeper_swell") is not None and int(ent["creeper_swell"]) > 0:
+                sw_i = int(ent["creeper_swell"])
+                comp["CreeperSwell"] = nbt_int(sw_i)
+                comp["Swell"] = nbt_byte(max(0, min(127, sw_i)))
+            if ent.get("creeper_ignited"):
+                comp["ignited"] = nbt_byte(1)
+        elif mob_name == "goat":
+            has_l = bool(ent["has_left_horn"]) if "has_left_horn" in ent else (not bool(ent.get("goat_left_horn_lost", False)))
+            has_r = bool(ent["has_right_horn"]) if "has_right_horn" in ent else (not bool(ent.get("goat_right_horn_lost", False)))
+            comp["HasLeftHorn"] = nbt_byte(1 if has_l else 0)
+            comp["HasRightHorn"] = nbt_byte(1 if has_r else 0)
+            if ent.get("is_screaming_goat") or ent.get("goat_screaming"):
+                comp["IsScreamingGoat"] = nbt_byte(1)
+        elif mob_name == "ocelot":
+            if ent.get("trusting"):
+                comp["Trusting"] = nbt_byte(1)
+        elif mob_name == "pufferfish":
+            ps_raw = ent.get("puff_state") if ent.get("puff_state") is not None else ent.get("puffer_state")
+            if ps_raw is not None:
+                comp["PuffState"] = nbt_int(max(0, min(2, int(ps_raw))))
+        elif mob_name == "vex":
+            if ent.get("vex_life_ticks") is not None:
+                comp["LifeTicks"] = nbt_int(max(0, int(ent["vex_life_ticks"])))
         elif mob_name == "sheep":
             if ent.get("color") is not None:
                 raw_col = ent["color"]
@@ -8501,6 +8874,683 @@ def extract_region_mca(
     return out
 
 
+def _parse_mca_filename_coords(mca_path: Path) -> Tuple[int, int]:
+    """Parse `(rx, rz)` region coordinates from an Anvil filename `r.<rx>.<rz>.mca`."""
+    parts = mca_path.stem.split(".")
+    if len(parts) == 3 and parts[0].lower() == "r":
+        try:
+            return int(parts[1]), int(parts[2])
+        except ValueError:
+            pass
+    return 0, 0
+
+
+def _pack_anvil_block_states(indices: List[int], palette_len: int) -> List[int]:
+    """Pack 4096 section blockstate palette indices into Java 1.16–1.21.4 unspanned 64-bit signed longs."""
+    bits = max(4, (max(1, palette_len) - 1).bit_length())
+    vals_per_long = 64 // bits
+    n_longs = (len(indices) + vals_per_long - 1) // vals_per_long
+    mask = (1 << bits) - 1
+    ulong_arr = [0] * n_longs
+    for b_idx, pid in enumerate(indices):
+        l_idx = b_idx // vals_per_long
+        bit_off = (b_idx % vals_per_long) * bits
+        ulong_arr[l_idx] |= (int(pid) & mask) << bit_off
+    return [v - (1 << 64) if v >= (1 << 63) else v for v in ulong_arr]
+
+
+def _unpack_anvil_section_states(sec: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[int]]:
+    """Unpack an existing Anvil section's `block_states.{palette,data}` into `(raw_palette, 4096_indices)`."""
+    bs_obj = sec.get("block_states") if isinstance(sec.get("block_states"), dict) else None
+    if bs_obj is not None:
+        raw_pal = list(bs_obj.get("palette") or [])
+        raw_data = list(bs_obj.get("data") or [])
+    else:
+        raw_pal = list(sec.get("Palette") or [])
+        raw_data = list(sec.get("BlockStates") or [])
+    if not raw_pal:
+        return [{"Name": "minecraft:air"}], [0] * 4096
+    if len(raw_pal) == 1 or not raw_data:
+        return raw_pal, [0] * 4096
+    bits = max(4, (len(raw_pal) - 1).bit_length())
+    vals_per_long = 64 // bits
+    mask = (1 << bits) - 1
+    expected_unspanned = (4096 + vals_per_long - 1) // vals_per_long
+    use_spanned = len(raw_data) < expected_unspanned
+    out_ids = [0] * 4096
+    for b_idx in range(4096):
+        if not use_spanned:
+            l_idx = b_idx // vals_per_long
+            bit_off = (b_idx % vals_per_long) * bits
+            if l_idx < len(raw_data):
+                out_ids[b_idx] = ((int(raw_data[l_idx]) & 0xFFFFFFFFFFFFFFFF) >> bit_off) & mask
+        else:
+            bit_pos = b_idx * bits
+            l_idx = bit_pos >> 6
+            bit_off = bit_pos & 63
+            if l_idx < len(raw_data):
+                lo = (int(raw_data[l_idx]) & 0xFFFFFFFFFFFFFFFF) >> bit_off
+                if bit_off + bits > 64 and l_idx + 1 < len(raw_data):
+                    hi = (int(raw_data[l_idx + 1]) & 0xFFFFFFFFFFFFFFFF) << (64 - bit_off)
+                    out_ids[b_idx] = (lo | hi) & mask
+                else:
+                    out_ids[b_idx] = lo & mask
+    return raw_pal, out_ids
+
+
+def _palette_entry_to_state_str(pe: Dict[str, Any]) -> str:
+    bname = str(pe.get("Name", "minecraft:air"))
+    bprops = pe.get("Properties")
+    if isinstance(bprops, dict) and bprops:
+        props_s = ",".join(f"{k}={v}" for k, v in sorted((str(k), str(v)) for k, v in bprops.items()))
+        return f"{bname}[{props_s}]"
+    return bname
+
+
+def _state_str_to_palette_nbt(state_str: str) -> Dict[str, Any]:
+    bname, bprops = parse_blockstate_string(state_str)
+    entry: Dict[str, Any] = {"Name": nbt_str(bname)}
+    if bprops:
+        entry["Properties"] = {k: nbt_str(v) for k, v in sorted(bprops.items())}
+    return entry
+
+
+def _read_all_mca_raw_chunks(mca_path: Path) -> Dict[Tuple[int, int], Tuple[bytes, int]]:
+    """Read all populated raw uncompressed chunk NBT bytes and timestamps from an `.mca` file."""
+    chunks: Dict[Tuple[int, int], Tuple[bytes, int]] = {}
+    if not mca_path.exists() or not mca_path.is_file():
+        return chunks
+    raw = mca_path.read_bytes()
+    if len(raw) < 8192:
+        return chunks
+    for slot in range(1024):
+        off_i = slot * 4
+        sector_offset = (raw[off_i] << 16) | (raw[off_i + 1] << 8) | raw[off_i + 2]
+        sector_count = raw[off_i + 3]
+        if sector_offset == 0 or sector_count == 0:
+            continue
+        byte_off = sector_offset * 4096
+        if byte_off + 5 > len(raw):
+            continue
+        payload_len = struct.unpack(">I", raw[byte_off : byte_off + 4])[0]
+        comp_type = raw[byte_off + 4]
+        if payload_len <= 1 or byte_off + 4 + payload_len > len(raw):
+            continue
+        compressed = raw[byte_off + 5 : byte_off + 4 + payload_len]
+        if comp_type == 1:
+            raw_nbt = gzip.decompress(compressed)
+        elif comp_type == 2:
+            raw_nbt = zlib.decompress(compressed)
+        elif comp_type == 3:
+            raw_nbt = compressed
+        else:
+            continue
+        ts = struct.unpack(">I", raw[4096 + off_i : 4096 + off_i + 4])[0]
+        chunks[(slot & 31, slot >> 5)] = (raw_nbt, ts)
+    return chunks
+
+
+def _write_mca_raw_chunks(mca_path: Path, chunks_by_local: Dict[Tuple[int, int], Tuple[bytes, int]]) -> Path:
+    """Write a valid 4 KiB-aligned Anvil `.mca` region file with zlib-compressed chunk payloads."""
+    loc_table = bytearray(4096)
+    ts_table = bytearray(4096)
+    body_parts: List[bytes] = []
+    cur_sector = 2  # Sectors 0 & 1 are location and timestamp headers
+
+    for (lx, lz) in sorted(chunks_by_local.keys(), key=lambda p: (p[1], p[0])):
+        raw_nbt, ts = chunks_by_local[(lx, lz)]
+        compressed = zlib.compress(raw_nbt)
+        chunk_frame = struct.pack(">IB", len(compressed) + 1, 2) + compressed
+        sector_count = (len(chunk_frame) + 4095) // 4096
+        if sector_count > 255:
+            raise ValueError(f"Chunk ({lx},{lz}) exceeds 255-sector Anvil limit ({sector_count} sectors)")
+        padded = chunk_frame + b"\x00" * (sector_count * 4096 - len(chunk_frame))
+        slot_off = 4 * ((lx & 31) + (lz & 31) * 32)
+        loc_table[slot_off] = (cur_sector >> 16) & 0xFF
+        loc_table[slot_off + 1] = (cur_sector >> 8) & 0xFF
+        loc_table[slot_off + 2] = cur_sector & 0xFF
+        loc_table[slot_off + 3] = sector_count & 0xFF
+        struct.pack_into(">I", ts_table, slot_off, int(ts) & 0xFFFFFFFF)
+        body_parts.append(padded)
+        cur_sector += sector_count
+
+    mca_path.parent.mkdir(parents=True, exist_ok=True)
+    mca_path.write_bytes(bytes(loc_table) + bytes(ts_table) + b"".join(body_parts))
+    return mca_path
+
+
+def _py_nbt_dict_to_typed(obj: Any) -> Any:
+    """Recursively wrap decoded Python NBT structures (from `read_nbt_bytes`) into typed `NbtTag` values."""
+    if isinstance(obj, NbtTag):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _py_nbt_dict_to_typed(v) for k, v in obj.items()}
+    return _py_to_nbt_value(obj)
+
+
+def _build_anvil_chunk_nbt(
+    cx: int,
+    cz: int,
+    chunk_blocks: Dict[Tuple[int, int, int], Dict[str, Any]],
+    chunk_invs: Dict[Tuple[int, int, int], Dict[str, Any]],
+    chunk_wl: set,
+    chunk_entities: List[Dict[str, Any]],
+    origin: Tuple[int, int, int],
+    data_version: int = 4189,
+    existing_chunk: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], int]:
+    """Build a valid Java 1.21.4 Anvil chunk compound NBT, optionally merging onto `existing_chunk`."""
+    ox, oy, oz = origin
+    chunk_wx0 = cx * 16
+    chunk_wz0 = cz * 16
+
+    # Group incoming circuit blocks by section Y (`wy >> 4`)
+    new_by_sy: Dict[int, Dict[Tuple[int, int, int], Dict[str, Any]]] = {}
+    for (wx, wy, wz), blk in chunk_blocks.items():
+        new_by_sy.setdefault(wy >> 4, {})[(wx, wy, wz)] = blk
+
+    existing_secs_by_sy: Dict[int, Dict[str, Any]] = {}
+    if isinstance(existing_chunk, dict):
+        raw_secs = existing_chunk.get("sections")
+        if not isinstance(raw_secs, list) and isinstance(existing_chunk.get("Level"), dict):
+            raw_secs = existing_chunk["Level"].get("Sections")
+        for sec in raw_secs or []:
+            if isinstance(sec, dict) and "Y" in sec:
+                existing_secs_by_sy[int(sec["Y"])] = sec
+
+    all_sys = sorted(set(existing_secs_by_sy.keys()) | set(new_by_sy.keys()))
+    if not all_sys:
+        all_sys = [oy >> 4]
+
+    sections_nbt: List[Dict[str, Any]] = []
+    for sy in all_sys:
+        sec_wy0 = sy * 16
+        incoming = new_by_sy.get(sy)
+        ex_sec = existing_secs_by_sy.get(sy)
+
+        if incoming is None and ex_sec is not None:
+            # Preserve untouched existing section verbatim
+            raw_pal_e, ids_e = _unpack_anvil_section_states(ex_sec)
+            pal_nbt_e = [_state_str_to_palette_nbt(_palette_entry_to_state_str(pe)) for pe in raw_pal_e]
+            bs_nbt_e: Dict[str, Any] = {"palette": nbt_list(TAG_COMPOUND, pal_nbt_e)}
+            if len(pal_nbt_e) > 1:
+                bs_nbt_e["data"] = nbt_long_array(_pack_anvil_block_states(ids_e, len(pal_nbt_e)))
+            sec_out_e: Dict[str, Any] = {
+                "Y": nbt_byte(sy),
+                "block_states": bs_nbt_e,
+                "biomes": (
+                    _py_nbt_dict_to_typed(ex_sec["biomes"])
+                    if isinstance(ex_sec.get("biomes"), dict)
+                    else {"palette": nbt_list(TAG_STRING, [nbt_str("minecraft:plains")])}
+                ),
+            }
+            sections_nbt.append(sec_out_e)
+            continue
+
+        # Start from existing section state strings if merging, else all air
+        if ex_sec is not None:
+            raw_pal_e, ids_e = _unpack_anvil_section_states(ex_sec)
+            pal_strs_e = [_palette_entry_to_state_str(pe) for pe in raw_pal_e]
+            voxel_states = [
+                pal_strs_e[pid] if 0 <= pid < len(pal_strs_e) else "minecraft:air" for pid in ids_e
+            ]
+        else:
+            voxel_states = ["minecraft:air"] * 4096
+
+        for (wx, wy, wz), blk in (incoming or {}).items():
+            lx = wx - chunk_wx0
+            ly = wy - sec_wy0
+            lz = wz - chunk_wz0
+            if 0 <= lx < 16 and 0 <= ly < 16 and 0 <= lz < 16:
+                eff_blk = _sync_blockstate_for_export(blk, chunk_invs.get((wx, wy, wz)))
+                voxel_states[(ly << 8) | (lz << 4) | lx] = to_minecraft_blockstate(
+                    eff_blk, waterlogged=((wx, wy, wz) in chunk_wl)
+                )
+
+        palette_index: Dict[str, int] = {}
+        palette_entries: List[Dict[str, Any]] = []
+        indices: List[int] = []
+        for st_str in voxel_states:
+            pid = palette_index.get(st_str)
+            if pid is None:
+                pid = len(palette_entries)
+                palette_index[st_str] = pid
+                palette_entries.append(_state_str_to_palette_nbt(st_str))
+            indices.append(pid)
+
+        bs_nbt: Dict[str, Any] = {"palette": nbt_list(TAG_COMPOUND, palette_entries)}
+        if len(palette_entries) > 1:
+            bs_nbt["data"] = nbt_long_array(_pack_anvil_block_states(indices, len(palette_entries)))
+        biomes_nbt = (
+            _py_nbt_dict_to_typed(ex_sec["biomes"])
+            if isinstance(ex_sec, dict) and isinstance(ex_sec.get("biomes"), dict)
+            else {"palette": nbt_list(TAG_STRING, [nbt_str("minecraft:plains")])}
+        )
+        sections_nbt.append(
+            {
+                "Y": nbt_byte(sy),
+                "block_states": bs_nbt,
+                "biomes": biomes_nbt,
+            }
+        )
+
+    # Collect BlockEntities at world coordinates (x=wx, y=wy, z=wz)
+    world_invs_list = [
+        {**inv, "pos": [wx, wy, wz]} for (wx, wy, wz), inv in chunk_invs.items()
+    ]
+    sub_circ = {"inventories": world_invs_list}
+    collected_bes = _collect_block_entities_nbt(sub_circ, chunk_blocks, 0, 0, 0)
+    new_be_by_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for (bx, by, bz), te_comp in collected_bes:
+        new_be_by_pos[(bx, by, bz)] = te_comp
+
+    block_entities_nbt: List[Dict[str, Any]] = []
+    if isinstance(existing_chunk, dict):
+        raw_ex_bes = existing_chunk.get("block_entities")
+        if not isinstance(raw_ex_bes, list) and isinstance(existing_chunk.get("Level"), dict):
+            raw_ex_bes = existing_chunk["Level"].get("TileEntities")
+        for ex_te in raw_ex_bes or []:
+            if not isinstance(ex_te, dict) or not all(k in ex_te for k in ("x", "y", "z")):
+                continue
+            pos_k = (int(ex_te["x"]), int(ex_te["y"]), int(ex_te["z"]))
+            if pos_k not in chunk_blocks and pos_k not in new_be_by_pos:
+                block_entities_nbt.append(_py_nbt_dict_to_typed(ex_te))
+    for _pos_k, te_comp in sorted(new_be_by_pos.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
+        block_entities_nbt.append(te_comp)
+
+    # Entities at world coordinates (existing preserved if merging + new circuit entities)
+    entities_nbt: List[Dict[str, Any]] = []
+    if isinstance(existing_chunk, dict):
+        for ek in ("entities", "Entities"):
+            raw_ex_ents = existing_chunk.get(ek)
+            if isinstance(raw_ex_ents, list):
+                for ex_e in raw_ex_ents:
+                    if isinstance(ex_e, dict):
+                        entities_nbt.append(_py_nbt_dict_to_typed(ex_e))
+                break
+    for ent in chunk_entities:
+        entities_nbt.append(_serialize_entity_nbt(ent, offset=(-float(ox), -float(oy), -float(oz))))
+
+    eff_dv = (
+        int(existing_chunk["DataVersion"])
+        if isinstance(existing_chunk, dict) and existing_chunk.get("DataVersion") is not None
+        else int(data_version)
+    )
+    chunk_root: Dict[str, Any] = {
+        "DataVersion": nbt_int(eff_dv),
+        "xPos": nbt_int(cx),
+        "yPos": nbt_int(min(all_sys)),
+        "zPos": nbt_int(cz),
+        "Status": nbt_str(str(existing_chunk.get("Status") or "minecraft:full") if isinstance(existing_chunk, dict) else "minecraft:full"),
+        "LastUpdate": nbt_long(int(existing_chunk.get("LastUpdate", 0)) if isinstance(existing_chunk, dict) else 0),
+        "InhabitedTime": nbt_long(int(existing_chunk.get("InhabitedTime", 0)) if isinstance(existing_chunk, dict) else 0),
+        "sections": nbt_list(TAG_COMPOUND, sections_nbt),
+        "block_entities": nbt_list(TAG_COMPOUND, block_entities_nbt),
+        "entities": nbt_list(TAG_COMPOUND, entities_nbt),
+        "block_ticks": nbt_list(TAG_COMPOUND, []),
+        "fluid_ticks": nbt_list(TAG_COMPOUND, []),
+    }
+    return chunk_root, len(block_entities_nbt)
+
+
+def inspect_region_mca(path: str | Path) -> Dict[str, Any]:
+    """Fast pure-stdlib Anvil `.mca` region inspector.
+
+    Parses the 4 KiB sector/timestamp headers and chunk NBT metadata to report populated
+    chunks `(cx, cz)`, `DataVersion`, Y-section ranges, and block-entity/entity counts.
+    """
+    t0 = time.perf_counter()
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Region path not found: {p}")
+
+    mca_files: List[Path] = []
+    entities_dir: Optional[Path] = None
+    if p.is_file():
+        mca_files = [p]
+        parent = p.parent
+        cand_ent = parent.parent / "entities" if parent.name.lower() == "region" else parent / "entities"
+        if cand_ent.is_dir():
+            entities_dir = cand_ent
+    elif (p / "region").is_dir():
+        mca_files = sorted((p / "region").glob("r.*.*.mca"))
+        if (p / "entities").is_dir():
+            entities_dir = p / "entities"
+    else:
+        mca_files = sorted(p.glob("*.mca"))
+        cand_ent = p.parent / "entities" if p.name.lower() == "region" else p / "entities"
+        if cand_ent.is_dir():
+            entities_dir = cand_ent
+
+    chunks_summary: List[Dict[str, Any]] = []
+    populated_chunks: List[List[int]] = []
+    total_bytes = 0
+    total_be = 0
+    total_ent = 0
+    global_dv: Optional[int] = None
+    all_sy_min: List[int] = []
+    all_sy_max: List[int] = []
+
+    for mca_file in mca_files:
+        raw = mca_file.read_bytes()
+        total_bytes += len(raw)
+        if len(raw) < 8192:
+            continue
+        rx, rz = _parse_mca_filename_coords(mca_file)
+        ent_mca = (entities_dir / mca_file.name) if entities_dir is not None else None
+        has_ent_mca = ent_mca is not None and ent_mca.is_file()
+
+        for slot in range(1024):
+            off_i = slot * 4
+            sector_offset = (raw[off_i] << 16) | (raw[off_i + 1] << 8) | raw[off_i + 2]
+            sector_count = raw[off_i + 3]
+            if sector_offset == 0 or sector_count == 0:
+                continue
+            byte_off = sector_offset * 4096
+            if byte_off + 5 > len(raw):
+                continue
+            payload_len = struct.unpack(">I", raw[byte_off : byte_off + 4])[0]
+            comp_type = raw[byte_off + 4]
+            if payload_len <= 1 or byte_off + 4 + payload_len > len(raw):
+                continue
+            compressed = raw[byte_off + 5 : byte_off + 4 + payload_len]
+            if comp_type == 1:
+                raw_nbt = gzip.decompress(compressed)
+            elif comp_type == 2:
+                raw_nbt = zlib.decompress(compressed)
+            elif comp_type == 3:
+                raw_nbt = compressed
+            else:
+                continue
+            _, chunk = read_nbt_bytes(raw_nbt, little_endian=False)
+            ts = struct.unpack(">I", raw[4096 + off_i : 4096 + off_i + 4])[0]
+            lx, lz = slot & 31, slot >> 5
+            level = chunk.get("Level") if isinstance(chunk.get("Level"), dict) else chunk
+            cx = int(chunk.get("xPos", level.get("xPos", rx * 32 + lx)))
+            cz = int(chunk.get("zPos", level.get("zPos", rz * 32 + lz)))
+            dv = int(chunk["DataVersion"]) if chunk.get("DataVersion") is not None else None
+            if global_dv is None and dv is not None:
+                global_dv = dv
+
+            secs = chunk.get("sections")
+            if not isinstance(secs, list):
+                secs = level.get("Sections") if isinstance(level.get("Sections"), list) else []
+            sec_ys = [int(s["Y"]) for s in secs if isinstance(s, dict) and "Y" in s]
+            sy_range = [min(sec_ys), max(sec_ys)] if sec_ys else None
+            y_block_range = [sy_range[0] * 16, sy_range[1] * 16 + 15] if sy_range is not None else None
+            if sy_range is not None:
+                all_sy_min.append(sy_range[0])
+                all_sy_max.append(sy_range[1])
+
+            raw_bes = chunk.get("block_entities")
+            if not isinstance(raw_bes, list):
+                raw_bes = level.get("TileEntities") if isinstance(level.get("TileEntities"), list) else []
+            be_cnt = len(raw_bes)
+
+            ent_cnt = 0
+            for ek in ("entities", "Entities"):
+                raw_ce = chunk.get(ek) if isinstance(chunk.get(ek), list) else (
+                    level.get(ek) if isinstance(level.get(ek), list) else None
+                )
+                if isinstance(raw_ce, list):
+                    ent_cnt += len(raw_ce)
+                    break
+            if has_ent_mca and ent_mca is not None:
+                ent_chunk = _read_mca_chunk_nbt(ent_mca, cx, cz)
+                if isinstance(ent_chunk, dict):
+                    for ek in ("Entities", "entities"):
+                        if isinstance(ent_chunk.get(ek), list):
+                            ent_cnt += len(ent_chunk[ek])
+                            break
+
+            total_be += be_cnt
+            total_ent += ent_cnt
+            populated_chunks.append([cx, cz])
+            chunks_summary.append(
+                {
+                    "cx": cx,
+                    "cz": cz,
+                    "file": mca_file.name,
+                    "data_version": dv,
+                    "y_section_range": sy_range,
+                    "y_block_range": y_block_range,
+                    "section_count": len(sec_ys),
+                    "block_entity_count": be_cnt,
+                    "entity_count": ent_cnt,
+                    "timestamp": ts,
+                    "sector_offset": sector_offset,
+                    "sector_count": sector_count,
+                    "compressed_bytes": len(compressed),
+                }
+            )
+
+    populated_chunks.sort()
+    chunks_summary.sort(key=lambda c: (c["cx"], c["cz"]))
+    global_sy_range = [min(all_sy_min), max(all_sy_max)] if all_sy_min else None
+    global_y_range = [global_sy_range[0] * 16, global_sy_range[1] * 16 + 15] if global_sy_range is not None else None
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "path": str(p.resolve()),
+        "format": "anvil_mca",
+        "file_bytes": total_bytes,
+        "region_files": [f.name for f in mca_files],
+        "chunk_count": len(chunks_summary),
+        "populated_chunks": populated_chunks,
+        "chunks": chunks_summary,
+        "data_version": global_dv,
+        "DataVersion": global_dv,
+        "y_section_range": global_sy_range,
+        "y_block_range": global_y_range,
+        "block_entity_count": total_be,
+        "entity_count": total_ent,
+        "elapsed_ms": round(elapsed_ms, 3),
+    }
+
+
+def _group_circuit_into_world_chunks(
+    circuit: Dict[str, Any],
+    origin: Tuple[int, int, int],
+) -> Tuple[
+    Dict[Tuple[int, int], Dict[Tuple[int, int, int], Dict[str, Any]]],
+    Dict[Tuple[int, int], Dict[Tuple[int, int, int], Dict[str, Any]]],
+    Dict[Tuple[int, int], set],
+    Dict[Tuple[int, int], List[Dict[str, Any]]],
+    Tuple[int, int, int, int, int, int],
+]:
+    """Shift a circuit by `origin=(ox,oy,oz)` and partition blocks/inventories/waterlogged/entities by chunk `(cx, cz)`."""
+    if hasattr(circuit, "to_dict") and callable(circuit.to_dict):
+        circuit = circuit.to_dict()
+    ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+
+    blocks_by_chunk: Dict[Tuple[int, int], Dict[Tuple[int, int, int], Dict[str, Any]]] = {}
+    invs_by_chunk: Dict[Tuple[int, int], Dict[Tuple[int, int, int], Dict[str, Any]]] = {}
+    wl_by_chunk: Dict[Tuple[int, int], set] = {}
+    ents_by_chunk: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+
+    world_coords: List[Tuple[int, int, int]] = []
+    for b in circuit.get("blocks") or []:
+        bp = b.get("pos") if isinstance(b, dict) else None
+        if not bp or len(bp) < 3:
+            continue
+        wx, wy, wz = int(bp[0]) + ox, int(bp[1]) + oy, int(bp[2]) + oz
+        ck = (wx >> 4, wz >> 4)
+        blocks_by_chunk.setdefault(ck, {})[(wx, wy, wz)] = b
+        world_coords.append((wx, wy, wz))
+        if b.get("waterlogged") is True or (
+            isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
+        ):
+            wl_by_chunk.setdefault(ck, set()).add((wx, wy, wz))
+
+    for wp in circuit.get("waterlogged") or []:
+        if wp and len(wp) >= 3:
+            wx, wy, wz = int(wp[0]) + ox, int(wp[1]) + oy, int(wp[2]) + oz
+            wl_by_chunk.setdefault((wx >> 4, wz >> 4), set()).add((wx, wy, wz))
+
+    for inv in circuit.get("inventories") or []:
+        ip = inv.get("pos") if isinstance(inv, dict) else None
+        if ip and len(ip) >= 3:
+            wx, wy, wz = int(ip[0]) + ox, int(ip[1]) + oy, int(ip[2]) + oz
+            invs_by_chunk.setdefault((wx >> 4, wz >> 4), {})[(wx, wy, wz)] = inv
+
+    for ent in circuit.get("entities") or []:
+        if not isinstance(ent, dict):
+            continue
+        ep = ent.get("pos") or [0.5, 0.0, 0.5]
+        wx = math.floor(float(ep[0]) + ox)
+        wy = math.floor(float(ep[1]) + oy)
+        wz = math.floor(float(ep[2]) + oz)
+        ck = (wx >> 4, wz >> 4)
+        ents_by_chunk.setdefault(ck, []).append(ent)
+        world_coords.append((wx, wy, wz))
+
+    if world_coords:
+        min_x = min(p[0] for p in world_coords)
+        min_y = min(p[1] for p in world_coords)
+        min_z = min(p[2] for p in world_coords)
+        max_x = max(p[0] for p in world_coords)
+        max_y = max(p[1] for p in world_coords)
+        max_z = max(p[2] for p in world_coords)
+    else:
+        min_x = max_x = ox
+        min_y = max_y = oy
+        min_z = max_z = oz
+
+    return blocks_by_chunk, invs_by_chunk, wl_by_chunk, ents_by_chunk, (min_x, min_y, min_z, max_x, max_y, max_z)
+
+
+def write_region_mca(
+    circuit: Dict[str, Any],
+    path: str | Path,
+    origin: Tuple[int, int, int] = (0, 64, 0),
+    data_version: int = 4189,
+) -> Path:
+    """Write an RSEngineMC circuit to a valid Java 1.21.4 Anvil `.mca` region file.
+
+    Encodes `sections[].block_states.{palette,data}` as bit-packed 64-bit long arrays,
+    `block_entities`, and `entities`, compressed with `zlib` into 4 KiB-aligned sectors.
+    """
+    orig = (int(origin[0]), int(origin[1]), int(origin[2]))
+    blocks_by_chunk, invs_by_chunk, wl_by_chunk, ents_by_chunk, _bounds = _group_circuit_into_world_chunks(
+        circuit, orig
+    )
+    all_chunks = sorted(
+        set(blocks_by_chunk.keys()) | set(invs_by_chunk.keys()) | set(ents_by_chunk.keys())
+    )
+    if not all_chunks:
+        all_chunks = [(orig[0] >> 4, orig[2] >> 4)]
+
+    now_ts = int(time.time())
+    chunks_by_local: Dict[Tuple[int, int], Tuple[bytes, int]] = {}
+    for cx, cz in all_chunks:
+        chunk_nbt, _be_cnt = _build_anvil_chunk_nbt(
+            cx,
+            cz,
+            blocks_by_chunk.get((cx, cz), {}),
+            invs_by_chunk.get((cx, cz), {}),
+            wl_by_chunk.get((cx, cz), set()),
+            ents_by_chunk.get((cx, cz), []),
+            orig,
+            data_version=int(data_version),
+            existing_chunk=None,
+        )
+        raw_nbt = write_nbt_bytes("", chunk_nbt, compress=False)
+        chunks_by_local[(cx & 31, cz & 31)] = (raw_nbt, now_ts)
+
+    return _write_mca_raw_chunks(Path(path), chunks_by_local)
+
+
+def inject_region_mca(
+    circuit: Dict[str, Any],
+    world_or_region_dir: str | Path,
+    origin: Tuple[int, int, int] = (0, 64, 0),
+    preserve_existing: bool = True,
+    data_version: int = 4189,
+) -> Dict[str, Any]:
+    """Inject an RSEngineMC circuit into a Minecraft world directory, `region/` directory, or single `.mca` file.
+
+    When `preserve_existing=True` (default), existing unmodified chunks and blocks outside
+    the injected circuit footprint are preserved losslessly.
+    """
+    orig = (int(origin[0]), int(origin[1]), int(origin[2]))
+    base_p = Path(world_or_region_dir)
+    single_mca: Optional[Path] = None
+    if base_p.suffix.lower() == ".mca":
+        single_mca = base_p
+        region_dir = base_p.parent
+    elif (base_p / "region").is_dir() or (base_p / "level.dat").exists():
+        region_dir = base_p / "region"
+    elif base_p.name.lower() == "region" or (base_p.is_dir() and any(base_p.glob("r.*.*.mca"))):
+        region_dir = base_p
+    else:
+        region_dir = base_p / "region"
+
+    blocks_by_chunk, invs_by_chunk, wl_by_chunk, ents_by_chunk, bounds = _group_circuit_into_world_chunks(
+        circuit, orig
+    )
+    all_chunks = sorted(
+        set(blocks_by_chunk.keys()) | set(invs_by_chunk.keys()) | set(ents_by_chunk.keys())
+    )
+    if not all_chunks:
+        all_chunks = [(orig[0] >> 4, orig[2] >> 4)]
+
+    # Group chunks by target `.mca` file
+    by_mca_file: Dict[Path, List[Tuple[int, int]]] = {}
+    for cx, cz in all_chunks:
+        if single_mca is not None:
+            target_f = single_mca
+        else:
+            target_f = region_dir / f"r.{cx >> 5}.{cz >> 5}.mca"
+        by_mca_file.setdefault(target_f, []).append((cx, cz))
+
+    now_ts = int(time.time())
+    written_files: List[str] = []
+    written_chunks: List[List[int]] = []
+    total_be = 0
+
+    for target_f, chunk_list in sorted(by_mca_file.items()):
+        chunks_by_local: Dict[Tuple[int, int], Tuple[bytes, int]] = (
+            _read_all_mca_raw_chunks(target_f) if target_f.exists() else {}
+        )
+        for cx, cz in chunk_list:
+            lkey = (cx & 31, cz & 31)
+            existing_chunk: Optional[Dict[str, Any]] = None
+            if preserve_existing and lkey in chunks_by_local:
+                _, existing_chunk = read_nbt_bytes(chunks_by_local[lkey][0], little_endian=False)
+            chunk_nbt, be_cnt = _build_anvil_chunk_nbt(
+                cx,
+                cz,
+                blocks_by_chunk.get((cx, cz), {}),
+                invs_by_chunk.get((cx, cz), {}),
+                wl_by_chunk.get((cx, cz), set()),
+                ents_by_chunk.get((cx, cz), []),
+                orig,
+                data_version=int(data_version),
+                existing_chunk=existing_chunk,
+            )
+            total_be += be_cnt
+            raw_nbt = write_nbt_bytes("", chunk_nbt, compress=False)
+            chunks_by_local[lkey] = (raw_nbt, now_ts)
+            written_chunks.append([cx, cz])
+
+        _write_mca_raw_chunks(target_f, chunks_by_local)
+        written_files.append(str(target_f.resolve()))
+
+    total_blocks = sum(len(v) for v in blocks_by_chunk.values())
+    total_ents = sum(len(v) for v in ents_by_chunk.values())
+    return {
+        "region_dir": str(region_dir.resolve()),
+        "files_written": written_files,
+        "chunks_written": sorted(written_chunks),
+        "bounds": {"min": [bounds[0], bounds[1], bounds[2]], "max": [bounds[3], bounds[4], bounds[5]]},
+        "origin": [orig[0], orig[1], orig[2]],
+        "block_count": total_blocks,
+        "block_entity_count": total_be,
+        "entity_count": total_ents,
+        "preserve_existing": bool(preserve_existing),
+        "data_version": int(data_version),
+    }
+
+
 def load_mcfunction(path: str | Path) -> Dict[str, Any]:
     """Load a `.mcfunction` file into an RSEngineMC circuit dictionary."""
     p = Path(path)
@@ -8565,6 +9615,10 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
             tid_s = str(raw_tid.value if isinstance(raw_tid, NbtTag) else (raw_tid or "unknown"))
             te_counts_d[tid_s] = te_counts_d.get(tid_s, 0) + 1
         return len(collected_d), dict(sorted(te_counts_d.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    # Anvil `.mca` region file
+    if ext == ".mca":
+        return inspect_region_mca(p)
 
     # Minecraft Datapack `.zip`
     if ext == ".zip" or raw[:4] == b"PK\x03\x04":
@@ -9085,6 +10139,13 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
         if isinstance(raw_off, (list, tuple)) and len(raw_off) >= 3
         else [0, 0, 0]
     )
+    # Parse Sponge v3 Biomes.{Palette,Data} or v2 BiomePalette summary
+    biome_pal_names: List[str] = []
+    if isinstance(sroot.get("Biomes"), dict) and isinstance(sroot["Biomes"].get("Palette"), dict):
+        biome_pal_names = sorted(str(k) for k in sroot["Biomes"]["Palette"].keys())
+    elif isinstance(sroot.get("BiomePalette"), dict):
+        biome_pal_names = sorted(str(k) for k in sroot["BiomePalette"].keys())
+
     out_schem: Dict[str, Any] = {
         "path": str(p.resolve()),
         "file_bytes": file_bytes,
@@ -9099,6 +10160,9 @@ def inspect_schematic(path: str | Path) -> Dict[str, Any]:
         "block_count": non_air_count,
         "palette_size": len(pal_clean),
         "palette": pal_clean[:64],
+        "has_biomes": bool(biome_pal_names),
+        "biome_palette_size": len(biome_pal_names),
+        "biome_palette": biome_pal_names[:64],
         "tile_entity_count": len(raw_bes or []),
         "tile_entities": dict(sorted(te_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         "entity_count": len(raw_ents),

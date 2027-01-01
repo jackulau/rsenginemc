@@ -25,6 +25,7 @@ import io
 import itertools
 import json
 import math
+import queue
 import re
 import statistics
 import sys
@@ -45,6 +46,7 @@ from .dsl import (
     CircuitBuilder,
     align_to_chunk,
     analyze_redstone_nets,
+    analyze_timing_paths,
     apply_mcfunction_patch,
     auto_ports,
     check_piston_push_chains,
@@ -70,6 +72,7 @@ from .dsl import (
     rotate_circuit,
     tile_circuit,
     transform_circuit_dict,
+    vcd_to_actions,
 )
 from .export import (
     decode_studio_url,
@@ -83,16 +86,20 @@ from .export import (
 from .schematics import (
     export_litematic,
     extract_region_mca,
+    inject_region_mca,
+    inspect_region_mca,
     inspect_schematic,
     load_any_schematic,
     load_datapack,
     save_mcstructure,
     save_structure_nbt,
+    write_region_mca,
 )
 from .visualizer import (
     PHASE_META,
     format_waveform_ascii,
     render_chunk_footprint_svg,
+    render_waveform_diff_svg,
     render_contact_sheet_svg,
     render_diff_svg,
     render_html_report,
@@ -756,6 +763,63 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with ok, piston_count, max_push_count, violation_count, violations, pistons.",
         "tags": ["piston", "slime", "honey", "push_limit", "immovable", "static", "drc"],
         "example": "rs.circuit.check_piston_push_chains('my_flying_machine')",
+    },
+    {
+        "name": "circuit.analyze_timing_paths",
+        "namespace": "circuit",
+        "summary": "Java 1.21.4 Static Timing Analysis (STA) walking the redstone netlist DAG to compute critical_path_gt, critical_path_nodes, min/max arrival per output, slack_by_path, and reconvergent_skew_warnings.",
+        "signature": "rs.circuit.analyze_timing_paths(circuit, target_gt=None) -> dict",
+        "params": {
+            "circuit": "Circuit dict, CircuitBuilder, or rs.store key.",
+            "target_gt": "Optional target timing budget in Game Ticks to compute slack_by_path.",
+        },
+        "returns": "Dict with critical_path_gt, critical_path_nodes, min_arrival_gt, max_arrival_gt, slack_by_path, reconvergent_skew_warnings.",
+        "tags": ["sta", "timing", "critical_path", "skew", "slack", "delay"],
+        "example": "rs.circuit.analyze_timing_paths('alu', target_gt=12)",
+    },
+    {
+        "name": "circuit.vcd_to_actions",
+        "namespace": "circuit",
+        "summary": "Convert a parsed `.vcd` (or raw VCD text/path) into an RSEngineMC `actions` list (`set_input`) for stimulus replay.",
+        "signature": "rs.circuit.vcd_to_actions(vcd_or_path, input_ports=None, scale_gt=1) -> list[dict]",
+        "params": {
+            "vcd_or_path": "Parsed VCD dict, raw VCD text, or path to `.vcd` file.",
+            "input_ports": "Optional list of input port names or circuit dict to filter input channels.",
+            "scale_gt": "Integer timestamp scale multiplier (default 1).",
+        },
+        "returns": "Sorted list of {'gt', 'type': 'set_input', 'port', 'value'} action dicts.",
+        "tags": ["vcd", "actions", "stimulus", "replay", "waveform"],
+        "example": "acts = rs.circuit.vcd_to_actions('stim.vcd', input_ports=['A', 'B'])",
+    },
+    {
+        "name": "store.snapshot",
+        "namespace": "store",
+        "summary": "Save a named deep-copy snapshot of a circuit in rs.store for safe experimentation and rollback.",
+        "signature": "rs.store.snapshot(id: str, label=None) -> dict",
+        "params": {"id": "Stored circuit key.", "label": "Optional snapshot label (auto-generated v1, v2... if omitted)."},
+        "returns": "Dict with id, label, blocks, snapshot_count.",
+        "tags": ["store", "snapshot", "checkpoint", "undo"],
+        "example": "rs.store.snapshot('alu', 'before_compaction')",
+    },
+    {
+        "name": "store.rollback",
+        "namespace": "store",
+        "summary": "Restore a stored circuit in rs.store to a previously saved snapshot label (or 'latest').",
+        "signature": "rs.store.rollback(id: str, label: str) -> dict",
+        "params": {"id": "Stored circuit key.", "label": "Snapshot label or 'latest'."},
+        "returns": "Dict with id, rolled_back_to, blocks.",
+        "tags": ["store", "rollback", "restore", "undo"],
+        "example": "rs.store.rollback('alu', 'before_compaction')",
+    },
+    {
+        "name": "store.history",
+        "namespace": "store",
+        "summary": "List recorded snapshot history metadata for a circuit in rs.store.",
+        "signature": "rs.store.history(id: str) -> dict",
+        "params": {"id": "Stored circuit key."},
+        "returns": "Dict with id, count, snapshots.",
+        "tags": ["store", "history", "snapshots"],
+        "example": "rs.store.history('alu')",
     },
     # sim
     {
@@ -2078,6 +2142,89 @@ API_CATALOG: List[Dict[str, Any]] = [
         "example": "rs.timeline.compost_item(tid, [3, 1, 1], 'pumpkin_pie')",
     },
     {
+        "name": "timeline.launch_lingering",
+        "namespace": "timeline",
+        "summary": "Launch a Lingering Potion, Dragon Fireball, or AreaEffectCloud on an open timeline.",
+        "signature": "rs.timeline.launch_lingering(timeline_id: int, action='throw', kind='lingering_potion', pos=(0.5, 1.0, 0.5), vel=None, potion=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "action": "Action mode (default 'throw').",
+            "kind": "'lingering_potion', 'dragon_fireball', or 'area_effect_cloud'.",
+            "pos": "Spawn 3D position `[x, y, z]`.",
+            "vel": "Optional velocity `[vx, vy, vz]`.",
+            "potion": "Optional potion effect name.",
+        },
+        "returns": "Dict with spawned entity info and TimelineState.",
+        "tags": ["lingering", "dragon_fireball", "area_effect_cloud", "potion", "timeline"],
+        "example": "rs.timeline.launch_lingering(tid, kind='lingering_potion', pos=[2.5, 2.0, 2.5], potion='poison')",
+    },
+    {
+        "name": "timeline.interact_cauldron",
+        "namespace": "timeline",
+        "summary": "Fill, dip tipped arrows, or drain a Potion/Water/Lava Cauldron at `pos` on an open timeline.",
+        "signature": "rs.timeline.interact_cauldron(timeline_id: int, pos, action='fill', potion=None, arrow_count=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Cauldron voxel `[x, y, z]`.",
+            "action": "'fill', 'dip_arrows', 'drain', etc.",
+            "potion": "Optional potion name for Bedrock potion cauldrons.",
+            "arrow_count": "Optional arrow stack count when dipping arrows.",
+        },
+        "returns": "Dict with cauldron level, comparator SS, and dipped arrows.",
+        "tags": ["cauldron", "potion_cauldron", "tipped_arrow", "bedrock", "timeline"],
+        "example": "rs.timeline.interact_cauldron(tid, [2, 1, 2], action='fill', potion='healing')",
+    },
+    {
+        "name": "timeline.harvest_beehive",
+        "namespace": "timeline",
+        "summary": "Harvest honeycomb or honey bottle from a Beehive / Bee Nest at `pos` (`tool`: shears/glass_bottle, `source`: player/dispenser).",
+        "signature": "rs.timeline.harvest_beehive(timeline_id: int, pos, tool='shears', source='player') -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Beehive voxel `[x, y, z]`.",
+            "tool": "'shears' or 'glass_bottle'.",
+            "source": "'player' or 'dispenser'.",
+        },
+        "returns": "Dict with harvested item, honey_level, and bee anger state.",
+        "tags": ["beehive", "bee", "honey", "campfire", "farm", "timeline"],
+        "example": "rs.timeline.harvest_beehive(tid, [1, 2, 1], tool='shears', source='dispenser')",
+    },
+    {
+        "name": "timeline.interact_bookshelf",
+        "namespace": "timeline",
+        "summary": "Insert/remove a book in a Chiseled Bookshelf slot or flip/place/take a Lectern book at `pos`.",
+        "signature": "rs.timeline.interact_bookshelf(timeline_id: int, pos, slot=None, book=None, lectern_action=None, page=None, total_pages=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "Bookshelf or Lectern voxel `[x, y, z]`.",
+            "slot": "Chiseled Bookshelf slot `0..5`.",
+            "book": "Optional book item ID.",
+            "lectern_action": "Optional Lectern action ('place', 'take', 'turn_page').",
+            "page": "Optional page index.",
+            "total_pages": "Optional total page count.",
+        },
+        "returns": "Dict with updated slot/page state and comparator SS.",
+        "tags": ["chiseled_bookshelf", "lectern", "comparator", "book", "timeline"],
+        "example": "rs.timeline.interact_bookshelf(tid, [1, 1, 1], slot=2, book='written_book')",
+    },
+    {
+        "name": "timeline.trigger_mob_combat",
+        "namespace": "timeline",
+        "summary": "Trigger Wave 19 mob combat mechanics (Evoker spells, Ravager shield-stun/roar, Goat ram, Creeper swell, Totem revive).",
+        "signature": "rs.timeline.trigger_mob_combat(timeline_id: int, entity_id: int, action='attack', target_pos=None, spell=None, deterministic_stun=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target mob entity ID.",
+            "action": "Combat action ('attack', 'cast_spell', 'ram', 'shield_block', etc.).",
+            "target_pos": "Optional 3D target coordinate `[x, y, z]`.",
+            "spell": "Optional Evoker spell ('fangs', 'vex', 'wololo').",
+            "deterministic_stun": "Optional deterministic Ravager shield stun override.",
+        },
+        "returns": "Dict with combat outcome, spawned entities, and mob state.",
+        "tags": ["evoker", "ravager", "goat", "pufferfish", "combat", "timeline"],
+        "example": "rs.timeline.trigger_mob_combat(tid, eid, action='cast_spell', spell='fangs', target_pos=[5.0, 1.0, 0.5])",
+    },
+    {
         "name": "timeline.parse_vcd",
         "namespace": "timeline",
         "summary": "Parse an IEEE 1364 `.vcd` file or text string into structured `{timescale, ticks, channels, analog_channels, transitions}`.",
@@ -2275,6 +2422,46 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Circuit dict with blocks, inputs, outputs, inventories, entities, region_bounds, chunks_read.",
         "tags": ["mca", "anvil", "region", "world", "extract", "import", "save"],
         "example": "rs.io.extract_region_mca('saves/RedstoneLab', ((0, -60, 0), (15, -50, 15)), save_as='lab_slice')",
+    },
+    {
+        "name": "io.inspect_region_mca",
+        "namespace": "io",
+        "summary": "Fast pure-stdlib Anvil `.mca` region inspector reporting populated chunks, DataVersion, Y-section ranges, and block-entity/entity counts.",
+        "signature": "rs.io.inspect_region_mca(path: str) -> dict",
+        "params": {"path": "Path to `.mca` file, `region/` directory, or Minecraft world directory."},
+        "returns": "Dict with populated_chunks, chunks, data_version, y_section_range, block_entity_count, entity_count, elapsed_ms.",
+        "tags": ["mca", "anvil", "region", "inspect"],
+        "example": "rs.io.inspect_region_mca('saves/Lab/region/r.0.0.mca')",
+    },
+    {
+        "name": "io.write_region_mca",
+        "namespace": "io",
+        "summary": "Write an RSEngineMC circuit to a valid Java 1.21.4 Anvil `.mca` file (bit-packed block_states, block_entities, entities, 4 KiB sector headers).",
+        "signature": "rs.io.write_region_mca(circuit, path: str, origin=(0, 64, 0), data_version=4189) -> dict",
+        "params": {"circuit": "Circuit dict, CircuitBuilder, or rs.store key.", "path": "Output `.mca` path.", "origin": "World origin `(ox, oy, oz)`.", "data_version": "Minecraft DataVersion (default 4189)."},
+        "returns": "Dict with path, origin, data_version, file_bytes.",
+        "tags": ["mca", "anvil", "region", "export", "write"],
+        "example": "rs.io.write_region_mca('alu', 'out/r.0.0.mca', origin=(0, 64, 0))",
+    },
+    {
+        "name": "io.inject_region_mca",
+        "namespace": "io",
+        "summary": "Inject an RSEngineMC circuit directly into a Minecraft world or `region/` directory (preserving existing unmodified chunks/blocks when preserve_existing=True).",
+        "signature": "rs.io.inject_region_mca(circuit, world_or_region_dir: str, origin=(0, 64, 0), preserve_existing=True, data_version=4189) -> dict",
+        "params": {"circuit": "Circuit dict, CircuitBuilder, or rs.store key.", "world_or_region_dir": "World folder, `region/` folder, or `.mca` file.", "origin": "World origin `(ox, oy, oz)`.", "preserve_existing": "Preserve existing blocks/chunks (default True)."},
+        "returns": "Dict with region_dir, files_written, chunks_written, bounds, block_count, block_entity_count, entity_count.",
+        "tags": ["mca", "anvil", "region", "inject", "world"],
+        "example": "rs.io.inject_region_mca('alu', 'saves/MyWorld', origin=(16, 64, 16))",
+    },
+    {
+        "name": "viz.waveform_diff_svg",
+        "namespace": "viz",
+        "summary": "Render a flat-CAD SVG comparing expected (dashed cyan) vs actual (solid green) waveforms with crimson mismatch columns and pass/fail strip.",
+        "signature": "rs.viz.waveform_diff_svg(expected, actual, tol_gt=0, width=820, row_height=34, title=None, output_path=None, attach=False) -> dict",
+        "params": {"expected": "Golden waveform dict or `.vcd` path/text.", "actual": "Actual waveform dict or `.vcd` path/text.", "tol_gt": "Allowed GT phase tolerance (default 0)."},
+        "returns": "Dict with svg_bytes, saved_to, and svg (or image_attached).",
+        "tags": ["viz", "svg", "waveform", "diff", "vcd"],
+        "example": "rs.viz.waveform_diff_svg('golden.vcd', 'actual.vcd', tol_gt=1, output_path='diff.svg')",
     },
     {
         "name": "io.diff_patch",
@@ -2562,6 +2749,18 @@ MCP_RESOURCE_TEMPLATES: List[Dict[str, Any]] = [
         "uriTemplate": "rsenginemc://analysis/{circuit_id}/bom",
         "name": "Survival Bill of Materials (JSON)",
         "description": "Read-only Minecraft survival Bill of Materials (64/16/1 stack-aware counts, Shulker Boxes, container items, per-Y layers) for a stored circuit or template.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/timing",
+        "name": "Static Timing Analysis (JSON)",
+        "description": "Read-only Java 1.21.4 Static Timing Analysis (critical path GT, per-output min/max arrivals, reconvergent skew warnings) for a stored circuit or template.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "rsenginemc://analysis/{circuit_id}/drc",
+        "name": "Unified Structural & Engine DRC (JSON)",
+        "description": "Read-only unified DRC report combining native Rust engine DRC, combinational loop detection, piston push-chain checks, and dead-wire netlist diagnostics.",
         "mimeType": "application/json",
     },
 ]
@@ -3897,10 +4096,82 @@ def _truncate_execute_payload(payload: Dict[str, Any], max_output_chars: int) ->
 class _CircuitStore(dict):
     """Persistent dict shared between Code Mode `rs.store` and legacy `self.circuits`."""
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._snapshots: Dict[str, List[Dict[str, Any]]] = {}
+
     def __setitem__(self, key: str, value: Any) -> None:
         if isinstance(value, CircuitBuilder):
             value = value.to_dict()
         super().__setitem__(str(key), value)
+
+    def snapshot(self, id: str, label: Optional[str] = None) -> Dict[str, Any]:
+        """Save a named deep-copy snapshot of stored circuit `id` for later rollback."""
+        cid = str(id)
+        if cid not in self:
+            raise KeyError(f"Unknown circuit_id '{cid}' in rs.store.")
+        hist = self._snapshots.setdefault(cid, [])
+        lbl = str(label).strip() if (label is not None and str(label).strip()) else f"v{len(hist) + 1}"
+        snap_data = copy.deepcopy(self[cid])
+        blk_cnt = len(snap_data.get("blocks") or []) if isinstance(snap_data, dict) else 0
+        entry = {
+            "label": lbl,
+            "timestamp": round(time.time(), 3),
+            "blocks": blk_cnt,
+            "data": snap_data,
+        }
+        hist.append(entry)
+        return {
+            "id": cid,
+            "label": lbl,
+            "blocks": blk_cnt,
+            "snapshot_count": len(hist),
+        }
+
+    def rollback(self, id: str, label: str) -> Dict[str, Any]:
+        """Restore stored circuit `id` from a previously saved snapshot `label` (or `'latest'`)."""
+        cid = str(id)
+        hist = self._snapshots.get(cid) or []
+        if not hist:
+            raise KeyError(f"No snapshots recorded for circuit_id '{cid}' in rs.store.")
+        target_lbl = str(label)
+        chosen: Optional[Dict[str, Any]] = None
+        if target_lbl == "latest":
+            chosen = hist[-1]
+        else:
+            for entry in reversed(hist):
+                if entry["label"] == target_lbl:
+                    chosen = entry
+                    break
+        if chosen is None:
+            avail = [e["label"] for e in hist]
+            raise KeyError(f"Unknown snapshot label '{target_lbl}' for '{cid}'; available: {avail}")
+        restored = copy.deepcopy(chosen["data"])
+        super().__setitem__(cid, restored)
+        blk_cnt = len(restored.get("blocks") or []) if isinstance(restored, dict) else 0
+        return {
+            "id": cid,
+            "rolled_back_to": chosen["label"],
+            "blocks": blk_cnt,
+        }
+
+    def history(self, id: str) -> Dict[str, Any]:
+        """Return ordered snapshot history metadata for stored circuit `id`."""
+        cid = str(id)
+        hist = self._snapshots.get(cid) or []
+        return {
+            "id": cid,
+            "count": len(hist),
+            "snapshots": [
+                {
+                    "index": idx,
+                    "label": e["label"],
+                    "blocks": e["blocks"],
+                    "timestamp": e["timestamp"],
+                }
+                for idx, e in enumerate(hist)
+            ],
+        }
 
     def summary(self) -> Dict[str, Any]:
         """Return compact inventory of all circuits currently in rs.store."""
@@ -5028,19 +5299,61 @@ class _RsCircuitNs:
                     f"Copper Golem entity requires Java 26.1 / 1.21.9+ (`java_26_1`); unavailable in {eff_ver}.",
                 )
 
+        # 5. Wave 19 Static Structural Checks: Combinational Loops, Piston Push Chains, Static Timing Analysis (STA)
+        loops_rep = detect_combinational_loops(c)
+        for lp in loops_rep.get("loops") or []:
+            first_pos = (lp.get("nodes") or [{}])[0].get("pos") if lp.get("nodes") else None
+            warnings.append(
+                {
+                    "source": "loops",
+                    "code": "combinational_loop",
+                    "pos": first_pos,
+                    "message": (
+                        f"Combinational loop detected ({lp.get('length', 0)} node(s), "
+                        f"period={lp.get('period_gt', 0)} GT, inversions={lp.get('inversions', 0)})."
+                    ),
+                }
+            )
+        push_rep = check_piston_push_chains(c)
+        for pv in push_rep.get("violations") or []:
+            warnings.append(
+                {
+                    "source": "piston_push",
+                    "code": str(pv.get("code") or "piston_push_violation"),
+                    "pos": pv.get("piston_pos"),
+                    "message": str(pv.get("message") or "Piston push-chain violation."),
+                }
+            )
+        timing_rep = analyze_timing_paths(c)
+        for sw in timing_rep.get("reconvergent_skew_warnings") or []:
+            warnings.append(
+                {
+                    "source": "timing",
+                    "code": "reconvergent_skew",
+                    "pos": sw.get("converge_pos"),
+                    "message": str(sw.get("message") or "Reconvergent timing skew detected."),
+                }
+            )
+
         valid = bool(drc_rep.get("valid", True)) and len(errors) == 0
         summary = (
             f"Lint [{c.get('name', 'circuit')}] ({eff_ver}): "
             f"{'PASS' if valid else 'FAIL'} | "
             f"{len(errors)} error(s), {len(warnings)} warning(s), "
             f"{len(portability_warnings)} portability note(s), "
-            f"{len(disconnected_ports)} port issue(s), {len(fluid_risks)} fluid risk(s)."
+            f"{len(disconnected_ports)} port issue(s), {len(fluid_risks)} fluid risk(s), "
+            f"crit_path={int(timing_rep.get('critical_path_gt', 0))} GT, "
+            f"loops={int(loops_rep.get('loop_count', 0))}, "
+            f"push_viols={int(push_rep.get('violation_count', 0))}."
         )
         return {
             "circuit": str(c.get("name") or "circuit"),
             "version": eff_ver,
             "valid": valid,
             "drc": drc_rep,
+            "loops": loops_rep,
+            "piston_push_chains": push_rep,
+            "timing": timing_rep,
             "error_count": len(errors),
             "warning_count": len(warnings),
             "portability_warning_count": len(portability_warnings),
@@ -5468,6 +5781,29 @@ class _RsCircuitNs:
         return check_piston_push_chains(self._srv._resolve_circuit(circuit), push_limit=int(push_limit))
 
     check_push_chains = check_piston_push_chains
+
+    def analyze_timing_paths(self, circuit: Any, target_gt: Optional[int] = None) -> Dict[str, Any]:
+        """Java 1.21.4 Static Timing Analysis (critical path GT, per-output arrival range, slack, reconvergent skew)."""
+        return analyze_timing_paths(
+            self._srv._resolve_circuit(circuit),
+            target_gt=int(target_gt) if target_gt is not None else None,
+        )
+
+    timing = analyze_timing_paths
+
+    def vcd_to_actions(
+        self,
+        vcd_or_path: Any,
+        input_ports: Optional[Any] = None,
+        scale_gt: int = 1,
+    ) -> List[Dict[str, Any]]:
+        """Convert parsed `.vcd` input transitions into an RSEngineMC `actions` stimulus list."""
+        resolved_ports = (
+            self._srv._resolve_circuit(input_ports)
+            if isinstance(input_ports, str) and input_ports in self._srv.circuits
+            else input_ports
+        )
+        return vcd_to_actions(vcd_or_path, input_ports=resolved_ports, scale_gt=int(scale_gt))
 
 
 class _RsSimNs:
@@ -6288,6 +6624,7 @@ class _RsVizNs:
         height: int = 560,
         title: Optional[str] = None,
         show_coords: bool = True,
+        timing: Optional[Any] = None,
         version: Optional[str] = None,
         world_seed: Optional[int] = None,
         output_path: Optional[str] = None,
@@ -6324,6 +6661,7 @@ class _RsVizNs:
             height=int(height),
             title=title or str(c_eff.get("name") or "Circuit"),
             show_coords=bool(show_coords),
+            timing=timing,
         )
         svg_bytes = len(svg_text.encode("utf-8"))
         saved_to: Optional[str] = None
@@ -6465,12 +6803,13 @@ class _RsVizNs:
         width: int = 720,
         height: int = 440,
         title: Optional[str] = None,
+        timing: Optional[Any] = None,
         output_path: Optional[str] = None,
         attach: bool = False,
     ) -> Dict[str, Any]:
-        """Render a flat-CAD layered DAG/grid SVG of `analyze_redstone_nets()`."""
+        """Render a flat-CAD layered DAG/grid SVG of `analyze_redstone_nets()` with optional STA timing overlay."""
         c = self._srv._resolve_circuit(circuit)
-        svg_text = render_netlist_svg(c, width=int(width), height=int(height), title=title)
+        svg_text = render_netlist_svg(c, width=int(width), height=int(height), title=title, timing=timing)
         saved_to: Optional[str] = None
         if output_path:
             out_p = Path(output_path)
@@ -6492,6 +6831,47 @@ class _RsVizNs:
         return res
 
     render_netlist_svg = netlist_svg
+
+    def waveform_diff_svg(
+        self,
+        expected: Any,
+        actual: Any,
+        tol_gt: int = 0,
+        width: int = 820,
+        row_height: int = 34,
+        title: Optional[str] = None,
+        output_path: Optional[str] = None,
+        attach: bool = False,
+    ) -> Dict[str, Any]:
+        """Render a flat-CAD SVG comparing expected (dashed cyan) vs actual (solid green) waveforms with crimson mismatch columns."""
+        svg_text = render_waveform_diff_svg(
+            expected,
+            actual,
+            tol_gt=int(tol_gt),
+            width=int(width),
+            row_height=int(row_height),
+            title=title,
+        )
+        saved_to: Optional[str] = None
+        if output_path:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(svg_text, encoding="utf-8")
+            saved_to = str(out_p.resolve())
+        res: Dict[str, Any] = {
+            "tol_gt": int(tol_gt),
+            "width": int(width),
+            "svg_bytes": len(svg_text.encode("utf-8")),
+            "saved_to": saved_to,
+        }
+        if attach:
+            self.attach_svg(svg_text, title=title or "Waveform Diff")
+            res["image_attached"] = True
+        else:
+            res["svg"] = svg_text
+        return res
+
+    render_waveform_diff_svg = waveform_diff_svg
 
 
 class _RsVerifyNs:
@@ -6627,13 +7007,17 @@ class _RsVerifyNs:
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         eff_ver = _validate_version_id(version)
-        return self._srv.engine.run_trials(
+        total_tr = max(1, len(trials or []))
+        self._srv.emit_progress(0, total_tr, f"run_trials starting ({total_tr} trial(s))")
+        rep = self._srv.engine.run_trials(
             self._srv._resolve_circuit(circuit),
             trials=trials,
             version=eff_ver,
             max_threads=int(max_threads) if max_threads is not None else 16,
             world_seed=world_seed,
         )
+        self._srv.emit_progress(total_tr, total_tr, f"run_trials complete ({rep.get('passed', 0)}/{total_tr} passed)")
+        return rep
 
     def fsm(
         self,
@@ -6968,8 +7352,13 @@ class _RsVerifyNs:
         if not ver_list:
             raise ValueError("parity_matrix requires at least one Minecraft version.")
         baseline_ver = ver_list[0]
+        total_steps = len(ver_list) + (2 if (spec is not None and str(spec).strip()) else 1)
+        done_steps = 0
+        self._srv.emit_progress(0, total_steps, f"parity_matrix starting ({len(ver_list)} versions)")
 
         diff_rep = self.diff_versions(c, versions=ver_list, ticks=int(ticks), actions=actions, seed=int(seed))
+        done_steps += 1
+        self._srv.emit_progress(done_steps, total_steps, "parity_matrix behavioral diff complete")
         cv_rep: Optional[Dict[str, Any]] = None
         cv_by_ver: Dict[str, Dict[str, Any]] = {}
         if spec is not None and str(spec).strip():
@@ -6977,10 +7366,14 @@ class _RsVerifyNs:
             for ent in cv_rep.get("entries") or []:
                 if isinstance(ent, dict) and ent.get("version"):
                     cv_by_ver[str(ent["version"])] = ent
+            done_steps += 1
+            self._srv.emit_progress(done_steps, total_steps, "parity_matrix cross_version proof complete")
 
         lint_by_ver: Dict[str, Dict[str, Any]] = {}
         for ver in ver_list:
             lint_by_ver[ver] = self._srv._rs_api.circuit.lint(c, version=ver)
+            done_steps += 1
+            self._srv.emit_progress(done_steps, total_steps, f"parity_matrix lint {ver}")
         baseline_lint = lint_by_ver[baseline_ver]
 
         diff_by_ver = {str(d["version"]): d for d in (diff_rep.get("diffs") or []) if isinstance(d, dict)}
@@ -7279,11 +7672,16 @@ def batch_test_files(
     trials_suffix: str = ".trials.json",
     max_threads: int = 8,
     fail_fast: bool = False,
+    disallow_loops: bool = False,
+    max_push_violations: Optional[int] = None,
+    max_critical_path_gt: Optional[int] = None,
+    progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Discover and CI-test schematics/circuits across a directory, glob, or path list.
 
     Loads each file via `load_any_schematic`, runs DRC/portability lint (when `run_lint=True`),
     runs inline or sidecar (`<stem>.trials.json`, `<stem>.spec.json`) specs & parallel trials,
+    enforces optional CI gates (`disallow_loops`, `max_push_violations`, `max_critical_path_gt`),
     and optionally runs cross-version verification or behavioral diff.
     """
     t0 = time.perf_counter()
@@ -7301,9 +7699,12 @@ def batch_test_files(
     skipped_count = 0
     stopped_early = False
 
+    if callable(progress_cb):
+        progress_cb(0, max(1, len(files)), f"batch_test_files starting ({len(files)} file(s))")
+
     srv = RedstoneMcpServer(mode="code", engine=engine)
     try:
-        for fpath in files:
+        for file_idx, fpath in enumerate(files, start=1):
             ft0 = time.perf_counter()
             file_failures: List[str] = []
             file_warnings: List[str] = []
@@ -7493,6 +7894,66 @@ def batch_test_files(
                             f"max_chunk_crossings: found {cc_cnt} chunk-boundary crossing(s), max allowed {max_cc}"
                         )
 
+                # 8. Wave 19 CI Gate: disallow_loops
+                eff_disallow_loops = bool(disallow_loops or sidecar.get("disallow_loops", False))
+                if eff_disallow_loops:
+                    lp_rep_ci = detect_combinational_loops(circuit)
+                    lp_cnt = int(lp_rep_ci.get("loop_count", 0))
+                    lp_ok = lp_cnt == 0
+                    checks["loops"] = {
+                        "has_loops": bool(lp_rep_ci.get("has_loops", False)),
+                        "loop_count": lp_cnt,
+                        "min_period_gt": lp_rep_ci.get("min_period_gt"),
+                        "passed": lp_ok,
+                    }
+                    if not lp_ok:
+                        file_failures.append(
+                            f"disallow_loops: found {lp_cnt} combinational loop(s) (min_period_gt={lp_rep_ci.get('min_period_gt')})"
+                        )
+
+                # 9. Wave 19 CI Gate: max_push_violations
+                eff_max_push = (
+                    int(max_push_violations)
+                    if max_push_violations is not None
+                    else (int(sidecar["max_push_violations"]) if sidecar.get("max_push_violations") is not None else None)
+                )
+                if eff_max_push is not None:
+                    pc_rep_ci = check_piston_push_chains(circuit)
+                    pv_cnt = int(pc_rep_ci.get("violation_count", 0))
+                    pv_ok = pv_cnt <= eff_max_push
+                    checks["piston_push_chains"] = {
+                        "piston_count": int(pc_rep_ci.get("piston_count", 0)),
+                        "violation_count": pv_cnt,
+                        "max_allowed": eff_max_push,
+                        "passed": pv_ok,
+                    }
+                    if not pv_ok:
+                        file_failures.append(
+                            f"max_push_violations: found {pv_cnt} piston push-chain violation(s), max allowed {eff_max_push}"
+                        )
+
+                # 10. Wave 19 CI Gate: max_critical_path_gt (STA)
+                eff_max_crit = (
+                    int(max_critical_path_gt)
+                    if max_critical_path_gt is not None
+                    else (int(sidecar["max_critical_path_gt"]) if sidecar.get("max_critical_path_gt") is not None else None)
+                )
+                if eff_max_crit is not None:
+                    sta_rep_ci = analyze_timing_paths(circuit, target_gt=eff_max_crit)
+                    cp_gt = int(sta_rep_ci.get("critical_path_gt", 0))
+                    cp_ok = cp_gt <= eff_max_crit
+                    checks["timing"] = {
+                        "critical_path_gt": cp_gt,
+                        "target_gt": eff_max_crit,
+                        "worst_slack_gt": sta_rep_ci.get("worst_slack_gt"),
+                        "skew_warning_count": int(sta_rep_ci.get("skew_warning_count", 0)),
+                        "passed": cp_ok,
+                    }
+                    if not cp_ok:
+                        file_failures.append(
+                            f"max_critical_path_gt: critical path {cp_gt} GT exceeds max allowed {eff_max_crit} GT"
+                        )
+
             except Exception as exc:
                 file_failures.append(f"error: {exc}")
 
@@ -7518,6 +7979,8 @@ def batch_test_files(
                     "warnings": file_warnings,
                 }
             )
+            if callable(progress_cb):
+                progress_cb(file_idx, max(1, len(files)), f"tested {fpath.name} ({'PASS' if file_passed else 'FAIL'})")
             if fail_fast and not file_passed:
                 stopped_early = True
                 skipped_count = max(0, len(files) - len(results))
@@ -7563,6 +8026,9 @@ class _RsTrialsNs:
         trials_suffix: str = ".trials.json",
         max_threads: int = 8,
         fail_fast: bool = False,
+        disallow_loops: bool = False,
+        max_push_violations: Optional[int] = None,
+        max_critical_path_gt: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Run batch schematic/circuit CI tests over a directory, glob, or file list."""
         return batch_test_files(
@@ -7576,6 +8042,10 @@ class _RsTrialsNs:
             trials_suffix=trials_suffix,
             max_threads=int(max_threads),
             fail_fast=bool(fail_fast),
+            disallow_loops=bool(disallow_loops),
+            max_push_violations=int(max_push_violations) if max_push_violations is not None else None,
+            max_critical_path_gt=int(max_critical_path_gt) if max_critical_path_gt is not None else None,
+            progress_cb=self._srv.emit_progress,
         )
 
     def run(
@@ -7587,13 +8057,17 @@ class _RsTrialsNs:
         world_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         eff_ver = _validate_version_id(version)
-        return self._srv.engine.run_trials(
+        total_tr = max(1, len(trials or []))
+        self._srv.emit_progress(0, total_tr, f"run_trials starting ({total_tr} trial(s))")
+        rep = self._srv.engine.run_trials(
             self._srv._resolve_circuit(circuit),
             trials=trials,
             version=eff_ver,
             max_threads=int(max_threads) if max_threads is not None else 16,
             world_seed=world_seed,
         )
+        self._srv.emit_progress(total_tr, total_tr, f"run_trials complete ({rep.get('passed', 0)}/{total_tr} passed)")
+        return rep
 
     def sweep_seeds(
         self,
@@ -7803,7 +8277,9 @@ class _RsOptimizeNs:
         )
         ts = tuple(int(v) for v in tile_stride) if tile_stride is not None else None
         eb = _normalize_bounds_pair(editable_bounds)
-        return self._srv.engine.hill_climb(
+        total_steps = max(1, int(steps))
+        self._srv.emit_progress(0, total_steps, f"hill_climb starting ({total_steps} steps, objective={objective})")
+        rep = self._srv.engine.hill_climb(
             self._srv._resolve_circuit(circuit),
             spec=spec,
             objective=objective,
@@ -7818,6 +8294,8 @@ class _RsOptimizeNs:
             vectors=vectors,
             settle_ticks=int(settle_ticks) if settle_ticks is not None else None,
         )
+        self._srv.emit_progress(total_steps, total_steps, "hill_climb complete")
+        return rep
 
     def tnt_cannon(
         self,
@@ -7939,7 +8417,9 @@ class _RsBenchNs:
             raise TypeError(f"bench.batch expects a list or dict of circuits/template names, got {type(circuits).__name__}")
 
         entries: List[Dict[str, Any]] = []
-        for label_opt, item in items_iter:
+        total_items = max(1, len(items_iter))
+        self._srv.emit_progress(0, total_items, f"bench.batch starting ({len(items_iter)} circuit(s))")
+        for b_idx, (label_opt, item) in enumerate(items_iter, start=1):
             if isinstance(item, str):
                 if item in self._srv.circuits:
                     c = self._srv.circuits[item]
@@ -7986,6 +8466,7 @@ class _RsBenchNs:
                     "elapsed_ms": round(elapsed_ms, 2),
                 }
             )
+            self._srv.emit_progress(b_idx, total_items, f"bench.batch {cname} complete")
 
         compiled_entries = [e for e in entries if e["compiled"] and e["jit_tps"] > 0]
         fastest = max(compiled_entries, key=lambda e: e["jit_tps"])["name"] if compiled_entries else None
@@ -8367,6 +8848,94 @@ class _RsTimelineNs:
         item: str,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_compost_item(int(timeline_id), pos, str(item))
+
+    # --- Wave 19 Timeline RPCs ---
+
+    def launch_lingering(
+        self,
+        timeline_id: int,
+        action: str = "throw",
+        kind: str = "lingering_potion",
+        pos: Sequence[float] = (0.5, 1.0, 0.5),
+        vel: Optional[Sequence[float]] = None,
+        potion: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_launch_lingering(
+            int(timeline_id),
+            action=action,
+            kind=kind,
+            pos=pos,
+            vel=vel,
+            potion=potion,
+        )
+
+    def interact_cauldron(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        action: str = "fill",
+        potion: Optional[str] = None,
+        arrow_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_cauldron(
+            int(timeline_id),
+            pos=pos,
+            action=action,
+            potion=potion,
+            arrow_count=arrow_count,
+        )
+
+    def harvest_beehive(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        tool: str = "shears",
+        source: str = "player",
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_harvest_beehive(
+            int(timeline_id),
+            pos=pos,
+            tool=tool,
+            source=source,
+        )
+
+    def interact_bookshelf(
+        self,
+        timeline_id: int,
+        pos: Sequence[int],
+        slot: Optional[int] = None,
+        book: Optional[str] = None,
+        lectern_action: Optional[str] = None,
+        page: Optional[int] = None,
+        total_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_interact_bookshelf(
+            int(timeline_id),
+            pos=pos,
+            slot=slot,
+            book=book,
+            lectern_action=lectern_action,
+            page=page,
+            total_pages=total_pages,
+        )
+
+    def trigger_mob_combat(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        action: str = "attack",
+        target_pos: Optional[Sequence[float]] = None,
+        spell: Optional[str] = None,
+        deterministic_stun: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_trigger_mob_combat(
+            int(timeline_id),
+            entity_id=entity_id,
+            action=action,
+            target_pos=target_pos,
+            spell=spell,
+            deterministic_stun=deterministic_stun,
+        )
 
     def parse_vcd(self, text_or_path: str) -> Dict[str, Any]:
         """Parse an IEEE 1364 `.vcd` file path or VCD text into structured channels and transitions."""
@@ -8856,6 +9425,47 @@ class _RsIoNs:
         """Parse an IEEE 1364 `.vcd` file path or VCD text."""
         return parse_vcd(text_or_path)
 
+    def inspect_region_mca(self, path: str) -> Dict[str, Any]:
+        """Inspect an Anvil `.mca` region file or Minecraft world `region/` directory."""
+        return inspect_region_mca(path)
+
+    def write_region_mca(
+        self,
+        circuit: Any,
+        path: str,
+        origin: Sequence[int] = (0, 64, 0),
+        data_version: int = 4189,
+    ) -> Dict[str, Any]:
+        """Write an RSEngineMC circuit to a valid Java 1.21.4 Anvil `.mca` region file."""
+        c = self._srv._resolve_circuit(circuit)
+        orig = (int(origin[0]), int(origin[1]), int(origin[2]))
+        out_p = write_region_mca(c, path, origin=orig, data_version=int(data_version))
+        return {
+            "path": str(out_p.resolve()),
+            "origin": list(orig),
+            "data_version": int(data_version),
+            "file_bytes": out_p.stat().st_size,
+        }
+
+    def inject_region_mca(
+        self,
+        circuit: Any,
+        world_or_region_dir: str,
+        origin: Sequence[int] = (0, 64, 0),
+        preserve_existing: bool = True,
+        data_version: int = 4189,
+    ) -> Dict[str, Any]:
+        """Inject an RSEngineMC circuit into a Minecraft world or `region/` directory."""
+        c = self._srv._resolve_circuit(circuit)
+        orig = (int(origin[0]), int(origin[1]), int(origin[2]))
+        return inject_region_mca(
+            c,
+            world_or_region_dir,
+            origin=orig,
+            preserve_existing=bool(preserve_existing),
+            data_version=int(data_version),
+        )
+
     def export(
         self,
         circuit: Any,
@@ -9226,6 +9836,42 @@ class RedstoneMcpServer:
         self._open_handles: Dict[str, set] = {"sim": set(), "timeline": set(), "jit": set()}
         self._template_count_cache: Optional[int] = None
         self._template_names_cache: Optional[set] = None
+        self._progress_local = threading.local()
+        self._progress_callback: Optional[Any] = None
+        self._recent_progress: List[Dict[str, Any]] = []
+
+    def emit_progress(
+        self,
+        progress: float,
+        total: Optional[float] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        """Emit an MCP `notifications/progress` event if the current call supplied `_meta.progressToken`."""
+        token = getattr(self._progress_local, "progress_token", None)
+        if token is None:
+            return
+        params_p: Dict[str, Any] = {
+            "progressToken": token,
+            "progress": int(progress) if float(progress).is_integer() else float(progress),
+        }
+        if total is not None:
+            params_p["total"] = int(total) if float(total).is_integer() else float(total)
+        if message is not None:
+            params_p["message"] = str(message)
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": params_p,
+        }
+        self._recent_progress.append(notif)
+        if len(self._recent_progress) > 256:
+            self._recent_progress = self._recent_progress[-128:]
+        cb = self._progress_callback
+        if callable(cb):
+            try:
+                cb(notif)
+            except Exception:
+                pass
 
     def _track_handle(self, kind: str, hid: int) -> None:
         h = int(hid)
@@ -9903,6 +10549,34 @@ class RedstoneMcpServer:
                         {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}
                     ]
                 }
+            if view == "timing":
+                payload = analyze_timing_paths(circuit)
+                return {
+                    "contents": [
+                        {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}
+                    ]
+                }
+            if view == "drc":
+                eff_ver = str(circuit.get("version") or "java_1_21_4")
+                drc_e = self.engine.drc(circuit, version=eff_ver)
+                loops_e = detect_combinational_loops(circuit)
+                push_e = check_piston_push_chains(circuit)
+                nets_e = analyze_redstone_nets(circuit)
+                payload = {
+                    "circuit": str(circuit.get("name") or cid),
+                    "version": eff_ver,
+                    "valid": bool(drc_e.get("valid", True)),
+                    "drc": drc_e,
+                    "loops": loops_e,
+                    "piston_push_chains": push_e,
+                    "dead_wire_count": int((nets_e.get("stats") or {}).get("dead_wire_count", 0)),
+                    "dead_wire_warnings": list(nets_e.get("dead_wire_warnings") or []),
+                }
+                return {
+                    "contents": [
+                        {"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}
+                    ]
+                }
             raise _ResourceNotFoundError(f"Unknown analysis view '{view}' in URI: {uri}")
         raise _ResourceNotFoundError(f"Unknown resource URI: {uri}")
 
@@ -10479,6 +11153,12 @@ class RedstoneMcpServer:
         if method == "tools/call":
             tname = params.get("name", "")
             targs = params.get("arguments") or {}
+            meta_obj = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
+            if meta_obj is None and isinstance(targs, dict) and isinstance(targs.get("_meta"), dict):
+                meta_obj = targs.get("_meta")
+            prog_tok = meta_obj.get("progressToken") if isinstance(meta_obj, dict) else None
+            prev_tok = getattr(self._progress_local, "progress_token", None)
+            self._progress_local.progress_token = prog_tok
             try:
                 if tname == "execute":
                     payload, compact_text, attached_svgs, unwrapped_ascii = self._tool_execute_full(
@@ -10580,6 +11260,8 @@ class RedstoneMcpServer:
                         "isError": True,
                     },
                 }
+            finally:
+                self._progress_local.progress_token = prev_tok
         return {
             "jsonrpc": "2.0",
             "id": mid,
@@ -10643,9 +11325,63 @@ def start_http_server(
     port: int = 4312,
     mode: str = "code",
 ) -> Tuple[ThreadingHTTPServer, RedstoneMcpServer]:
-    """Create and bind a loopback Streamable HTTP MCP server returning `(httpd, mcp_server)`."""
+    """Create and bind a loopback Streamable HTTP MCP server returning `(httpd, mcp_server)`.
+
+    Supports:
+      - `POST /mcp` (JSON-RPC 2.0 single/batch with `Mcp-Session-Id` header)
+      - `GET /mcp` with `Accept: text/event-stream` (SSE stream routed by `Mcp-Session-Id`
+        emitting live `notifications/progress` events when `_meta.progressToken` is supplied)
+      - `DELETE /mcp` (session cleanup & SSE termination)
+      - `GET /health`
+    """
     mcp = RedstoneMcpServer(mode=mode)
     session_id = str(uuid.uuid4())
+    stop_event = threading.Event()
+    sse_lock = threading.Lock()
+    sse_sessions: Dict[str, List[queue.Queue]] = {session_id: []}
+
+    def _broadcast_sse(sid: str, notif: Dict[str, Any]) -> None:
+        with sse_lock:
+            targets = list(sse_sessions.get(sid) or [])
+        for q in targets:
+            try:
+                q.put_nowait(notif)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(notif)
+                except Exception:
+                    pass
+
+    def _close_sse_session(sid: Optional[str] = None) -> None:
+        with sse_lock:
+            if sid is None:
+                queues_to_wake = [q for ql in sse_sessions.values() for q in ql]
+            else:
+                queues_to_wake = list(sse_sessions.get(sid) or [])
+        for q in queues_to_wake:
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
+
+    def _on_progress(notif: Dict[str, Any]) -> None:
+        target_sid = getattr(mcp._progress_local, "session_id", None) or session_id
+        _broadcast_sse(str(target_sid), notif)
+
+    mcp._progress_callback = _on_progress
+
+    class _SseThreadingHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def shutdown(self) -> None:
+            stop_event.set()
+            _close_sse_session(None)
+            super().shutdown()
 
     class _McpHttpHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -10665,7 +11401,7 @@ def start_http_server(
                     "Access-Control-Allow-Origin": origin,
                     "Vary": "Origin",
                     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+                    "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
                     "Access-Control-Expose-Headers": "Mcp-Session-Id",
                 }
             return {}
@@ -10707,17 +11443,76 @@ def start_http_server(
                         "mode": mcp.mode,
                         "protocol": _SUPPORTED_PROTOCOL_VERSIONS[1],
                         "store_count": len(mcp.circuits),
+                        "session_id": session_id,
                     },
                 )
                 return
             if path == "/mcp":
-                self._send_json(
-                    405,
-                    {"ok": False, "error": "SSE GET stream not used; POST JSON-RPC 2.0 to /mcp"},
-                    extra_headers={"Allow": "POST, DELETE, OPTIONS"},
-                )
+                accept_hdr = (self.headers.get("Accept") or "").lower()
+                if "text/event-stream" not in accept_hdr:
+                    self._send_json(
+                        405,
+                        {"ok": False, "error": "GET /mcp SSE stream requires Accept: text/event-stream; POST JSON-RPC 2.0 to /mcp"},
+                        extra_headers={"Allow": "GET, POST, DELETE, OPTIONS"},
+                    )
+                    return
+                req_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+                if req_sid and req_sid != session_id:
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": f"Unknown Mcp-Session-Id '{req_sid}'"},
+                    )
+                    return
+                target_sid = req_sid or session_id
+                sub_q: queue.Queue = queue.Queue(maxsize=256)
+                with sse_lock:
+                    sse_sessions.setdefault(target_sid, []).append(sub_q)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Mcp-Session-Id", target_sid)
+                    for k, v in self._cors_headers().items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(f": connected session={target_sid}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    ev_id = 0
+                    idle_ticks = 0
+                    while not stop_event.is_set():
+                        try:
+                            item = sub_q.get(timeout=0.05)
+                        except queue.Empty:
+                            idle_ticks += 1
+                            if idle_ticks >= 300:
+                                idle_ticks = 0
+                                try:
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                    break
+                            continue
+                        if item is None:
+                            break
+                        idle_ticks = 0
+                        ev_id += 1
+                        payload_line = json.dumps(item, separators=(",", ":"))
+                        chunk = f"id: {ev_id}\nevent: message\ndata: {payload_line}\n\n".encode("utf-8")
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                            break
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    with sse_lock:
+                        ql = sse_sessions.get(target_sid)
+                        if ql and sub_q in ql:
+                            ql.remove(sub_q)
                 return
-            self._send_json(404, {"ok": False, "error": "Not found; use GET /health or POST /mcp"})
+            self._send_json(404, {"ok": False, "error": "Not found; use GET /health, GET /mcp (SSE), or POST /mcp"})
 
         def do_DELETE(self) -> None:  # noqa: N802
             if not self._check_origin():
@@ -10725,6 +11520,8 @@ def start_http_server(
             if self.path.split("?", 1)[0] != "/mcp":
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
+            req_sid = (self.headers.get("Mcp-Session-Id") or "").strip() or session_id
+            _close_sse_session(req_sid)
             mcp.close_session_handles()
             self.send_response(204)
             for k, v in self._cors_headers().items():
@@ -10762,40 +11559,47 @@ def start_http_server(
                 )
                 return
 
-            sess_hdr = {"Mcp-Session-Id": session_id}
-            if isinstance(payload, list):
-                out = []
-                for item in payload:
-                    if isinstance(item, dict):
-                        r = mcp.handle_jsonrpc(item)
-                        if r is not None:
-                            out.append(r)
-                if not out:
+            req_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+            active_sid = req_sid if (req_sid == session_id) else session_id
+            sess_hdr = {"Mcp-Session-Id": active_sid}
+            prev_sid = getattr(mcp._progress_local, "session_id", None)
+            mcp._progress_local.session_id = active_sid
+            try:
+                if isinstance(payload, list):
+                    out = []
+                    for item in payload:
+                        if isinstance(item, dict):
+                            r = mcp.handle_jsonrpc(item)
+                            if r is not None:
+                                out.append(r)
+                    if not out:
+                        self.send_response(202)
+                        self.send_header("Mcp-Session-Id", active_sid)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(200, out, extra_headers=sess_hdr)
+                    return
+
+                if not isinstance(payload, dict):
+                    self._send_json(
+                        400,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}},
+                    )
+                    return
+
+                resp = mcp.handle_jsonrpc(payload)
+                if resp is None:
                     self.send_response(202)
-                    self.send_header("Mcp-Session-Id", session_id)
+                    self.send_header("Mcp-Session-Id", active_sid)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                self._send_json(200, out, extra_headers=sess_hdr)
-                return
+                self._send_json(200, resp, extra_headers=sess_hdr)
+            finally:
+                mcp._progress_local.session_id = prev_sid
 
-            if not isinstance(payload, dict):
-                self._send_json(
-                    400,
-                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}},
-                )
-                return
-
-            resp = mcp.handle_jsonrpc(payload)
-            if resp is None:
-                self.send_response(202)
-                self.send_header("Mcp-Session-Id", session_id)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self._send_json(200, resp, extra_headers=sess_hdr)
-
-    httpd = ThreadingHTTPServer((host, int(port)), _McpHttpHandler)
+    httpd = _SseThreadingHTTPServer((host, int(port)), _McpHttpHandler)
     return httpd, mcp
 
 

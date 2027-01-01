@@ -9952,6 +9952,1140 @@ result = {{
                         dict,
                     )
 
+    # =========================================================================
+    # WAVE 19 TESTS (#40..#46)
+    # =========================================================================
+
+    def test_40_wave19_anvil_mca_write_inspect_inject_roundtrip(self) -> None:
+        from rsforge import (
+            extract_region_mca,
+            inject_region_mca,
+            inspect_region_mca,
+            inspect_schematic,
+            write_region_mca,
+        )
+
+        # Multi-chunk circuit spanning X=0..18 with blocks, waterlogged stairs, chest inventory,
+        # lectern (has_book, page, total_pages), chiseled_bookshelf, and Wave 19 entities.
+        circ = {
+            "name": "w19_anvil_rt",
+            "version": "java_1_21_4",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "smooth_stone"},
+                {"pos": [1, 0, 0], "type": "lever", "powered": True, "attached": "down"},
+                {"pos": [2, 0, 0], "type": "repeater", "facing": "east", "delay": 3},
+                {"pos": [3, 0, 0], "type": "container", "kind": "chest", "props": {"facing": "north", "type": "single"}},
+                {
+                    "pos": [4, 0, 0],
+                    "type": "container",
+                    "kind": "lectern",
+                    "has_book": True,
+                    "page": 3,
+                    "total_pages": 10,
+                    "props": {"facing": "east", "has_book": "true"},
+                },
+                {
+                    "pos": [5, 0, 0],
+                    "type": "chiseled_bookshelf",
+                    "last_interacted_slot": 2,
+                    "props": {
+                        "facing": "south",
+                        "slot_0_occupied": "true",
+                        "slot_1_occupied": "false",
+                        "slot_2_occupied": "true",
+                        "slot_3_occupied": "false",
+                        "slot_4_occupied": "false",
+                        "slot_5_occupied": "false",
+                    },
+                },
+                {"pos": [6, 0, 0], "type": "oak_stairs", "waterlogged": True, "props": {"facing": "east", "half": "bottom", "shape": "straight"}},
+                {"pos": [17, 0, 1], "type": "lamp", "lit": False},
+            ],
+            "inventories": [
+                {
+                    "pos": [3, 0, 0],
+                    "size": 27,
+                    "is_shulker": False,
+                    "slots": [{"slot": 0, "item": "redstone", "count": 42}],
+                }
+            ],
+            "waterlogged": [[6, 0, 0]],
+            "entities": [
+                {"type": "mob", "mob": "goat", "pos": [1.5, 1.0, 2.5], "has_left_horn": False, "has_right_horn": True, "is_screaming_goat": True},
+                {"type": "mob", "mob": "pufferfish", "pos": [2.5, 1.0, 2.5], "puff_state": 2},
+                {"type": "area_effect_cloud", "pos": [4.5, 1.0, 2.5], "radius": 3.0, "duration": 600, "wait_time": 10, "reapplication_delay": 20, "effect": "poison", "is_dragon_breath": True},
+                {"type": "evoker_fangs", "pos": [5.5, 1.0, 2.5], "warmup": 8, "life": 22, "owner_id": 99},
+                {"type": "dragon_fireball", "pos": [17.5, 2.0, 1.5], "vel": [0.1, 0.0, 0.0]},
+            ],
+            "inputs": [{"name": "IN", "pos": [1, 0, 0]}],
+            "outputs": [{"name": "OUT", "pos": [17, 0, 1]}],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mca_path = td_p / "r.0.0.mca"
+            written = write_region_mca(circ, mca_path, origin=(0, 64, 0), data_version=4189)
+            self.assertEqual(written, mca_path)
+            raw_size = mca_path.stat().st_size
+            self.assertGreaterEqual(raw_size, 12288)
+            self.assertEqual(raw_size % 4096, 0)
+
+            # Fast inspect_region_mca + inspect_schematic auto-dispatch
+            insp = inspect_region_mca(mca_path)
+            self.assertEqual(insp["format"], "anvil_mca")
+            self.assertEqual(insp["DataVersion"], 4189)
+            self.assertEqual(insp["chunk_count"], 2)
+            self.assertEqual(insp["populated_chunks"], [[0, 0], [1, 0]])
+            self.assertEqual(insp["y_section_range"], [4, 4])
+            self.assertGreaterEqual(insp["block_entity_count"], 3)
+            self.assertEqual(insp["entity_count"], 5)
+            self.assertLess(insp["elapsed_ms"], 250.0)
+            self.assertEqual(inspect_schematic(mca_path)["chunk_count"], 2)
+
+            # Exact round-trip via extract_region_mca
+            ext = extract_region_mca(mca_path, ((0, 64, 0), (18, 67, 4)))
+            by_pos = {tuple(b["pos"]): b for b in ext["blocks"]}
+            self.assertEqual(len(by_pos), 8)
+            self.assertEqual(by_pos[(2, 0, 0)]["type"], "repeater")
+            self.assertEqual(by_pos[(2, 0, 0)]["delay"], 3)
+            self.assertEqual(by_pos[(4, 0, 0)]["page"], 3)
+            self.assertEqual(by_pos[(4, 0, 0)]["total_pages"], 10)
+            self.assertTrue(by_pos[(4, 0, 0)]["has_book"])
+            self.assertEqual(by_pos[(5, 0, 0)]["last_interacted_slot"], 2)
+            self.assertEqual(by_pos[(5, 0, 0)]["props"]["slot_0_occupied"], "true")
+            self.assertEqual(by_pos[(5, 0, 0)]["props"]["slot_2_occupied"], "true")
+            self.assertIn([6, 0, 0], ext.get("waterlogged") or [])
+            inv_map = {tuple(iv["pos"]): iv for iv in (ext.get("inventories") or [])}
+            self.assertEqual(inv_map[(3, 0, 0)]["slots"][0]["item"], "redstone")
+            self.assertEqual(inv_map[(3, 0, 0)]["slots"][0]["count"], 42)
+            self.assertEqual(len(ext.get("entities") or []), 5)
+
+            # inject_region_mca preserve_existing=True vs False
+            world_dir = td_p / "world_save"
+            inj1 = inject_region_mca(circ, world_dir, origin=(0, 64, 0), preserve_existing=True)
+            self.assertEqual(inj1["block_count"], 8)
+            self.assertEqual(len(inj1["chunks_written"]), 2)
+
+            patch_circ = {
+                "name": "patch_add",
+                "blocks": [{"pos": [0, 0, 0], "type": "redstone_block"}],
+            }
+            inj2 = inject_region_mca(patch_circ, world_dir, origin=(10, 64, 2), preserve_existing=True)
+            self.assertEqual(inj2["block_count"], 1)
+            ext_merged = extract_region_mca(world_dir, ((0, 64, 0), (18, 67, 4)))
+            merged_pos = {tuple(b["pos"]): b for b in ext_merged["blocks"]}
+            self.assertIn((0, 0, 0), merged_pos)
+            self.assertIn((10, 0, 2), merged_pos)
+            self.assertEqual(merged_pos[(10, 0, 2)]["type"], "redstone_block")
+
+            # preserve_existing=False replaces touched chunk cleanly
+            inject_region_mca(patch_circ, world_dir, origin=(10, 64, 2), preserve_existing=False)
+            ext_over = extract_region_mca(world_dir, ((0, 64, 0), (15, 67, 4)))
+            over_pos = {tuple(b["pos"]): b for b in ext_over["blocks"]}
+            self.assertNotIn((0, 0, 0), over_pos)
+            self.assertIn((10, 0, 2), over_pos)
+
+    def test_41_wave19_sponge_v3_biomes_multiregion_and_entity_parity(self) -> None:
+        from rsforge import (
+            crop_circuit,
+            export_litematic,
+            export_sponge_schem,
+            extract_region_mca,
+            inspect_schematic,
+            load_legacy_schematic,
+            load_litematic,
+            load_schem,
+            load_structure_nbt,
+            mirror_circuit,
+            rotate_circuit,
+            save_structure_nbt,
+            write_region_mca,
+        )
+        from rsforge.schematics import (
+            TAG_COMPOUND,
+            _serialize_entity_nbt,
+            nbt_byte_array,
+            nbt_int,
+            nbt_list,
+            nbt_short,
+            nbt_str,
+            write_nbt_bytes,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. Sponge .schem v3 Biomes.{Palette,Data} round-trip
+            base_c = {
+                "name": "biome_test",
+                "blocks": [
+                    {"pos": [0, 0, 0], "type": "smooth_stone"},
+                    {"pos": [1, 0, 0], "type": "sand"},
+                    {"pos": [2, 0, 0], "type": "pale_oak_planks"},
+                ],
+            }
+            p_v3 = td_p / "biomes_v3.schem"
+            export_sponge_schem(
+                base_c,
+                p_v3,
+                version=3,
+                biomes={
+                    "default": "minecraft:plains",
+                    (1, 0, 0): "minecraft:desert",
+                    (2, 0, 0): "minecraft:pale_garden",
+                },
+            )
+            insp_b = inspect_schematic(p_v3)
+            self.assertTrue(insp_b["has_biomes"])
+            self.assertEqual(insp_b["biome_palette_size"], 3)
+            self.assertIn("minecraft:pale_garden", insp_b["biome_palette"])
+
+            loaded_b = load_schem(p_v3)
+            self.assertIn("biomes", loaded_b)
+            self.assertEqual(loaded_b["biomes"]["counts"]["minecraft:desert"], 1)
+            self.assertEqual(loaded_b["biomes"]["counts"]["minecraft:pale_garden"], 1)
+            self.assertEqual(loaded_b["biomes"]["counts"]["minecraft:plains"], 1)
+
+            # Re-export loaded_b without passing biomes= -> preserves biomes automatically
+            p_v3_rt = td_p / "biomes_v3_rt.schem"
+            export_sponge_schem(loaded_b, p_v3_rt, version=3)
+            loaded_b2 = load_schem(p_v3_rt)
+            self.assertEqual(loaded_b2["biomes"]["counts"], loaded_b["biomes"]["counts"])
+
+            # 2. Multi-subregion .litematic preservation across rotate, mirror, crop, export_litematic
+            multi_c = {
+                "name": "multi_reg_test",
+                "blocks": [
+                    {"pos": [0, 0, 0], "type": "smooth_stone"},
+                    {"pos": [1, 0, 0], "type": "repeater", "facing": "east", "delay": 1},
+                    {"pos": [5, 0, 0], "type": "redstone_block"},
+                    {"pos": [6, 0, 0], "type": "lamp"},
+                ],
+            }
+            p_ml = td_p / "multi.litematic"
+            export_litematic(
+                multi_c,
+                p_ml,
+                regions=[
+                    {"name": "DriverStage", "origin": [0, 0, 0], "size": [2, 1, 1]},
+                    {"name": "OutputStage", "origin": [5, 0, 0], "size": [2, 1, 1]},
+                ],
+            )
+            ml_loaded = load_litematic(p_ml)
+            self.assertEqual([r["name"] for r in ml_loaded["regions"]], ["DriverStage", "OutputStage"])
+
+            ml_rot = rotate_circuit(ml_loaded, 90)
+            self.assertEqual([r["name"] for r in ml_rot["regions"]], ["DriverStage", "OutputStage"])
+            p_ml_rot = td_p / "multi_rot.litematic"
+            export_litematic(ml_rot, p_ml_rot)
+            insp_rot = inspect_schematic(p_ml_rot)
+            self.assertEqual(insp_rot["region_count"], 2)
+            self.assertEqual(insp_rot["region_names"], ["DriverStage", "OutputStage"])
+
+            ml_mir = mirror_circuit(ml_loaded, "x")
+            self.assertEqual(len(ml_mir["regions"]), 2)
+            p_ml_mir = td_p / "multi_mir.litematic"
+            export_litematic(ml_mir, p_ml_mir)
+            self.assertEqual(inspect_schematic(p_ml_mir)["region_count"], 2)
+
+            ml_crop = crop_circuit(ml_loaded, (0, 0, 0), (2, 1, 1), normalize_origin=True)
+            self.assertEqual([r["name"] for r in ml_crop["regions"]], ["DriverStage"])
+            p_ml_crop = td_p / "multi_crop.litematic"
+            export_litematic(ml_crop, p_ml_crop)
+            self.assertEqual(inspect_schematic(p_ml_crop)["region_names"], ["DriverStage"])
+
+            # 3. Wave 19 entity & block metadata parity across ALL 5 formats
+            # (.litematic, .schem, .schematic, .nbt, .mca)
+            w19_circuit = {
+                "name": "w19_entity_block_parity",
+                "blocks": [
+                    {
+                        "pos": [0, 0, 0],
+                        "type": "container",
+                        "kind": "cauldron",
+                        "_mc_id": "potion_cauldron",
+                        "level": 2,
+                        "signal": 2,
+                        "potion": "healing",
+                        "props": {"level": "2", "potion": "healing"},
+                    },
+                    {
+                        "pos": [1, 0, 0],
+                        "type": "chiseled_bookshelf",
+                        "last_interacted_slot": 4,
+                        "props": {
+                            "facing": "north",
+                            "slot_0_occupied": "true",
+                            "slot_1_occupied": "false",
+                            "slot_2_occupied": "false",
+                            "slot_3_occupied": "false",
+                            "slot_4_occupied": "true",
+                            "slot_5_occupied": "false",
+                        },
+                    },
+                    {
+                        "pos": [2, 0, 0],
+                        "type": "container",
+                        "kind": "lectern",
+                        "has_book": True,
+                        "page": 4,
+                        "total_pages": 12,
+                        "props": {"facing": "south", "has_book": "true"},
+                    },
+                ],
+                "entities": [
+                    {
+                        "type": "mob",
+                        "mob": "goat",
+                        "pos": [0.5, 1.0, 0.5],
+                        "has_left_horn": False,
+                        "has_right_horn": True,
+                        "is_screaming_goat": True,
+                    },
+                    {"type": "mob", "mob": "ocelot", "pos": [1.5, 1.0, 0.5], "trusting": True},
+                    {"type": "mob", "mob": "pufferfish", "pos": [2.5, 1.0, 0.5], "puff_state": 2},
+                    {
+                        "type": "area_effect_cloud",
+                        "pos": [0.5, 1.0, 1.5],
+                        "radius": 3.5,
+                        "radius_per_tick": -0.005,
+                        "radius_on_use": -0.5,
+                        "duration": 600,
+                        "wait_time": 10,
+                        "reapplication_delay": 20,
+                        "effect": "poison",
+                        "is_dragon_breath": True,
+                    },
+                    {
+                        "type": "evoker_fangs",
+                        "pos": [1.5, 1.0, 1.5],
+                        "warmup": 12,
+                        "life": 22,
+                        "owner_id": 77,
+                    },
+                    {"type": "dragon_fireball", "pos": [2.5, 1.0, 1.5], "vel": [0.2, 0.0, 0.0]},
+                    {"type": "mob", "mob": "creeper", "pos": [0.5, 1.0, 2.5], "creeper_swell": 15},
+                    {
+                        "type": "mob",
+                        "mob": "zombie",
+                        "pos": [1.5, 1.0, 2.5],
+                        "offhand_item": "totem_of_undying",
+                        "regeneration_ticks": 900,
+                        "absorption_hp": 8.0,
+                        "strength_ticks": 600,
+                        "resistance_ticks": 400,
+                    },
+                    {"type": "mob", "mob": "vex", "pos": [2.5, 1.0, 2.5], "vex_life_ticks": 720},
+                ],
+            }
+
+            def _assert_w19_entities(loaded: Dict[str, Any], fmt_label: str) -> None:
+                ents = loaded.get("entities") or []
+                by_key: Dict[str, Dict[str, Any]] = {}
+                for e in ents:
+                    k = e.get("mob") if e.get("type") == "mob" else e.get("type")
+                    by_key[str(k)] = e
+                self.assertIn("goat", by_key, fmt_label)
+                self.assertFalse(by_key["goat"]["has_left_horn"], fmt_label)
+                self.assertTrue(by_key["goat"]["has_right_horn"], fmt_label)
+                self.assertTrue(by_key["goat"]["is_screaming_goat"], fmt_label)
+                self.assertIn("ocelot", by_key, fmt_label)
+                self.assertTrue(by_key["ocelot"].get("trusting"), fmt_label)
+                self.assertEqual(by_key["pufferfish"]["puff_state"], 2, fmt_label)
+                aec = by_key["area_effect_cloud"]
+                self.assertAlmostEqual(aec["radius"], 3.5, places=3)
+                self.assertAlmostEqual(aec["radius_per_tick"], -0.005, places=4)
+                self.assertAlmostEqual(aec["radius_on_use"], -0.5, places=3)
+                self.assertEqual(aec["duration"], 600)
+                self.assertEqual(aec["wait_time"], 10)
+                self.assertEqual(aec["reapplication_delay"], 20)
+                self.assertEqual(aec["effect"], "poison")
+                self.assertTrue(aec["is_dragon_breath"])
+                ef = by_key["evoker_fangs"]
+                self.assertEqual(ef["warmup"], 12)
+                self.assertEqual(ef["life"], 22)
+                self.assertEqual(ef["owner_id"], 77)
+                self.assertIn("dragon_fireball", by_key, fmt_label)
+                self.assertEqual(by_key["creeper"]["creeper_swell"], 15, fmt_label)
+                z = by_key["zombie"]
+                self.assertEqual(z["offhand_item"]["item"], "totem_of_undying")
+                self.assertEqual(z["regeneration_ticks"], 900)
+                self.assertAlmostEqual(z["absorption_hp"], 8.0, places=3)
+                self.assertEqual(z["strength_ticks"], 600)
+                self.assertEqual(z["resistance_ticks"], 400)
+                self.assertEqual(by_key["vex"]["vex_life_ticks"], 720)
+
+            def _assert_w19_blocks(loaded: Dict[str, Any], fmt_label: str) -> None:
+                bmap = {tuple(b["pos"]): b for b in (loaded.get("blocks") or [])}
+                cauld = bmap[(0, 0, 0)]
+                self.assertEqual(cauld.get("potion"), "healing", fmt_label)
+                self.assertEqual(cauld.get("level", cauld.get("signal")), 2, fmt_label)
+                bs = bmap[(1, 0, 0)]
+                self.assertEqual(bs.get("last_interacted_slot"), 4, fmt_label)
+                self.assertEqual(bs["props"].get("slot_0_occupied"), "true", fmt_label)
+                self.assertEqual(bs["props"].get("slot_4_occupied"), "true", fmt_label)
+                lec = bmap[(2, 0, 0)]
+                self.assertTrue(lec.get("has_book"), fmt_label)
+                self.assertEqual(lec.get("page"), 4, fmt_label)
+                self.assertEqual(lec.get("total_pages"), 12, fmt_label)
+
+            # Format 1: .litematic
+            p_l = td_p / "w19.litematic"
+            export_litematic(w19_circuit, p_l)
+            l_res = load_litematic(p_l)
+            _assert_w19_entities(l_res, "litematic")
+            _assert_w19_blocks(l_res, "litematic")
+
+            # Format 2: .schem (v3)
+            p_s = td_p / "w19.schem"
+            export_sponge_schem(w19_circuit, p_s, version=3)
+            s_res = load_schem(p_s)
+            _assert_w19_entities(s_res, "schem_v3")
+            _assert_w19_blocks(s_res, "schem_v3")
+
+            # Format 3: .nbt (Vanilla Structure)
+            p_n = td_p / "w19.nbt"
+            save_structure_nbt(w19_circuit, p_n)
+            n_res = load_structure_nbt(p_n)
+            _assert_w19_entities(n_res, "structure_nbt")
+            _assert_w19_blocks(n_res, "structure_nbt")
+
+            # Format 4: .mca (Anvil Region)
+            p_m = td_p / "r.0.0.mca"
+            write_region_mca(w19_circuit, p_m, origin=(0, 64, 0))
+            m_res = extract_region_mca(p_m, ((0, 64, 0), (4, 67, 4)))
+            _assert_w19_entities(m_res, "anvil_mca")
+            _assert_w19_blocks(m_res, "anvil_mca")
+
+            # Format 5: .schematic (Legacy Alpha/1.12)
+            p_leg = td_p / "w19_legacy.schematic"
+            leg_ents = [_serialize_entity_nbt(e) for e in w19_circuit["entities"]]
+            leg_root = {
+                "Width": nbt_short(3),
+                "Height": nbt_short(1),
+                "Length": nbt_short(1),
+                "Materials": nbt_str("Alpha"),
+                "Blocks": nbt_byte_array(bytes([118, 1, 1])),  # 118 = cauldron
+                "Data": nbt_byte_array(bytes([2, 0, 0])),
+                "TileEntities": nbt_list(
+                    TAG_COMPOUND,
+                    [
+                        {
+                            "id": nbt_str("minecraft:cauldron"),
+                            "x": nbt_int(0),
+                            "y": nbt_int(0),
+                            "z": nbt_int(0),
+                            "Potion": nbt_str("minecraft:healing"),
+                            "FillLevel": nbt_int(2),
+                        }
+                    ],
+                ),
+                "Entities": nbt_list(TAG_COMPOUND, leg_ents),
+            }
+            p_leg.write_bytes(write_nbt_bytes("Schematic", leg_root, compress=True))
+            leg_res = load_legacy_schematic(p_leg)
+            _assert_w19_entities(leg_res, "legacy_schematic")
+            leg_b0 = {tuple(b["pos"]): b for b in leg_res["blocks"]}[(0, 0, 0)]
+            self.assertEqual(leg_b0.get("potion"), "healing")
+            self.assertEqual(leg_b0.get("level"), 2)
+
+    def test_42_wave19_sta_timing_vcd_actions_and_session_parity(self) -> None:
+        from rsforge import analyze_timing_paths, vcd_to_actions
+
+        # 1. Diamond reconvergent circuit: fast path = 2 GT (rep delay=1), slow path = 6 GT (rep delay=3)
+        diamond = {
+            "name": "sta_diamond",
+            "blocks": [
+                {"pos": [0, 0, 1], "type": "lever", "attached": "down", "powered": False},
+                {"pos": [1, 0, 1], "type": "dust"},
+                {"pos": [1, 0, 0], "type": "dust"},
+                {"pos": [1, 0, 2], "type": "dust"},
+                {"pos": [2, 0, 0], "type": "repeater", "facing": "east", "delay": 1},  # +2 GT
+                {"pos": [2, 0, 2], "type": "repeater", "facing": "east", "delay": 3},  # +6 GT
+                {"pos": [3, 0, 0], "type": "dust"},
+                {"pos": [3, 0, 2], "type": "dust"},
+                {"pos": [3, 0, 1], "type": "dust"},
+                {"pos": [4, 0, 1], "type": "lamp"},
+            ],
+            "inputs": [{"name": "A", "pos": [0, 0, 1]}],
+            "outputs": [{"name": "Y", "pos": [4, 0, 1]}],
+        }
+        sta = analyze_timing_paths(diamond, target_gt=8)
+        self.assertEqual(sta["critical_path_gt"], 6)
+        self.assertEqual(sta["min_arrival_gt"]["Y"], 2)
+        self.assertEqual(sta["max_arrival_gt"]["Y"], 6)
+        self.assertTrue(sta["meets_timing"])
+        self.assertEqual(sta["slack_by_path"]["A->Y"], 2)
+        self.assertGreaterEqual(len(sta["reconvergent_skew_warnings"]), 1)
+        self.assertEqual(sta["reconvergent_skew_warnings"][0]["skew_gt"], 4)
+
+        sta_tight = analyze_timing_paths(diamond, target_gt=4)
+        self.assertFalse(sta_tight["meets_timing"])
+        self.assertEqual(sta_tight["slack_by_path"]["A->Y"], -2)
+
+        # Verify exact Java 1.21.4 delays: comparator (2) + copper_bulb (2) + observer (2) + piston (3) = 9 GT
+        chain = {
+            "name": "sta_delay_chain",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "lever", "attached": "down", "powered": False},
+                {"pos": [1, 0, 0], "type": "comparator", "facing": "east", "mode": "compare"},  # +2
+                {"pos": [2, 0, 0], "type": "copper_bulb"},  # +2
+                {"pos": [3, 0, 0], "type": "observer", "facing": "west"},  # watches (2,0,0), outputs east +2
+                {"pos": [4, 0, 0], "type": "piston", "facing": "east"},  # +3
+            ],
+            "inputs": [{"name": "IN", "pos": [0, 0, 0]}],
+            "outputs": [{"name": "OUT", "pos": [4, 0, 0]}],
+        }
+        sta_chain = analyze_timing_paths(chain)
+        self.assertEqual(sta_chain["critical_path_gt"], 9)
+
+        # Loop safety check (observer clock must not hang STA)
+        obs_clock = {
+            "name": "obs_loop",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "observer", "facing": "east"},
+                {"pos": [1, 0, 0], "type": "observer", "facing": "west"},
+            ],
+        }
+        sta_loop = analyze_timing_paths(obs_clock)
+        self.assertTrue(sta_loop["has_loops"])
+
+        # 2. vcd_to_actions (raw text + file + input_ports filter + scale_gt + replay)
+        vcd_sample = (
+            "$timescale 50ms $end\n"
+            "$scope module top $end\n"
+            "$var wire 1 ! A $end\n"
+            "$var wire 1 \" B $end\n"
+            "$var wire 1 # Y $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n0!\n0\"\n0#\n"
+            "#2\n1!\n"
+            "#6\n1\"\n"
+            "#10\n0!\n"
+        )
+        acts_all = vcd_to_actions(vcd_sample, input_ports=["A", "B"], scale_gt=2)
+        self.assertEqual(
+            acts_all,
+            [
+                {"gt": 4, "type": "set_input", "port": "A", "value": 1},
+                {"gt": 12, "type": "set_input", "port": "B", "value": 1},
+                {"gt": 20, "type": "set_input", "port": "A", "value": 0},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            vcd_f = Path(td) / "stim.vcd"
+            vcd_f.write_text(vcd_sample, encoding="utf-8")
+            acts_file = vcd_to_actions(vcd_f, input_ports=["A"], scale_gt=1)
+            self.assertEqual(
+                acts_file,
+                [
+                    {"gt": 2, "type": "set_input", "port": "A", "value": 1},
+                    {"gt": 10, "type": "set_input", "port": "A", "value": 0},
+                ],
+            )
+            # Replay directly on engine.open_timeline(..., actions=...)
+            xor_tpl = self.engine.get_template("xor_gate")
+            with self.engine.open_timeline(
+                xor_tpl,
+                actions=vcd_to_actions(vcd_f, input_ports=xor_tpl),
+            ) as tl_vcd:
+                tl_vcd.step(20)
+                self.assertIn("outputs", tl_vcd.state())
+
+        # 3. TimelineSession parity (Wave 15-19 methods + run_until + waveform)
+        xor_tpl = self.engine.get_template("xor_gate")
+        with self.engine.open_timeline(
+            xor_tpl,
+            version="java_1_21_4",
+            actions=[{"gt": 2, "type": "set_input", "port": "A", "value": 1}],
+        ) as tl:
+            for mname in (
+                "ignite_block",
+                "repair_iron_golem",
+                "equip_mob",
+                "throw_potion",
+                "ring_bell",
+                "interact_vault",
+                "strike_lightning",
+                "scrape_copper",
+                "brush_armadillo",
+                "reflect_fireball",
+                "provoke_zombified_piglins",
+                "set_shulker_peek",
+                "enderman_block",
+                "villager_trade",
+                "run_until",
+                "waveform",
+                "launch_lingering",
+                "interact_cauldron",
+                "harvest_beehive",
+                "interact_bookshelf",
+                "trigger_mob_combat",
+            ):
+                self.assertTrue(callable(getattr(tl, mname, None)), f"TimelineSession missing {mname}")
+            ru = tl.run_until({"type": "port", "port": "Y", "op": "==", "value": 1}, max_ticks=30)
+            self.assertTrue(ru["matched"])
+            self.assertIsNotNone(ru["trigger_gt"])
+            wf = tl.waveform(ticks=8)
+            self.assertIn("Y", wf["channels"])
+            self.assertEqual(len(wf["channels"]["Y"]), 9)
+
+        # 4. JitSession.run_vectors batch truth-table helper
+        with self.engine.open_jit(xor_tpl, version="java_1_21_4") as jit:
+            vec_res = jit.run_vectors(
+                [
+                    {"inputs": {"A": 0, "B": 0}, "expected": {"Y": 0}},
+                    {"inputs": {"A": 1, "B": 0}, "expected": {"Y": 1}},
+                    {"inputs": {"A": 0, "B": 1}, "expected": {"Y": 1}},
+                    {"inputs": {"A": 1, "B": 1}, "expected": {"Y": 0}},
+                ],
+                settle_ticks=24,
+            )
+            self.assertTrue(vec_res["all_passed"])
+            self.assertEqual(vec_res["passed_count"], 4)
+            self.assertEqual(vec_res["failed_count"], 0)
+
+            bad_res = jit.run_vectors(
+                [{"inputs": {"A": 1, "B": 0}, "expected": {"Y": 0}}],
+                settle_ticks=24,
+            )
+            self.assertFalse(bad_res["all_passed"])
+            self.assertEqual(bad_res["failed_count"], 1)
+
+    def test_43_wave19_waveform_diff_svg_timing_overlay_and_interactive_html(self) -> None:
+        from rsforge import (
+            analyze_timing_paths,
+            render_html_report,
+            render_netlist_svg,
+            render_waveform_diff_svg,
+            render_wiring_schematic_svg,
+        )
+
+        def _assert_no_emojis(text: str, label: str) -> None:
+            for ch in text:
+                cp = ord(ch)
+                self.assertFalse(
+                    (0x1F300 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF),
+                    f"Emoji U+{cp:04X} found in {label}",
+                )
+
+        # 1. render_waveform_diff_svg (PASS, FAIL with crimson mismatch columns, tolerance PASS)
+        wf_exp = {"ticks": 8, "gt_range": [0, 8], "channels": {"A": [0, 0, 1, 1, 1, 0, 0, 0, 0], "Y": [0, 0, 0, 0, 1, 1, 1, 0, 0]}}
+        wf_shift1 = {"ticks": 8, "gt_range": [0, 8], "channels": {"A": [0, 0, 1, 1, 1, 0, 0, 0, 0], "Y": [0, 0, 0, 0, 0, 1, 1, 1, 0]}}
+
+        svg_pass = render_waveform_diff_svg(wf_exp, wf_exp, tol_gt=0)
+        self.assertIn("<svg", svg_pass)
+        self.assertIn("PASS", svg_pass)
+        self.assertIn("#22d3ee", svg_pass)
+        self.assertIn("#22c55e", svg_pass)
+        self.assertNotIn('class="mm-col"', svg_pass)
+        _assert_no_emojis(svg_pass, "waveform_diff_pass")
+
+        svg_fail = render_waveform_diff_svg(wf_exp, wf_shift1, tol_gt=0)
+        self.assertIn("FAIL", svg_fail)
+        self.assertIn('class="mm-col"', svg_fail)
+        self.assertIn("#ef4444", svg_fail)
+        _assert_no_emojis(svg_fail, "waveform_diff_fail")
+
+        svg_tol = render_waveform_diff_svg(wf_exp, wf_shift1, tol_gt=1)
+        self.assertIn("PASS", svg_tol)
+        _assert_no_emojis(svg_tol, "waveform_diff_tol")
+
+        # 2. Timing overlay on render_wiring_schematic_svg & render_netlist_svg
+        diamond = {
+            "name": "viz_sta_diamond",
+            "blocks": [
+                {"pos": [0, 0, 1], "type": "lever", "attached": "down", "powered": False},
+                {"pos": [1, 0, 1], "type": "dust"},
+                {"pos": [1, 0, 0], "type": "dust"},
+                {"pos": [1, 0, 2], "type": "dust"},
+                {"pos": [2, 0, 0], "type": "repeater", "facing": "east", "delay": 1},
+                {"pos": [2, 0, 2], "type": "repeater", "facing": "east", "delay": 3},
+                {"pos": [3, 0, 0], "type": "dust"},
+                {"pos": [3, 0, 2], "type": "dust"},
+                {"pos": [3, 0, 1], "type": "dust"},
+                {"pos": [4, 0, 1], "type": "lamp"},
+            ],
+            "inputs": [{"name": "A", "pos": [0, 0, 1]}],
+            "outputs": [{"name": "Y", "pos": [4, 0, 1]}],
+        }
+        sta = analyze_timing_paths(diamond)
+
+        ws_svg = render_wiring_schematic_svg(diamond, timing=sta)
+        self.assertIn("#f59e0b", ws_svg)
+        self.assertIn("+6 GT", ws_svg)
+        self.assertIn("SKEW +4 GT", ws_svg)
+        self.assertIn("data-net-id=", ws_svg)
+        _assert_no_emojis(ws_svg, "wiring_schematic_timing")
+
+        nl_svg = render_netlist_svg(diamond, timing=sta)
+        self.assertIn("#f59e0b", nl_svg)
+        self.assertIn("+6 GT", nl_svg)
+        self.assertIn("SKEW +4 GT", nl_svg)
+        self.assertIn("data-net-id=", nl_svg)
+        _assert_no_emojis(nl_svg, "netlist_timing")
+
+        # 3. Interactive offline HTML report (zoom/pan, net click highlight, collapsible STA/Loop/Push DRC cards, zero external URLs/emojis)
+        html_rep = render_html_report(diamond, include_footprint=True)
+        self.assertNotIn("http://", html_rep.lower())
+        self.assertNotIn("https://", html_rep.lower())
+        self.assertIn('class="svg-viewport"', html_rep)
+        self.assertIn('addEventListener("wheel"', html_rep)
+        self.assertIn("setHighlightedNet", html_rep)
+        self.assertIn('id="card-sta"', html_rep)
+        self.assertIn('id="card-loops"', html_rep)
+        self.assertIn('id="card-push-chains"', html_rep)
+        self.assertIn("<details", html_rep)
+        _assert_no_emojis(html_rep, "html_report")
+
+    def test_44_wave19_mcp_sse_progress_snapshots_and_drc_gates(self) -> None:
+        import threading
+        import time
+        import urllib.request
+        from rsforge.mcp_server import RedstoneMcpServer, batch_test_files, start_http_server
+
+        # 1. rs.store.snapshot / rollback / history + circuit.lint + timing/drc resource templates
+        with RedstoneMcpServer(mode="code", engine=self.engine) as mcp:
+            r_snap = mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "execute",
+                        "arguments": {
+                            "code": (
+                                "rs.store['dut'] = rs.templates.get('xor_gate')\n"
+                                "n0 = len(rs.store['dut']['blocks'])\n"
+                                "s1 = rs.store.snapshot('dut', 'baseline')\n"
+                                "rs.store['dut']['blocks'].append({'pos': [9, 9, 9], 'type': 'smooth_stone'})\n"
+                                "n1 = len(rs.store['dut']['blocks'])\n"
+                                "s2 = rs.store.snapshot('dut', 'modified')\n"
+                                "hist = rs.store.history('dut')\n"
+                                "rb = rs.store.rollback('dut', 'baseline')\n"
+                                "n2 = len(rs.store['dut']['blocks'])\n"
+                                "lrep = rs.circuit.lint('dut')\n"
+                                "result = {'n0': n0, 'n1': n1, 'n2': n2, 's1': s1, 'hist': hist, 'rb': rb, "
+                                "'has_loops': 'loops' in lrep, 'has_push': 'piston_push_chains' in lrep, 'has_timing': 'timing' in lrep}"
+                            )
+                        },
+                    },
+                }
+            )
+            res_sc = r_snap["result"]["structuredContent"]["result"]
+            self.assertEqual(res_sc["n1"], res_sc["n0"] + 1)
+            self.assertEqual(res_sc["n2"], res_sc["n0"])
+            self.assertEqual(res_sc["hist"]["count"], 2)
+            self.assertEqual(res_sc["rb"]["rolled_back_to"], "baseline")
+            self.assertTrue(res_sc["has_loops"])
+            self.assertTrue(res_sc["has_push"])
+            self.assertTrue(res_sc["has_timing"])
+
+            # Resource templates include timing & drc
+            rt_resp = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list", "params": {}})
+            uris = [t["uriTemplate"] for t in rt_resp["result"]["resourceTemplates"]]
+            self.assertIn("rsenginemc://analysis/{circuit_id}/timing", uris)
+            self.assertIn("rsenginemc://analysis/{circuit_id}/drc", uris)
+
+            t_read = mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "rsenginemc://analysis/dut/timing"}}
+            )
+            t_json = json.loads(t_read["result"]["contents"][0]["text"])
+            self.assertIn("critical_path_gt", t_json)
+
+            d_read = mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "rsenginemc://analysis/dut/drc"}}
+            )
+            d_json = json.loads(d_read["result"]["contents"][0]["text"])
+            self.assertIn("loops", d_json)
+            self.assertIn("piston_push_chains", d_json)
+
+        # 2. batch_test_files CI gates: disallow_loops, max_push_violations, max_critical_path_gt
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # File A: observer loop
+            (td_p / "loop.json").write_text(
+                json.dumps(
+                    {
+                        "name": "loop_ci",
+                        "blocks": [
+                            {"pos": [0, 0, 0], "type": "observer", "facing": "east"},
+                            {"pos": [1, 0, 0], "type": "observer", "facing": "west"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # File B: 13-block piston push violation
+            (td_p / "push.json").write_text(
+                json.dumps(
+                    {
+                        "name": "push_ci",
+                        "blocks": [{"pos": [0, 0, 0], "type": "piston", "facing": "east"}]
+                        + [{"pos": [x, 0, 0], "type": "smooth_stone"} for x in range(1, 14)],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # File C: 6-GT repeater chain (with solid floor for clean DRC)
+            (td_p / "slow.json").write_text(
+                json.dumps(
+                    {
+                        "name": "slow_ci",
+                        "blocks": [
+                            {"pos": [0, 0, 0], "type": "smooth_stone"},
+                            {"pos": [1, 0, 0], "type": "smooth_stone"},
+                            {"pos": [2, 0, 0], "type": "smooth_stone"},
+                            {"pos": [0, 1, 0], "type": "lever", "attached": "down"},
+                            {"pos": [1, 1, 0], "type": "repeater", "facing": "east", "delay": 3},
+                            {"pos": [2, 1, 0], "type": "lamp"},
+                        ],
+                        "inputs": [{"name": "A", "pos": [0, 1, 0]}],
+                        "outputs": [{"name": "Y", "pos": [2, 1, 0]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rep_loop = batch_test_files(td_p / "loop.json", engine=self.engine, disallow_loops=True)
+            self.assertFalse(rep_loop["passed"])
+            self.assertFalse(rep_loop["results"][0]["checks"]["loops"]["passed"])
+
+            rep_push = batch_test_files(td_p / "push.json", engine=self.engine, max_push_violations=0)
+            self.assertFalse(rep_push["passed"])
+            self.assertFalse(rep_push["results"][0]["checks"]["piston_push_chains"]["passed"])
+
+            rep_slow_fail = batch_test_files(td_p / "slow.json", engine=self.engine, max_critical_path_gt=4)
+            self.assertFalse(rep_slow_fail["passed"])
+            self.assertFalse(rep_slow_fail["results"][0]["checks"]["timing"]["passed"])
+
+            rep_slow_ok = batch_test_files(td_p / "slow.json", engine=self.engine, max_critical_path_gt=8)
+            self.assertTrue(rep_slow_ok["passed"])
+
+        # 3. Streamable HTTP GET /mcp SSE + Mcp-Session-Id + notifications/progress + clean shutdown
+        httpd, hm = start_http_server(host="127.0.0.1", port=0, mode="code")
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        sse_events: List[Dict[str, Any]] = []
+        sse_connected = threading.Event()
+        sse_got_event = threading.Event()
+
+        try:
+            # First obtain session id via POST /mcp ping
+            ping_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(ping_req, timeout=5) as r:
+                sid = r.headers.get("Mcp-Session-Id")
+                self.assertTrue(sid)
+
+            # Subscribe to GET /mcp SSE with Accept: text/event-stream & Mcp-Session-Id
+            def _sse_reader() -> None:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/mcp",
+                    headers={"Accept": "text/event-stream", "Mcp-Session-Id": str(sid)},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        sse_connected.set()
+                        while True:
+                            line = resp.readline()
+                            if not line:
+                                break
+                            s = line.decode("utf-8", errors="replace").strip()
+                            if s.startswith("data:"):
+                                obj = json.loads(s[5:].strip())
+                                sse_events.append(obj)
+                                sse_got_event.set()
+                except Exception:
+                    sse_connected.set()
+
+            sse_th = threading.Thread(target=_sse_reader, daemon=True)
+            sse_th.start()
+            self.assertTrue(sse_connected.wait(timeout=3.0), "SSE stream did not connect")
+
+            # Invoke bench.batch with _meta.progressToken -> emits notifications/progress on SSE!
+            call_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute",
+                            "arguments": {"code": "result = rs.bench.batch(['xor_gate'], ticks=100)"},
+                            "_meta": {"progressToken": "tok-w19-sse"},
+                        },
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Mcp-Session-Id": str(sid)},
+            )
+            with urllib.request.urlopen(call_req, timeout=15) as r2:
+                body2 = json.loads(r2.read().decode("utf-8"))
+                self.assertTrue(body2["result"]["structuredContent"]["ok"])
+
+            self.assertTrue(sse_got_event.wait(timeout=3.0), "Did not receive SSE notifications/progress")
+            prog_notifs = [e for e in sse_events if e.get("method") == "notifications/progress"]
+            self.assertGreaterEqual(len(prog_notifs), 2)
+            self.assertEqual(prog_notifs[0]["params"]["progressToken"], "tok-w19-sse")
+        finally:
+            t_shut = time.perf_counter()
+            httpd.shutdown()
+            httpd.server_close()
+            hm.close()
+            self.assertLess(time.perf_counter() - t_shut, 3.0, "SSE server shutdown hung!")
+
+    def test_45_wave19_cli_region_timing_watch_render_and_ci(self) -> None:
+        import ast as _ast
+        import os as _os
+        import subprocess as _subproc
+        import sys as _sys
+
+        env_cli = dict(_os.environ)
+        env_cli["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+
+        diamond = {
+            "name": "cli_diamond",
+            "blocks": (
+                [{"pos": [x, 0, z], "type": "smooth_stone"} for x in range(5) for z in range(3)]
+                + [
+                    {"pos": [0, 1, 1], "type": "lever", "attached": "down"},
+                    {"pos": [1, 1, 1], "type": "dust"},
+                    {"pos": [1, 1, 0], "type": "dust"},
+                    {"pos": [1, 1, 2], "type": "dust"},
+                    {"pos": [2, 1, 0], "type": "repeater", "facing": "east", "delay": 1},
+                    {"pos": [2, 1, 2], "type": "repeater", "facing": "east", "delay": 3},
+                    {"pos": [3, 1, 0], "type": "dust"},
+                    {"pos": [3, 1, 2], "type": "dust"},
+                    {"pos": [3, 1, 1], "type": "dust"},
+                    {"pos": [4, 1, 1], "type": "lamp"},
+                ]
+            ),
+            "inputs": [{"name": "A", "pos": [0, 1, 1]}],
+            "outputs": [{"name": "Y", "pos": [4, 1, 1]}],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_diam = td_p / "diamond.json"
+            p_diam.write_text(json.dumps(diamond), encoding="utf-8")
+            world_dir = td_p / "world"
+
+            # 1. inject-region + inspect-region
+            r_inj = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "inject-region", str(p_diam), str(world_dir), "--origin", "0", "64", "0", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            inj_j = json.loads(r_inj.stdout)
+            self.assertEqual(inj_j["block_count"], 25)
+
+            r_insp = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "inspect-region", str(world_dir), "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            insp_j = json.loads(r_insp.stdout)
+            self.assertEqual(insp_j["chunk_count"], 1)
+            self.assertEqual(insp_j["DataVersion"], 4189)
+
+            # 2. timing (pass & fail exit codes)
+            r_sta_ok = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "timing", str(p_diam), "--target-gt", "8", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertEqual(json.loads(r_sta_ok.stdout)["critical_path_gt"], 6)
+
+            r_sta_fail = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "timing", str(p_diam), "--target-gt", "4", "--json"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(r_sta_fail.returncode, 1)
+
+            # 3. watch --once
+            r_watch = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "watch", str(p_diam), "--once", "--check-loops", "--check-push-chains", "--json"],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            w_j = json.loads(r_watch.stdout)
+            self.assertEqual(w_j["iteration"], 1)
+            self.assertTrue(w_j["checked"][0]["passed"])
+            self.assertEqual(w_j["checked"][0]["critical_path_gt"], 6)
+
+            # 4. test-dir with Wave 19 CI gate flags
+            ci_dir = td_p / "ci"
+            ci_dir.mkdir()
+            (ci_dir / "diamond.json").write_text(json.dumps(diamond), encoding="utf-8")
+            r_ci_ok = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "test-dir", str(ci_dir),
+                    "--check-loops", "--check-push-chains", "--max-critical-path-gt", "8", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertTrue(json.loads(r_ci_ok.stdout)["passed"])
+
+            r_ci_fail = _subproc.run(
+                [
+                    _sys.executable, "-m", "rsforge.cli", "test-dir", str(ci_dir),
+                    "--max-critical-path-gt", "4", "--json",
+                ],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(r_ci_fail.returncode, 1)
+
+            # 5. render-svg --netlist --timing-overlay, --footprint, --vcd-diff
+            p_nl = td_p / "nl.svg"
+            p_fp = td_p / "fp.svg"
+            p_vd = td_p / "vd.svg"
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "render-svg", str(p_diam), "--netlist", "--timing-overlay", "--out", str(p_nl)],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "render-svg", str(p_diam), "--footprint", "--out", str(p_fp)],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            vcd1 = td_p / "a.vcd"
+            vcd2 = td_p / "b.vcd"
+            vcd1.write_text("$timescale 50ms $end\n$scope module t $end\n$var wire 1 ! Y $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#2\n1!\n", encoding="utf-8")
+            vcd2.write_text("$timescale 50ms $end\n$scope module t $end\n$var wire 1 ! Y $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#4\n1!\n", encoding="utf-8")
+            _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "render-svg", "--vcd-diff", str(vcd1), str(vcd2), "--out", str(p_vd)],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertIn("#f59e0b", p_nl.read_text(encoding="utf-8"))
+            self.assertIn("<svg", p_fp.read_text(encoding="utf-8"))
+            vd_txt = p_vd.read_text(encoding="utf-8")
+            self.assertIn("FAIL", vd_txt)
+            self.assertIn('class="mm-col"', vd_txt)
+
+        # 6. Strict stdlib-only core hygiene check on python/rsforge/*.py (excluding optional mujoco_bridge.py)
+        pkg_dir = Path(__file__).resolve().parents[1] / "rsforge"
+        stdlib_names = set(_sys.stdlib_module_names) | {"rsforge"}
+        for py_f in sorted(pkg_dir.glob("*.py")):
+            if py_f.name == "mujoco_bridge.py":
+                continue
+            tree = _ast.parse(py_f.read_text(encoding="utf-8"), filename=str(py_f))
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        self.assertIn(top, stdlib_names, f"Non-stdlib import '{top}' in {py_f.name}")
+                elif isinstance(node, _ast.ImportFrom):
+                    if node.level == 0 and node.module:
+                        top = node.module.split(".", 1)[0]
+                        self.assertIn(top, stdlib_names, f"Non-stdlib from-import '{top}' in {py_f.name}")
+
+    def test_46_wave19_engine_parity_and_rpcs(self) -> None:
+        from rsforge.client import TimelineSession
+        from rsforge.mcp_server import RedstoneMcpServer
+
+        # 1. Exact JSON-RPC wire payload verification for all 5 Wave 19 RPCs (works pre- & post-rebuild)
+        recorded: List[Tuple[str, Dict[str, Any]]] = []
+
+        class _SpyEngine:
+            def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                recorded.append((method, dict(params or {})))
+                return {"ok": True, "method": method}
+
+            def timeline_open(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+                return {"timeline_id": 7}
+
+            def timeline_close(self, tid: int) -> Dict[str, Any]:
+                return {"closed": tid}
+
+            timeline_launch_lingering = RedstoneEngine.timeline_launch_lingering
+            timeline_interact_cauldron = RedstoneEngine.timeline_interact_cauldron
+            timeline_harvest_beehive = RedstoneEngine.timeline_harvest_beehive
+            timeline_interact_bookshelf = RedstoneEngine.timeline_interact_bookshelf
+            timeline_trigger_mob_combat = RedstoneEngine.timeline_trigger_mob_combat
+
+        spy = _SpyEngine()
+        with TimelineSession(spy, {"name": "spy", "blocks": []}) as tl_spy:  # type: ignore[arg-type]
+            tl_spy.launch_lingering(action="throw", kind="lingering_potion", pos=(1.5, 2.0, 1.5), vel=(0.0, -0.2, 0.0), potion="poison")
+            tl_spy.interact_cauldron(pos=(2, 1, 2), action="dip_arrows", potion="healing", arrow_count=16)
+            tl_spy.harvest_beehive(pos=(3, 1, 2), tool="shears", source="dispenser")
+            tl_spy.interact_bookshelf(pos=(4, 1, 2), slot=2, book="written_book", lectern_action="turn_page", page=3, total_pages=10)
+            tl_spy.trigger_mob_combat(entity_id=12, action="cast_spell", target_pos=(5.0, 1.0, 2.0), spell="fangs", deterministic_stun=True)
+
+        self.assertEqual(
+            [m for m, _ in recorded],
+            [
+                "timeline_launch_lingering",
+                "timeline_interact_cauldron",
+                "timeline_harvest_beehive",
+                "timeline_interact_bookshelf",
+                "timeline_trigger_mob_combat",
+            ],
+        )
+        self.assertEqual(recorded[0][1]["kind"], "lingering_potion")
+        self.assertEqual(recorded[0][1]["potion"], "poison")
+        self.assertEqual(recorded[1][1]["arrow_count"], 16)
+        self.assertEqual(recorded[2][1]["tool"], "shears")
+        self.assertEqual(recorded[3][1]["total_pages"], 10)
+        self.assertEqual(recorded[4][1]["spell"], "fangs")
+        self.assertTrue(recorded[4][1]["deterministic_stun"])
+
+        # 2. Live Wave 19 Rust engine integration (templates #101..#103 + 5 new RPCs)
+        tpl_names = [t["name"] for t in self.engine.list_templates()]
+        if len(tpl_names) < 103:
+            self.skipTest(
+                f"Wave 19 Rust binary has {len(tpl_names)} templates (<103); wire-format checks passed, awaiting engine.exe rebuild."
+            )
+
+        for idx_t in (100, 101, 102):
+            tpl_19 = self.engine.get_template(tpl_names[idx_t])
+            self.assertGreater(len(tpl_19.get("blocks") or []), 0)
+
+        live19_c = (
+            CircuitBuilder("w19_live_rpc")
+            .floor(0, 0, 8, 6, y=0)
+            .block(2, 1, 1, "cauldron")
+            .block(4, 1, 1, "beehive", props={"facing": "south", "honey_level": "5"})
+            .block(6, 1, 1, "chiseled_bookshelf", props={"facing": "north"})
+            .add_mob("evoker", (1.5, 1.0, 3.5))
+            .to_dict()
+        )
+        with self.engine.open_timeline(live19_c, version="bedrock_1_21") as tl19:
+            ents19 = tl19.state().get("entities") or []
+            ev19 = [e for e in ents19 if e.get("mob") == "evoker" and "id" in e]
+            self.assertIsInstance(
+                tl19.launch_lingering(action="throw", kind="lingering_potion", pos=(3.5, 2.5, 3.5), vel=(0.0, -0.3, 0.0), potion="poison"),
+                dict,
+            )
+            self.assertIsInstance(
+                tl19.interact_cauldron(pos=(2, 1, 1), action="pour_potion", potion="healing"),
+                dict,
+            )
+            self.assertIsInstance(
+                tl19.harvest_beehive(pos=(4, 1, 1), tool="shears", source="dispenser"),
+                dict,
+            )
+            self.assertIsInstance(
+                tl19.interact_bookshelf(pos=(6, 1, 1), slot=1, book="book"),
+                dict,
+            )
+            if ev19:
+                self.assertIsInstance(
+                    tl19.trigger_mob_combat(entity_id=int(ev19[0]["id"]), action="cast_evoker_spell", target_pos=(5.0, 1.0, 3.5), spell="fangs_line"),
+                    dict,
+                )
+
+        with RedstoneMcpServer(mode="code", engine=self.engine) as mcp19:
+            for helper_nm in (
+                "launch_lingering",
+                "interact_cauldron",
+                "harvest_beehive",
+                "interact_bookshelf",
+                "trigger_mob_combat",
+            ):
+                self.assertTrue(callable(getattr(mcp19._rs_api.timeline, helper_nm, None)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

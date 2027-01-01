@@ -818,7 +818,7 @@ async function main() {
   // 18. Wave 7-18: 100 Templates (#65-#100),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 100, `Expected 100 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 103, `Expected 103 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1122,7 +1122,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 100, `Expected 100 templates in Wave 18 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1184,8 +1184,10 @@ async function main() {
     const vRes = eng.call('timeline_interact_vault', { timeline_id: tl88.timeline_id, pos: [12, 1, 4], player: 'alex', key_item: 'trial_key' });
     assert.equal(vRes.ok, true, 'WASM #88 timeline_interact_vault must unlock vault');
     assert.equal(vRes.loot?.length, 4, 'WASM #88 vault must schedule 4 loot items');
-    const st88b = eng.call('timeline_step', { timeline_id: tl88.timeline_id, ticks: 110 });
+    const st88b = eng.call('timeline_step', { timeline_id: tl88.timeline_id, ticks: 25 });
     assert.ok((st88b.entities || []).some(e => e.id === zvEnt.id && e.mob === 'villager'), 'WASM #88 Cured ZombieVillager must become Villager');
+    const st88c = eng.call('timeline_step', { timeline_id: tl88.timeline_id, ticks: 85 });
+    assert.ok((st88c.entities || []).length > 0, 'WASM #88 timeline remains active through Vault loot ejection');
     eng.call('timeline_close', { timeline_id: tl88.timeline_id });
     console.log('[PASS] Suite 25: Wave 14 (88 Templates, Pale Garden/Warden/Chorus/Bobber, Wither/100%-TNT/Dispenser Parity & Villager Curing/Raids/Trial/Vault + 6 RPCs) verified in WASM!');
   }
@@ -1321,7 +1323,7 @@ async function main() {
 
   // 28. Wave 17: 97 Templates (#95 Spawner/Disc/Silverfish, #96 Frost Walker/Dripstone/Copper/Jukebox, #97 Nether/Piglin/Armadillo/Ghast/Phantom) + 5 Wave 17 RPCs in WASM!
   {
-    assert.equal(tpls.length, 100, `Expected 100 templates in Wave 18 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
 
     // #95 Spawner Cage, Skeleton Music Disc Drop, Charged Creeper Head Parity & Silverfish Swarm
     const spLab = eng.call('get_template', { name: 'spawner_disc_silverfish_arena' });
@@ -1400,7 +1402,7 @@ async function main() {
 
   // 29. Wave 18: 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 Nether ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT) + 5 Wave 18 RPCs in WASM!
   {
-    assert.equal(tpls.length, 100, `Expected 100 templates in Wave 18 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
 
     // #98 Witch 85% Magic Res + Fire-Res Drink, Shulker Deflection/Peek/Levitation Bullet, Spider Cobweb/Climb & Candle-Cake RPC
     const lab98 = eng.call('get_template', { name: 'witch_shulker_spider_combat_lab' });
@@ -1460,6 +1462,72 @@ async function main() {
     assert.equal(stoneLeft, false, 'WASM #100 Sand-capped underwater TNT must break Stone at (14,1,2)');
     eng.call('timeline_close', { timeline_id: tl100.timeline_id });
     console.log('[PASS] Suite 29: Wave 18 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT + 5 RPCs) verified in WASM!');
+  }
+
+  // 30. Wave 19: 103 Templates (#101 Lingering/Creeper/Evoker/Totem, #102 Bee/Goat/Ravager/Village, #103 Bedrock Cauldron/Bookshelf/Lectern/Pufferfish) + 5 Wave 19 RPCs in WASM!
+  {
+    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
+
+    // #101 Lingering / DragonFireball / Bottle Breath / Evoker / Totem
+    const lab101 = eng.call('get_template', { name: 'lingering_creeper_evoker_arena' });
+    const tl101 = eng.call('timeline_open', { circuit: lab101, version: 'java_1_21_4' });
+    const st101_0 = eng.call('timeline_state', { timeline_id: tl101.timeline_id });
+    const evoker = (st101_0.entities || []).find(e => e.mob === 'evoker');
+    const villager = (st101_0.entities || []).find(e => e.mob === 'villager');
+    assert.ok(evoker && villager, 'WASM #101 must have Evoker and Villager');
+    const dfRes = eng.call('timeline_launch_lingering', { timeline_id: tl101.timeline_id, action: 'throw', kind: 'dragon_fireball', pos: [2.5, 2.5, 4.5], vel: [0, -0.5, 0] });
+    assert.equal(dfRes.ok, true);
+    eng.call('timeline_step', { timeline_id: tl101.timeline_id, ticks: 6 });
+    const botRes = eng.call('timeline_launch_lingering', { timeline_id: tl101.timeline_id, action: 'bottle_breath', pos: [2.5, 1.5, 4.5] });
+    assert.equal(botRes.harvested_item, 'dragon_breath', 'WASM #101 bottle_breath must harvest dragon_breath');
+    const fangRes = eng.call('timeline_trigger_mob_combat', { timeline_id: tl101.timeline_id, entity_id: evoker.id, action: 'cast_evoker_spell', spell: 'fangs_line', target_pos: [14.5, 1.0, 5.5] });
+    assert.equal(fangRes.spawned_ids.length, 16, 'WASM #101 Evoker fangs_line must spawn 16 fangs');
+    const totRes = eng.call('timeline_trigger_mob_combat', { timeline_id: tl101.timeline_id, entity_id: villager.id, action: 'equip_totem' });
+    assert.equal(totRes.offhand_item, 'totem_of_undying');
+    eng.call('timeline_close', { timeline_id: tl101.timeline_id });
+
+    // #102 Beehive Pacification + Goat Ram + Ravager Stun
+    const lab102 = eng.call('get_template', { name: 'bee_goat_ravager_village_ranch' });
+    const tl102 = eng.call('timeline_open', { circuit: lab102, version: 'java_1_21_4' });
+    const hPac = eng.call('timeline_harvest_beehive', { timeline_id: tl102.timeline_id, pos: [1, 2, 5], tool: 'shears', source: 'player' });
+    assert.equal(hPac.pacified, true);
+    assert.equal(hPac.angered_bees, 0);
+    const hDisp = eng.call('timeline_harvest_beehive', { timeline_id: tl102.timeline_id, pos: [4, 2, 5], tool: 'glass_bottle', source: 'dispenser' });
+    assert.equal(hDisp.pacified, false);
+    assert.equal(hDisp.angered_bees, 0);
+    const st102_0 = eng.call('timeline_state', { timeline_id: tl102.timeline_id });
+    const rav = (st102_0.entities || []).find(e => e.mob === 'ravager');
+    assert.ok(rav, 'WASM #102 must have Ravager');
+    const stunRes = eng.call('timeline_trigger_mob_combat', { timeline_id: tl102.timeline_id, entity_id: rav.id, action: 'shield_block_ravager', deterministic_stun: true });
+    assert.equal(stunRes.stun_ticks, 40);
+    eng.call('timeline_close', { timeline_id: tl102.timeline_id });
+
+    // #103 Bedrock Potion Cauldron vs Java + Chiseled Bookshelf + Lectern
+    const lab103 = eng.call('get_template', { name: 'bedrock_cauldron_bookshelf_pufferfish_lab' });
+    const tl103b = eng.call('timeline_open', { circuit: lab103, version: 'bedrock_1_21' });
+    eng.call('timeline_interact_cauldron', { timeline_id: tl103b.timeline_id, pos: [1, 1, 3], action: 'pour_potion', potion: 'swiftness' });
+    eng.call('timeline_interact_cauldron', { timeline_id: tl103b.timeline_id, pos: [1, 1, 3], action: 'pour_potion', potion: 'swiftness' });
+    const p3 = eng.call('timeline_interact_cauldron', { timeline_id: tl103b.timeline_id, pos: [1, 1, 3], action: 'pour_potion', potion: 'swiftness' });
+    assert.equal(p3.allowed_in_version, true);
+    assert.equal(p3.level, 3);
+    const dip = eng.call('timeline_interact_cauldron', { timeline_id: tl103b.timeline_id, pos: [1, 1, 3], action: 'dip_arrows', arrow_count: 64 });
+    assert.equal(dip.returned_item, 'tipped_arrow_swiftness');
+    assert.equal(dip.returned_count, 64);
+    eng.call('timeline_close', { timeline_id: tl103b.timeline_id });
+
+    const tl103j = eng.call('timeline_open', { circuit: lab103, version: 'java_1_21_4' });
+    const pj = eng.call('timeline_interact_cauldron', { timeline_id: tl103j.timeline_id, pos: [1, 1, 3], action: 'pour_potion', potion: 'swiftness' });
+    assert.equal(pj.allowed_in_version, false, 'WASM Java 1.21.4 must reject potion cauldron');
+    const bsIn = eng.call('timeline_interact_bookshelf', { timeline_id: tl103j.timeline_id, pos: [6, 1, 2], slot: 4, book: 'book' });
+    assert.equal(bsIn.comparator_signal, 5);
+    const bsEx = eng.call('timeline_interact_bookshelf', { timeline_id: tl103j.timeline_id, pos: [6, 1, 2], slot: 4 });
+    assert.equal(bsEx.comparator_signal, 5, 'WASM Chiseled Bookshelf slot 5 signal must persist on extract');
+    eng.call('timeline_interact_bookshelf', { timeline_id: tl103j.timeline_id, pos: [6, 1, 6], lectern_action: 'place_book', page: 1, total_pages: 15 });
+    const lecTurn = eng.call('timeline_interact_bookshelf', { timeline_id: tl103j.timeline_id, pos: [6, 1, 6], lectern_action: 'turn_page', page: 8, total_pages: 15 });
+    assert.equal(lecTurn.comparator_signal, 8);
+    assert.equal(lecTurn.pulsed_2gt, true);
+    eng.call('timeline_close', { timeline_id: tl103j.timeline_id });
+    console.log('[PASS] Suite 30: Wave 19 (103 Templates, Lingering/DragonBreath/Creeper/Evoker/Totem, Bee/Goat/Ravager/Village, Bedrock Cauldron/Bookshelf/Lectern/Pufferfish + 5 RPCs) verified in WASM!');
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

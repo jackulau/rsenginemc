@@ -6,6 +6,7 @@ from .dsl import (
     CircuitBuilder,
     align_to_chunk,
     analyze_redstone_nets,
+    analyze_timing_paths,
     apply_mcfunction_patch,
     auto_ports,
     check_piston_push_chains,
@@ -32,6 +33,7 @@ from .dsl import (
     tile_circuit,
     transform_circuit_dict,
     translate_circuit,
+    vcd_to_actions,
 )
 from .mcp_server import RedstoneMcpServer, batch_test_files, format_batch_junit_xml
 from .export import (
@@ -53,6 +55,8 @@ from .schematics import (
     export_structure_nbt,
     extract_region_mca,
     from_minecraft_blockstate,
+    inject_region_mca,
+    inspect_region_mca,
     inspect_schematic,
     load_any_schematic,
     load_datapack,
@@ -66,6 +70,7 @@ from .schematics import (
     save_litematic,
     save_mcstructure,
     save_structure_nbt,
+    write_region_mca,
 )
 from .mc_server import (
     HeadedVerificationRequiredError,
@@ -100,6 +105,7 @@ from .visualizer import (
     render_netlist_svg,
     render_six_view_svg,
     render_slice_ascii,
+    render_waveform_diff_svg,
     render_waveform_svg,
     render_wiring_schematic_svg,
 )
@@ -115,6 +121,7 @@ __all__ = [
     "CircuitBuilder",
     "align_to_chunk",
     "analyze_redstone_nets",
+    "analyze_timing_paths",
     "auto_ports",
     "check_piston_push_chains",
     "detect_combinational_loops",
@@ -138,6 +145,7 @@ __all__ = [
     "measure_propagation_matrix",
     "export_vcd",
     "parse_vcd",
+    "vcd_to_actions",
     "items_for_signal_strength",
     "is_slime_chunk",
     "find_slime_seeds",
@@ -156,6 +164,9 @@ __all__ = [
     "load_mcfunction",
     "load_datapack",
     "extract_region_mca",
+    "inspect_region_mca",
+    "write_region_mca",
+    "inject_region_mca",
     "studio_url",
     "decode_studio_url",
     "export_litematic",
@@ -184,6 +195,7 @@ __all__ = [
     "render_diff_svg",
     "render_slice_ascii",
     "render_waveform_svg",
+    "render_waveform_diff_svg",
     "render_wiring_schematic_svg",
     "format_waveform_ascii",
     "HeadedVerificationRequiredError",
