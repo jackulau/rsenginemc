@@ -35,6 +35,7 @@ import {
   toMinecraftBlockstate,
   blockLookup,
   mergeCircuits,
+  mapEntityPositions,
 } from './nbt.js';
 
 const TEMPLATE_LABELS = {
@@ -6868,11 +6869,9 @@ function nudgeBuildFootprint(dx, dz, label = null) {
   if (!dx && !dz) return getChunkFootprint();
   const live = getCurrentLiveCircuit();
   if (!live) return null;
+  const shiftPos = (p) => [p[0] + dx, p[1], p[2] + dz];
   const shiftEnt = (e) => {
-    const out = { ...e, pos: [e.pos[0] + dx, e.pos[1], e.pos[2] + dz] };
-    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) {
-      out.beam_target = [e.beam_target[0] + dx, e.beam_target[1], e.beam_target[2] + dz];
-    }
+    const out = { ...e, ...mapEntityPositions(e, shiftPos, shiftPos), pos: shiftPos(e.pos) };
     if (Array.isArray(e.passengers) && e.passengers.length) {
       out.passengers = e.passengers.map(shiftEnt);
     }
@@ -6936,9 +6935,7 @@ function cropCircuitToNonAirBounds() {
   const dx = -minX, dy = -minY, dz = -minZ;
   const shiftPos = (p) => [p[0] + dx, p[1] + dy, p[2] + dz];
   const shiftEnt = (e) => {
-    const out = { ...structuredClone(e), pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz] };
-    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) out.beam_target = shiftPos(e.beam_target);
-    if (Array.isArray(e.workstation_pos) && e.workstation_pos.length >= 3) out.workstation_pos = shiftPos(e.workstation_pos);
+    const out = { ...structuredClone(e), ...mapEntityPositions(e, shiftPos, shiftPos), pos: shiftPos(e.pos) };
     if (Array.isArray(e.passengers) && e.passengers.length) out.passengers = e.passengers.map(shiftEnt);
     return out;
   };
@@ -6984,11 +6981,9 @@ function rotateCircuit90CW() {
   const rotIntPos = (p) => [minX + (sz - 1 - (p[2] - minZ)), p[1], minZ + (p[0] - minX)];
   const rotFloatPos = (p) => [minX + (sz - (p[2] - minZ)), p[1], minZ + (p[0] - minX)];
   const rotEnt = (e) => {
-    const out = { ...structuredClone(e), pos: rotFloatPos(e.pos) };
+    const out = { ...transformBlockOrientation(e, 'rotY'), ...mapEntityPositions(e, rotIntPos, rotFloatPos), pos: rotFloatPos(e.pos) };
     if (typeof out.yaw === 'number') out.yaw = ((out.yaw + 90) % 360 + 360) % 360;
     if (Array.isArray(e.vel) && e.vel.length >= 3) out.vel = [-e.vel[2], e.vel[1], e.vel[0]];
-    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) out.beam_target = rotFloatPos(e.beam_target);
-    if (Array.isArray(e.workstation_pos) && e.workstation_pos.length >= 3) out.workstation_pos = rotIntPos(e.workstation_pos);
     if (Array.isArray(e.passengers) && e.passengers.length) out.passengers = e.passengers.map(rotEnt);
     return out;
   };
@@ -7046,15 +7041,13 @@ function mirrorCircuitAxis(axis = 'x') {
     ax === 'z' ? (minZ + maxZ + 1 - p[2]) : p[2],
   ];
   const mirEnt = (e) => {
-    const out = { ...structuredClone(e), pos: mirFloatPos(e.pos) };
+    const out = { ...transformBlockOrientation(e, mode), ...mapEntityPositions(e, mirIntPos, mirFloatPos), pos: mirFloatPos(e.pos) };
     if (typeof out.yaw === 'number') {
       out.yaw = ax === 'x' ? (((-out.yaw) % 360) + 360) % 360 : (((180 - out.yaw) % 360) + 360) % 360;
     }
     if (Array.isArray(e.vel) && e.vel.length >= 3) {
       out.vel = [ax === 'x' ? -e.vel[0] : e.vel[0], e.vel[1], ax === 'z' ? -e.vel[2] : e.vel[2]];
     }
-    if (Array.isArray(e.beam_target) && e.beam_target.length >= 3) out.beam_target = mirFloatPos(e.beam_target);
-    if (Array.isArray(e.workstation_pos) && e.workstation_pos.length >= 3) out.workstation_pos = mirIntPos(e.workstation_pos);
     if (Array.isArray(e.passengers) && e.passengers.length) out.passengers = e.passengers.map(mirEnt);
     return out;
   };

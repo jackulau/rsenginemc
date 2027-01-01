@@ -10114,6 +10114,7 @@ result = {{
         )
         from rsforge.schematics import (
             TAG_COMPOUND,
+            _nest_linked_riders,
             _serialize_entity_nbt,
             nbt_byte_array,
             nbt_int,
@@ -10286,7 +10287,7 @@ result = {{
                         "strength_ticks": 600,
                         "resistance_ticks": 400,
                     },
-                    {"type": "mob", "mob": "vex", "pos": [2.5, 1.0, 2.5], "vex_life_ticks": 720},
+                    {"type": "mob", "mob": "vex", "id": 77, "pos": [2.5, 1.0, 2.5], "vex_life_ticks": 720},
                 ],
             }
 
@@ -10315,7 +10316,7 @@ result = {{
                 ef = by_key["evoker_fangs"]
                 self.assertEqual(ef["warmup"], 12)
                 self.assertEqual(ef["life"], 22)
-                self.assertEqual(ef["owner_id"], 77)
+                self.assertEqual(ef["owner_id"], by_key["vex"]["id"], fmt_label)
                 self.assertIn("dragon_fireball", by_key, fmt_label)
                 self.assertEqual(by_key["creeper"]["creeper_swell"], 15, fmt_label)
                 z = by_key["zombie"]
@@ -10370,7 +10371,7 @@ result = {{
 
             # Format 5: .schematic (Legacy Alpha/1.12)
             p_leg = td_p / "w19_legacy.schematic"
-            leg_ents = [_serialize_entity_nbt(e) for e in w19_circuit["entities"]]
+            leg_ents = [_serialize_entity_nbt(e) for e in _nest_linked_riders(w19_circuit["entities"])]
             leg_root = {
                 "Width": nbt_short(3),
                 "Height": nbt_short(1),

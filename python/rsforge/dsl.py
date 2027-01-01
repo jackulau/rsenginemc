@@ -10,6 +10,8 @@ from collections import deque
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Any, Union
 
+from .entity_fields import ENTITY_FIELDS
+
 Pos = Tuple[int, int, int]
 
 VALID_DIRS_6 = ("north", "south", "east", "west", "up", "down")
@@ -440,6 +442,8 @@ def transform_circuit_dict(
                 out.pop(tick_key, None)
 
     # Entities
+    from .schematics import _map_entity_positions
+
     def _xform_entity_rec(ent: Dict[str, Any], enforce_crop: bool = True) -> Optional[Dict[str, Any]]:
         ne = copy.deepcopy(ent)
         if isinstance(ent.get("pos"), (list, tuple)) and len(ent["pos"]) >= 3:
@@ -453,10 +457,13 @@ def transform_circuit_dict(
             ne["facing"] = _xform_dir(ent["facing"], turns, mirror_axes)
         if isinstance(ent.get("axis"), str):
             ne["axis"] = _xform_axis_or_rail(ent["axis"], turns, mirror_axes)
-        if isinstance(ent.get("workstation_pos"), (list, tuple)) and len(ent["workstation_pos"]) >= 3:
-            ne["workstation_pos"] = _xform_block_pos(ent["workstation_pos"], turns, mirror_axes, t_vec)
-        if isinstance(ent.get("trident_owner_pos"), (list, tuple)) and len(ent["trident_owner_pos"]) >= 3:
-            ne["trident_owner_pos"] = _xform_entity_pos(ent["trident_owner_pos"], turns, mirror_axes, t_vec)
+        ne.update(
+            _map_entity_positions(
+                ent,
+                lambda p: _xform_block_pos(p, turns, mirror_axes, t_vec),
+                lambda p: _xform_entity_pos(p, turns, mirror_axes, t_vec),
+            )
+        )
         rot = ent.get("rotation")
         if isinstance(rot, (list, tuple)) and len(rot) >= 2:
             yaw, pitch = float(rot[0]), float(rot[1])
@@ -3654,11 +3661,9 @@ _ENTITY_LINK_FIELDS = (
     "passenger",
     "passenger2",
     "vehicle",
-    "owner_id",
-    "hooked_entity",
-    "guardian_target",
-    "fireball_source_id",
-    "shulker_bullet_target",
+    *ENTITY_FIELDS["fields"]["entity"],
+    *ENTITY_FIELDS["fields"]["entity_list"],
+    *ENTITY_FIELDS["kind_fields"]["entity"],
 )
 
 
@@ -3679,8 +3684,15 @@ def _append_entities_keeping_links(existing: List[Dict[str, Any]], incoming: Seq
             ent["id"] = base + idx + 1
         for ent in added:
             for key in _ENTITY_LINK_FIELDS:
-                if ent.get(key) is not None and int(ent[key]) in new_ids:
-                    ent[key] = new_ids[int(ent[key])]
+                if ent.get(key) is None:
+                    continue
+                refs = ent[key] if isinstance(ent[key], list) else [ent[key]]
+                # A link to an entity that is not in `incoming` must not hit one of `existing`.
+                found = [new_ids[int(r)] for r in refs if int(r) in new_ids]
+                if not found:
+                    del ent[key]
+                else:
+                    ent[key] = found if isinstance(ent[key], list) else found[0]
     existing.extend(added)
 
 

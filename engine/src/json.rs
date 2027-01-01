@@ -1550,6 +1550,52 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Frog, .. }) || m.frog_variant > 0 {
             o.insert("frog_variant", Json::Num(m.frog_variant as f64));
         }
+        // State that outlives one tick but has no key above. Left out on purpose: `cloud_victims` and
+        // `last_golem_seen_gt` hold absolute ticks of the running simulation, which mean nothing in a new one.
+        if m.portal_cooldown > 0 { o.insert("portal_cooldown", Json::Num(m.portal_cooldown as f64)); }
+        if m.wither_ticks > 0 { o.insert("wither_ticks", Json::Num(m.wither_ticks as f64)); }
+        if m.freeze_ticks > 0 { o.insert("freeze_ticks", Json::Num(m.freeze_ticks as f64)); }
+        if m.stray_convert_ticks > 0 { o.insert("stray_convert_ticks", Json::Num(m.stray_convert_ticks as f64)); }
+        if m.barter_timer > 0 { o.insert("barter_timer", Json::Num(m.barter_timer as f64)); }
+        if m.protection_points > 0 { o.insert("protection_points", Json::Num(m.protection_points as f64)); }
+        if m.slime_size > 0 { o.insert("slime_size", Json::Num(m.slime_size as f64)); }
+        if m.copper_ox_timer > 0 { o.insert("copper_ox_timer", Json::Num(m.copper_ox_timer as f64)); }
+        if m.dismount_cooldown > 0 { o.insert("dismount_cooldown", Json::Num(m.dismount_cooldown as f64)); }
+        if m.boat_bubble_ticks > 0 { o.insert("boat_bubble_ticks", Json::Num(m.boat_bubble_ticks as f64)); }
+        if m.drown_ticks > 0 { o.insert("drown_ticks", Json::Num(m.drown_ticks as f64)); }
+        if m.zombify_ticks > 0 { o.insert("zombify_ticks", Json::Num(m.zombify_ticks as f64)); }
+        if m.cart_suction_cooldown > 0 { o.insert("cart_suction_cooldown", Json::Num(m.cart_suction_cooldown as f64)); }
+        if m.resin_cooldown > 0 { o.insert("resin_cooldown", Json::Num(m.resin_cooldown as f64)); }
+        if m.weakness_amp > 0 { o.insert("weakness_amp", Json::Num(m.weakness_amp as f64)); }
+        if m.villager_food > 0 { o.insert("villager_food", Json::Num(m.villager_food as f64)); }
+        if m.warden_calm_ticks > 0 { o.insert("warden_calm_ticks", Json::Num(m.warden_calm_ticks as f64)); }
+        if m.warden_sonic_cd > 0 { o.insert("warden_sonic_cd", Json::Num(m.warden_sonic_cd as f64)); }
+        if m.warden_sonic_charge > 0 { o.insert("warden_sonic_charge", Json::Num(m.warden_sonic_charge as f64)); }
+        if m.firework_life > 0 { o.insert("firework_life", Json::Num(m.firework_life as f64)); }
+        if m.last_restock_day > 0 { o.insert("last_restock_day", Json::Num(m.last_restock_day as f64)); }
+        if m.max_trade_uses > 0 { o.insert("max_trade_uses", Json::Num(m.max_trade_uses as f64)); }
+        if m.drown_dmg_timer > 0 { o.insert("drown_dmg_timer", Json::Num(m.drown_dmg_timer as f64)); }
+        if m.evoker_spell_cd > 0 { o.insert("evoker_spell_cd", Json::Num(m.evoker_spell_cd as f64)); }
+        if m.evoker_vex_cd > 0 { o.insert("evoker_vex_cd", Json::Num(m.evoker_vex_cd as f64)); }
+        if m.evoker_wololo_cd > 0 { o.insert("evoker_wololo_cd", Json::Num(m.evoker_wololo_cd as f64)); }
+        if m.ravager_attack_cd > 0 { o.insert("ravager_attack_cd", Json::Num(m.ravager_attack_cd as f64)); }
+        if m.goat_ram_cd > 0 { o.insert("goat_ram_cd", Json::Num(m.goat_ram_cd as f64)); }
+        if m.puffer_inflate_ticks > 0 { o.insert("puffer_inflate_ticks", Json::Num(m.puffer_inflate_ticks as f64)); }
+        if m.puffer_deflate_ticks > 0 { o.insert("puffer_deflate_ticks", Json::Num(m.puffer_deflate_ticks as f64)); }
+        if m.melee_cooldown > 0 { o.insert("melee_cooldown", Json::Num(m.melee_cooldown as f64)); }
+        if m.trade_demand != 0 { o.insert("trade_demand", Json::Num(m.trade_demand as f64)); }
+        if m.wind_burst_radius > 0.0 { o.insert("wind_burst_radius", Json::Num(m.wind_burst_radius as f64)); }
+        if m.fall_distance > 0.0 && !matches!(e.kind, EntityKind::Mob { .. }) { o.insert("fall_distance", Json::Num(m.fall_distance as f64)); }
+        if m.bee_pollen { o.insert("bee_pollen", Json::Bool(true)); }
+        if m.hopper_disabled { o.insert("hopper_disabled", Json::Bool(true)); }
+        if let Some(y) = m.wind_launch_y { o.insert("wind_launch_y", Json::Num(y)); }
+        if let Some(id) = m.warden_target { o.insert("warden_target", Json::Num(id as f64)); }
+        if let Some(p) = m.door_break_pos { o.insert("door_break_pos", pos_to_json(p)); }
+        if let Some(s) = &m.owner { o.insert("owner", Json::Str(s.clone())); }
+        if let Some(inv) = &m.shulker_contents { o.insert("shulker_contents", inventory_to_json(inv)); }
+        if m.boat_thrust != [0.0, 0.0] { o.insert("boat_thrust", Json::Arr(m.boat_thrust.iter().map(|v| Json::Num(*v as f64)).collect())); }
+        if !m.sniffer_dug_history.is_empty() { o.insert("sniffer_dug_history", Json::Arr(m.sniffer_dug_history.iter().map(|p| pos_to_json(*p)).collect())); }
+        if !m.arrow_pierced_ids.is_empty() { o.insert("arrow_pierced_ids", Json::Arr(m.arrow_pierced_ids.iter().map(|id| Json::Num(*id as f64)).collect())); }
     } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Goat, .. }) {
         o.insert("goat_left_horn", Json::Bool(true));
         o.insert("goat_right_horn", Json::Bool(true));
@@ -1565,13 +1611,18 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
     o
 }
 
+/// An item given by name or as a stack `{"item": "shield", "count": 1}`.
+fn item_name(j: &Json) -> Option<&str> {
+    j.as_str().or_else(|| j.get("item").and_then(Json::as_str))
+}
+
 pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
     let mut m = EntityMeta::default();
     let mut any = false;
     if let Some(s) = j
         .get("allay_held_item")
         .or_else(|| j.get("held_item"))
-        .and_then(Json::as_str)
+        .and_then(item_name)
     {
         let clean = s.strip_prefix("minecraft:").unwrap_or(s).to_ascii_lowercase();
         if !clean.is_empty() {
@@ -1603,7 +1654,12 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         }
     }
     if j.get("charged").and_then(Json::as_bool).unwrap_or(false) {
-        m.charged = true;
+        // Schematic loaders use the short name for blue wither skulls too.
+        if j.get("type").and_then(Json::as_str).is_some_and(|t| t.ends_with("wither_skull")) {
+            m.wither_skull_charged = true;
+        } else {
+            m.charged = true;
+        }
         any = true;
     }
     if j.get("mooshroom_brown").and_then(Json::as_bool).unwrap_or(false) {
@@ -1903,7 +1959,7 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.vex_life_ticks = Some(v.min(65535) as u16);
         any = true;
     }
-    if let Some(s) = j.get("offhand_item").and_then(Json::as_str) {
+    if let Some(s) = j.get("offhand_item").and_then(item_name) {
         let clean = s.strip_prefix("minecraft:").unwrap_or(s).to_ascii_lowercase();
         if !clean.is_empty() { m.offhand_item = Some(clean); any = true; }
     }
@@ -2143,6 +2199,106 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
         m.mob_inventory = Some(inv);
         any = true;
     }
+    macro_rules! counters {
+        ($($field:ident: $ty:ty),* $(,)?) => {$(
+            if let Some(v) = j.get(stringify!($field)).and_then(Json::as_u64).filter(|v| *v > 0) {
+                m.$field = v.min(<$ty>::MAX as u64) as $ty;
+                any = true;
+            }
+        )*};
+    }
+    counters! {
+        portal_cooldown: u16,
+        wither_ticks: u16,
+        freeze_ticks: u16,
+        stray_convert_ticks: u16,
+        barter_timer: u16,
+        protection_points: u8,
+        copper_ox_timer: u32,
+        dismount_cooldown: u8,
+        boat_bubble_ticks: u16,
+        drown_ticks: u16,
+        zombify_ticks: u16,
+        cart_suction_cooldown: u8,
+        resin_cooldown: u16,
+        weakness_amp: u8,
+        villager_food: u16,
+        warden_calm_ticks: u16,
+        warden_sonic_cd: u16,
+        warden_sonic_charge: u8,
+        firework_life: u16,
+        last_restock_day: u32,
+        max_trade_uses: u8,
+        drown_dmg_timer: u8,
+        evoker_spell_cd: u16,
+        evoker_vex_cd: u16,
+        evoker_wololo_cd: u16,
+        ravager_attack_cd: u8,
+        goat_ram_cd: u16,
+        puffer_inflate_ticks: u16,
+        puffer_deflate_ticks: u16,
+        melee_cooldown: u8,
+        bee_crops_grown: u8,
+        bee_death_timer: u16,
+    }
+    for (key, flag) in [
+        ("bee_pollen", &mut m.bee_pollen),
+        ("bee_has_stung", &mut m.bee_has_stung),
+        ("hopper_disabled", &mut m.hopper_disabled),
+    ] {
+        if j.get(key).and_then(Json::as_bool) == Some(true) {
+            *flag = true;
+            any = true;
+        }
+    }
+    if let Some(v) = j.get("trade_demand").and_then(Json::as_i64).filter(|v| *v != 0) {
+        m.trade_demand = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        any = true;
+    }
+    // A mob's fall distance is part of its kind.
+    for (key, slot) in [("wind_burst_radius", &mut m.wind_burst_radius), ("fall_distance", &mut m.fall_distance)] {
+        let of_mob = key == "fall_distance" && j.get("mob").is_some();
+        if let Some(v) = j.get(key).and_then(Json::as_f64).filter(|v| *v > 0.0 && !of_mob) {
+            *slot = v as f32;
+            any = true;
+        }
+    }
+    if let Some(y) = j.get("wind_launch_y").and_then(Json::as_f64) {
+        m.wind_launch_y = Some(y);
+        any = true;
+    }
+    if let Some(id) = j.get("warden_target").and_then(Json::as_u64) {
+        m.warden_target = Some(id as u32);
+        any = true;
+    }
+    if let Some(p) = j.get("door_break_pos").and_then(|v| pos_from_json(v).ok()) {
+        m.door_break_pos = Some(p);
+        any = true;
+    }
+    if let Some(p) = j.get("goat_ram_target").and_then(|v| vec3_from_json(v).ok()) {
+        m.goat_ram_target = Some(p);
+        any = true;
+    }
+    if let Some(s) = j.get("owner").and_then(Json::as_str).filter(|s| !s.is_empty()) {
+        m.owner = Some(s.to_string());
+        any = true;
+    }
+    if let Some(inv) = j.get("shulker_contents").and_then(|v| inventory_from_json(v).ok()) {
+        m.shulker_contents = Some(inv);
+        any = true;
+    }
+    if let Some([x, z]) = j.get("boat_thrust").and_then(Json::as_arr) {
+        m.boat_thrust = [x.as_f64().unwrap_or(0.0) as f32, z.as_f64().unwrap_or(0.0) as f32];
+        any = true;
+    }
+    if let Some(arr) = j.get("sniffer_dug_history").and_then(Json::as_arr) {
+        m.sniffer_dug_history = arr.iter().filter_map(|p| pos_from_json(p).ok()).collect();
+        any = true;
+    }
+    if let Some(arr) = j.get("arrow_pierced_ids").and_then(Json::as_arr) {
+        m.arrow_pierced_ids = arr.iter().filter_map(Json::as_u64).map(|id| id as u32).collect();
+        any = true;
+    }
     for (key, seat) in [
         ("passenger", &mut m.passenger),
         ("passenger2", &mut m.passenger2),
@@ -2226,16 +2382,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         };
         // Ergonomic shorthand: `"items": [{"item": "iron_ingot", "count": 16}]`
         if let (Some(inv), Some(arr)) = (inventory.as_mut(), j.get("items").and_then(Json::as_arr)) {
-            for entry in arr {
-                let it = entry.get("item").and_then(Json::as_str).unwrap_or("stone");
-                let cnt = entry.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
-                let ms = entry
-                    .get("max_stack")
-                    .and_then(Json::as_u64)
-                    .map(|v| v.clamp(1, 64) as u8)
-                    .unwrap_or_else(|| default_max_stack(it));
-                inv.insert_many(it, cnt, ms);
-            }
+            fill_from_items(inv, arr);
         }
         let fuse = j.get("fuse").and_then(Json::as_u64).map(|f| f as u16);
         Ok(EntityKind::Minecart {
@@ -2339,16 +2486,7 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
                 None
             };
             if let (Some(inv), Some(arr)) = (inventory.as_mut(), j.get("items").and_then(Json::as_arr)) {
-                for entry in arr {
-                    let it = entry.get("item").and_then(Json::as_str).unwrap_or("stone");
-                    let cnt = entry.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
-                    let ms = entry
-                        .get("max_stack")
-                        .and_then(Json::as_u64)
-                        .map(|v| v.clamp(1, 64) as u8)
-                        .unwrap_or_else(|| default_max_stack(it));
-                    inv.insert_many(it, cnt, ms);
-                }
+                fill_from_items(inv, arr);
             }
             EntityKind::Boat { wood, inventory }
         }
@@ -2580,6 +2718,28 @@ pub fn circuit_from_json(j: &Json) -> Result<Circuit, String> {
     Ok(c)
 }
 
+/// `"items": [{"item": "iron_ingot", "count": 16, "slot": 3}]` of carts and boats. Without `slot` an item goes
+/// where it fits.
+fn fill_from_items(inv: &mut Inventory, items: &[Json]) {
+    for entry in items {
+        let it = entry.get("item").and_then(Json::as_str).unwrap_or("stone");
+        let cnt = entry.get("count").and_then(Json::as_u64).unwrap_or(1) as u16;
+        let ms = entry
+            .get("max_stack")
+            .and_then(Json::as_u64)
+            .map(|v| v.clamp(1, 64) as u8)
+            .unwrap_or_else(|| default_max_stack(it));
+        match entry.get("slot").and_then(Json::as_u64).map(|v| v as usize) {
+            Some(slot) if slot < inv.slots.len() && inv.slots[slot].is_none() && cnt <= 64 => {
+                inv.set_slot(slot, Some(ItemStack::with_max_stack(it, cnt as u8, ms)));
+            }
+            _ => {
+                inv.insert_many(it, cnt, ms);
+            }
+        }
+    }
+}
+
 pub fn inventory_to_json(inv: &Inventory) -> Json {
     let mut o = Json::obj();
     o.insert("size", Json::Num(inv.slots.len() as f64));
@@ -2625,4 +2785,57 @@ pub fn inventory_from_json(j: &Json) -> Result<Inventory, String> {
         }
     }
     Ok(inv)
+}
+
+#[cfg(test)]
+mod entity_contract_tests {
+    use super::*;
+
+    /// Body of `name`, up to the next top-level function.
+    fn function_source(name: &str) -> &'static str {
+        let src = include_str!("json.rs");
+        let start = src.find(name).expect("function");
+        let end = src[start + 1..].find("\npub fn ").map_or(src.len(), |i| start + 1 + i);
+        &src[start..end]
+    }
+
+    #[test]
+    fn every_entity_meta_field_is_written_and_read() {
+        // `cloud_victims` and `last_golem_seen_gt` hold absolute ticks of the running simulation.
+        let transient = ["cloud_victims", "last_golem_seen_gt"];
+        let types = include_str!("types.rs");
+        let start = types.find("pub struct EntityMeta {").expect("struct");
+        let body = &types[start..start + types[start..].find("\n}").expect("end")];
+        let writer = function_source("pub fn entity_to_json_with_meta");
+        let reader = function_source("pub fn entity_meta_from_json");
+        let has_word = |text: &str, word: &str| {
+            text.match_indices(word).any(|(i, _)| {
+                !text[i + word.len()..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+                    && !text[..i].ends_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+            })
+        };
+        let fields: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub ")?.split_once(':').map(|(name, _)| name))
+            .collect();
+        assert!(fields.len() >= 200);
+        for field in fields.into_iter().filter(|f| !transient.contains(f)) {
+            assert!(has_word(writer, field), "{field} is not written to JSON");
+            assert!(has_word(reader, field), "{field} is not read from JSON");
+        }
+    }
+
+    #[test]
+    fn cart_items_keep_their_slots() {
+        let j = Json::parse(
+            r#"{"type": "hopper_minecart", "pos": [0, 0, 0],
+                "items": [{"item": "redstone", "count": 5, "slot": 3}, {"item": "stone", "count": 2}]}"#,
+        )
+        .unwrap();
+        let EntityKind::Minecart { inventory: Some(inv), .. } = entity_from_json(&j, 1).unwrap().kind else {
+            panic!("not a cart with an inventory");
+        };
+        let count = |i: usize| inv.slots[i].as_ref().map(|s| (s.item.as_str(), s.count));
+        assert_eq!((count(0), count(3)), (Some(("stone", 2)), Some(("redstone", 5))));
+    }
 }
