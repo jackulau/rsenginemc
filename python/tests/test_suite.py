@@ -11108,6 +11108,619 @@ result = {{
             ):
                 self.assertTrue(callable(getattr(mcp19._rs_api.timeline, helper_nm, None)))
 
+    def test_47_wave20_schematics_mobs_env_and_diff_patch_dust(self) -> None:
+        from rsforge import (
+            CircuitBuilder,
+            diff_mcfunction_patch,
+            export_litematic,
+            export_mcfunction,
+            export_sponge_schem,
+            load_litematic,
+            load_mcstructure,
+            load_schem,
+            load_structure_nbt,
+            parse_mcfunction,
+            save_mcstructure,
+            save_structure_nbt,
+        )
+        from rsforge.export import diff_mcfunction_patch as export_diff_mcfunction_patch
+
+        # 1. Wave 20 mobs, metadata, projectiles & WorldEnvironment round-trip across ALL 5 formats
+        w20_builder = (
+            CircuitBuilder("w20_parity_lab")
+            .floor(0, 0, 5, 4, y=0)
+            .set_environment(
+                time_of_day=18000,
+                weather="thunder",
+                dimension="overworld",
+                biome="swamp",
+                moon_phase=0,
+                witch_hut=True,
+                pillager_outpost=True,
+            )
+            .parrot((0.5, 1.0, 0.5), parrot_tamed=True, parrot_dancing=True, parrot_mimic_kind="creeper", variant="blue")
+            .husk((1.5, 1.0, 0.5), hunger_ticks=140, shield_raised_ticks=10)
+            .axolotl((2.5, 1.0, 0.5), axolotl_variant=4, axolotl_dry_ticks=25, play_dead_ticks=40)
+            .rabbit((3.5, 1.0, 0.5), rabbit_variant=99, rabbit_more_carrot_ticks=30)
+            .allay((4.5, 1.0, 0.5), allay_dancing=True, allay_duplication_cooldown=120)
+            .add_entity("arrow", (1.5, 2.0, 1.5), vel=(1.2, 0.0, 0.0), arrow_piercing=4, arrow_is_spectral=True)
+            .add_entity(
+                "trident",
+                (2.5, 2.0, 1.5),
+                vel=(0.8, 0.1, 0.0),
+                trident_impaling=5,
+                trident_loyalty=3,
+                trident_owner_pos=[0.5, 1.5, 0.5],
+            )
+        )
+        w20_c = w20_builder.to_dict()
+        self.assertEqual(w20_c["environment"]["biome"], "swamp")
+        self.assertEqual(w20_c["environment"]["moon_phase"], 0)
+        self.assertTrue(w20_c["environment"]["witch_hut"])
+        self.assertTrue(w20_c["environment"]["pillager_outpost"])
+
+        # Fluent env setters & from_cannon_result
+        b_env = CircuitBuilder("env_helpers").set_biome("deep_dark").set_moon_phase(11).set_structures(witch_hut=True, pillager_outpost=False)
+        env_d = b_env.to_dict()["environment"]
+        self.assertEqual(env_d["biome"], "deep_dark")
+        self.assertEqual(env_d["moon_phase"], 3)
+        self.assertTrue(env_d["witch_hut"])
+        self.assertFalse(env_d["pillager_outpost"])
+
+        b_from_can = CircuitBuilder.from_cannon_result({"best_circuit": w20_c, "best_dist": 0.5})
+        self.assertEqual(b_from_can.name, "w20_parity_lab")
+        with self.assertRaises(ValueError):
+            CircuitBuilder.from_cannon_result({"best_dist": 1.0})
+
+        def _assert_w20_roundtrip(loaded: Dict[str, Any], fmt_lbl: str) -> None:
+            env = loaded.get("environment") or {}
+            self.assertEqual(env.get("biome"), "swamp", fmt_lbl)
+            self.assertEqual(env.get("moon_phase"), 0, fmt_lbl)
+            self.assertTrue(env.get("witch_hut"), fmt_lbl)
+            self.assertTrue(env.get("pillager_outpost"), fmt_lbl)
+
+            by_k: Dict[str, Dict[str, Any]] = {}
+            for e in loaded.get("entities") or []:
+                k = e.get("mob") if e.get("type") == "mob" else e.get("type")
+                by_k[str(k)] = e
+            for req_k in ("parrot", "husk", "axolotl", "rabbit", "allay", "arrow", "trident"):
+                self.assertIn(req_k, by_k, f"{fmt_lbl}: missing {req_k}")
+
+            self.assertTrue(by_k["parrot"].get("parrot_tamed"), fmt_lbl)
+            self.assertTrue(by_k["parrot"].get("parrot_dancing"), fmt_lbl)
+            self.assertEqual(by_k["parrot"].get("parrot_mimic_kind"), "creeper", fmt_lbl)
+            self.assertEqual(by_k["husk"].get("shield_raised_ticks"), 10, fmt_lbl)
+            self.assertEqual(by_k["husk"].get("hunger_ticks"), 140, fmt_lbl)
+            self.assertEqual(by_k["axolotl"].get("axolotl_variant"), 4, fmt_lbl)
+            self.assertEqual(by_k["axolotl"].get("variant"), "blue", fmt_lbl)
+            self.assertEqual(by_k["rabbit"].get("rabbit_variant"), 99, fmt_lbl)
+            self.assertTrue(by_k["allay"].get("allay_dancing"), fmt_lbl)
+            self.assertEqual(by_k["arrow"].get("arrow_piercing"), 4, fmt_lbl)
+            self.assertTrue(by_k["arrow"].get("arrow_is_spectral"), fmt_lbl)
+            self.assertEqual(by_k["trident"].get("trident_impaling"), 5, fmt_lbl)
+            self.assertEqual(by_k["trident"].get("trident_loyalty"), 3, fmt_lbl)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_lit = td_p / "w20.litematic"
+            export_litematic(w20_c, p_lit)
+            _assert_w20_roundtrip(load_litematic(p_lit), "litematic")
+
+            p_sch = td_p / "w20.schem"
+            export_sponge_schem(w20_c, p_sch, version=3)
+            sch_loaded = load_schem(p_sch)
+            _assert_w20_roundtrip(sch_loaded, "schem_v3")
+            self.assertIn("minecraft:swamp", (sch_loaded.get("biomes") or {}).get("unique", []))
+
+            p_nbt = td_p / "w20.nbt"
+            save_structure_nbt(w20_c, p_nbt)
+            _assert_w20_roundtrip(load_structure_nbt(p_nbt), "structure_nbt")
+
+            mcf_txt = export_mcfunction(w20_c, include_nbt=True)
+            assert isinstance(mcf_txt, str)
+            self.assertIn("# rsforge:environment ", mcf_txt)
+            self.assertIn("minecraft:spectral_arrow", mcf_txt)
+            _assert_w20_roundtrip(parse_mcfunction(mcf_txt, name="w20_mcf"), "mcfunction")
+
+            p_mcs = td_p / "w20.mcstructure"
+            save_mcstructure(w20_c, p_mcs)
+            _assert_w20_roundtrip(load_mcstructure(p_mcs), "mcstructure")
+
+        # 2. diff_mcfunction_patch computes exact post-patch dust sides (both dsl & export entrypoints)
+        before_c = {
+            "name": "dust_before",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "smooth_stone"},
+                {"pos": [1, 0, 0], "type": "smooth_stone"},
+                {"pos": [2, 0, 0], "type": "smooth_stone"},
+                {"pos": [0, 1, 0], "type": "dust"},
+            ],
+        }
+        after_c = {
+            "name": "dust_after",
+            "blocks": [
+                {"pos": [0, 0, 0], "type": "smooth_stone"},
+                {"pos": [1, 0, 0], "type": "smooth_stone"},
+                {"pos": [2, 0, 0], "type": "smooth_stone"},
+                {"pos": [2, 1, 0], "type": "smooth_stone"},
+                {"pos": [0, 1, 0], "type": "dust"},
+                {"pos": [1, 1, 0], "type": "dust"},
+                {"pos": [2, 2, 0], "type": "dust"},
+            ],
+        }
+        patch_dsl = diff_mcfunction_patch(before_c, after_c)
+        patch_exp = export_diff_mcfunction_patch(before_c, after_c)
+        self.assertEqual(patch_dsl, patch_exp)
+        # (0,1,0) changed from isolated cross to E-W line; (1,1,0) climbs onto (2,1,0)->(2,2,0) with east=up!
+        self.assertIn("setblock ~0 ~1 ~0 minecraft:redstone_wire[east=side,north=none,south=none,west=side,power=0]", patch_dsl)
+        self.assertIn("setblock ~1 ~1 ~0 minecraft:redstone_wire[east=up,north=none,south=none,west=side,power=0]", patch_dsl)
+        self.assertIn("setblock ~2 ~2 ~0 minecraft:redstone_wire[east=side,north=none,south=none,west=side,power=0]", patch_dsl)
+
+    def test_48_wave20_visualizer_sta_markdown_and_html_report(self) -> None:
+        from rsforge import (
+            analyze_timing_paths,
+            format_cannon_report,
+            format_mace_report,
+            render_html_report,
+            sta_markdown,
+        )
+
+        def _assert_no_emojis(text: str, label: str) -> None:
+            for ch in text:
+                cp = ord(ch)
+                self.assertFalse(
+                    (0x1F300 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF),
+                    f"Emoji U+{cp:04X} found in {label}",
+                )
+
+        diamond = {
+            "name": "w20_sta_diamond",
+            "blocks": [
+                {"pos": [0, 0, 1], "type": "lever", "attached": "down", "powered": False},
+                {"pos": [1, 0, 1], "type": "dust"},
+                {"pos": [1, 0, 0], "type": "dust"},
+                {"pos": [1, 0, 2], "type": "dust"},
+                {"pos": [2, 0, 0], "type": "repeater", "facing": "east", "delay": 1},
+                {"pos": [2, 0, 2], "type": "repeater", "facing": "east", "delay": 3},
+                {"pos": [3, 0, 0], "type": "dust"},
+                {"pos": [3, 0, 2], "type": "dust"},
+                {"pos": [3, 0, 1], "type": "dust"},
+                {"pos": [4, 0, 1], "type": "lamp"},
+            ],
+            "inputs": [{"name": "A", "pos": [0, 0, 1]}],
+            "outputs": [{"name": "Y", "pos": [4, 0, 1]}],
+        }
+        sta = analyze_timing_paths(diamond, target_gt=8)
+        md_sta = sta_markdown(sta)
+        self.assertIn("### Static Timing Analysis", md_sta)
+        self.assertIn("`6 GT`", md_sta)
+        self.assertIn("PASS", md_sta)
+        self.assertIn("Reconvergent Skew Warnings", md_sta)
+        self.assertIn("| `A->Y` |", md_sta)
+        _assert_no_emojis(md_sta, "sta_markdown")
+
+        cannon_res = {
+            "initial_dist": 18.4,
+            "best_dist": 4.2,
+            "best_impact_pos": [31.2, 2.0, 1.5],
+            "self_damage": 0,
+            "evaluations": 16,
+            "out_of_reach": True,
+            "out_of_reach_reason": "Target at 35.4 b exceeds max observed cannon range 31.2 b.",
+            "furthest_impact_pos": [31.2, 2.0, 1.5],
+            "furthest_range": 31.2,
+            "exhaustive_used": True,
+            "changes": [
+                {"pos": [3, 1, 1], "before": "air", "after": "tnt"},
+                {"pos": [4, 1, 0], "before": "repeater(east, delay=2)", "after": "repeater(east, delay=4)"},
+            ],
+            "shots": [
+                {"evaluation": 1, "impact_pos": [17.0, 2.0, 1.5], "miss": 18.4, "self_damage": 0, "accepted": True},
+                {"evaluation": 2, "impact_pos": [24.0, 2.0, 1.5], "miss": 11.4, "self_damage": 0, "accepted": True},
+                {"evaluation": 3, "impact_pos": [22.0, 2.0, 1.5], "miss": 13.4, "self_damage": 0, "accepted": False},
+                {"evaluation": 4, "impact_pos": [31.2, 2.0, 1.5], "miss": 4.2, "self_damage": 0, "accepted": True},
+            ],
+        }
+        md_can = format_cannon_report(cannon_res)
+        self.assertIn("OUT OF REACH", md_can)
+        self.assertIn("repeater(east, delay=4)", md_can)
+        self.assertIn("Logged Shots", md_can)
+        _assert_no_emojis(md_can, "format_cannon_report")
+
+        mace_res = {
+            "target_health": 20.0,
+            "armor": 20.0,
+            "toughness": 12.0,
+            "protection_points": 16,
+            "critical": True,
+            "max_height": 32,
+            "best_choice": "breach_4",
+            "best_min_one_shot_height": 11,
+            "loadouts": [
+                {"name": "none", "density_level": 0, "breach_level": 0, "min_one_shot_height": 28, "min_one_shot_fall_distance": 26.4, "damage_at_min_height": 20.5, "damage_at_max_height": 23.1},
+                {"name": "breach_4", "density_level": 0, "breach_level": 4, "min_one_shot_height": 11, "min_one_shot_fall_distance": 10.1, "damage_at_min_height": 21.4, "damage_at_max_height": 48.2},
+                {"name": "density_5", "density_level": 5, "breach_level": 0, "min_one_shot_height": 14, "min_one_shot_fall_distance": 13.2, "damage_at_min_height": 20.8, "damage_at_max_height": 54.0},
+            ],
+            "damage_curve": [
+                {"height": h, "airborne_fall_distance": float(h - 0.6), "none": h * 0.75, "breach_4": h * 1.95, "density_5": h * 1.6, "best_damage": max(h * 1.95, h * 1.6)}
+                for h in range(2, 33)
+            ],
+        }
+        md_mace = format_mace_report(mace_res)
+        self.assertIn("breach_4", md_mace)
+        self.assertIn("11 blocks", md_mace)
+        self.assertIn("Damage Curve Samples", md_mace)
+        _assert_no_emojis(md_mace, "format_mace_report")
+
+        world_opt_res = {
+            "objective": "crop_layout",
+            "evaluations": 1500,
+            "blocks_changed": 42,
+            "initial_crop_layout": {"ripe_crops_per_hour": 12.5, "planted_crops": 20, "wheat_count": 20, "carrot_count": 0, "water_count": 1, "empty_farmland_count": 4, "hydrated_crops": 16, "penalized_crops": 20},
+            "best_crop_layout": {"ripe_crops_per_hour": 31.8, "planted_crops": 36, "wheat_count": 18, "carrot_count": 18, "water_count": 1, "empty_farmland_count": 0, "hydrated_crops": 36, "penalized_crops": 0},
+            "history": [
+                {"evaluation": 0, "score": 12.5, "metric": 12.5, "note": "initial"},
+                {"evaluation": 400, "score": 24.0, "metric": 24.0, "note": "alternating_rows"},
+                {"evaluation": 1200, "score": 31.8, "metric": 31.8, "note": "optimal_hydration"},
+            ],
+        }
+
+        html_full = render_html_report(
+            diamond,
+            cannon_result=cannon_res,
+            mace_result=mace_res,
+            world_opt_result=world_opt_res,
+        )
+        self.assertNotIn("http://", html_full.lower())
+        self.assertNotIn("https://", html_full.lower())
+        self.assertIn('id="sec-cannon"', html_full)
+        self.assertIn('id="cannon-out-of-reach"', html_full)
+        self.assertIn('id="svg-cannon"', html_full)
+        self.assertIn('id="sec-mace"', html_full)
+        self.assertIn('id="svg-mace"', html_full)
+        self.assertIn("1-SHOT THRESHOLD", html_full)
+        self.assertIn('id="sec-world-opt"', html_full)
+        self.assertIn('id="svg-world-opt"', html_full)
+        self.assertIn("31.8", html_full)
+        _assert_no_emojis(html_full, "render_html_report_wave20")
+
+        # Empty-circuit Mace report must also render cleanly with zero errors
+        html_mace_only = render_html_report({"name": "mace_only", "blocks": []}, include_footprint=False, mace_result=mace_res)
+        self.assertIn('id="sec-mace"', html_mace_only)
+        self.assertNotIn("http://", html_mace_only.lower())
+        _assert_no_emojis(html_mace_only, "render_html_report_mace_only")
+
+    def test_49_wave20_mcp_catalog_legacy_settle_cli_and_hygiene(self) -> None:
+        import ast as _ast
+        import os as _os
+        import subprocess as _subproc
+        import sys as _sys
+        from rsforge.cli import build_parser
+        from rsforge.mcp_server import API_CATALOG, TOOLS, RedstoneMcpServer
+
+        # 1. API_CATALOG Wave 20 completeness
+        cat_by_name = {entry["name"]: entry for entry in API_CATALOG}
+        self.assertIn("optimize.mace_loadout", cat_by_name)
+        mace_params = cat_by_name["optimize.mace_loadout"]["params"]
+        for k in ("target_health", "armor", "armor_toughness", "protection", "max_height", "allow_crit"):
+            self.assertIn(k, mace_params)
+
+        can_entry = cat_by_name["optimize.tnt_cannon"]
+        for k in ("max_charge_tnt", "min_charge_tnt", "restarts", "exhaustive", "max_shots_logged", "reach_tolerance"):
+            self.assertIn(k, can_entry["params"])
+        for rk in ("out_of_reach", "out_of_reach_reason", "furthest_impact_pos", "furthest_range", "exhaustive_used", "changes", "shots"):
+            self.assertIn(rk, can_entry["returns"])
+
+        wo_entry = cat_by_name["world.optimize"]
+        for obj_nm in ("spawn_proof", "min_lights", "mob_farm", "mob_farm_patch", "crop_layout"):
+            self.assertIn(obj_nm, wo_entry["params"]["objective"])
+        self.assertIn("allow_replace_blocks", wo_entry["params"])
+        self.assertIn("steps=None", wo_entry["signature"])
+        for rk in ("initial_crop_layout", "best_crop_layout", "initial_min_lights", "best_min_lights", "history"):
+            self.assertIn(rk, wo_entry["returns"])
+
+        for w20_tl in (
+            "timeline.feed_mob",
+            "timeline.bucket_mob",
+            "timeline.launch_trident",
+            "timeline.shoot_crossbow",
+            "timeline.set_environment",
+        ):
+            self.assertIn(w20_tl, cat_by_name)
+        self.assertIn("is_axe", cat_by_name["timeline.damage_mob"]["params"])
+        self.assertIn("shield_raised", cat_by_name["timeline.equip_mob"]["params"])
+
+        # 2. Legacy MCP tool schemas & handlers omit hardcoded settle_ticks=24 when unset
+        tools_by_name = {t["name"]: t for t in TOOLS}
+        for tname in (
+            "rs_verify_truth_table",
+            "rs_verify_symbolic_sat",
+            "rs_verify_hazards",
+            "rs_hill_climb",
+            "rs_verify_cross_version",
+        ):
+            prop = tools_by_name[tname]["inputSchema"]["properties"]["settle_ticks"]
+            self.assertNotIn("default", prop, f"{tname} still has hardcoded settle_ticks default")
+
+        recorded_settle: Dict[str, Any] = {}
+
+        class _SettleSpyEngine:
+            def close(self) -> None:
+                pass
+
+            def render_ascii(self, c: Any) -> Dict[str, Any]:
+                return {"ascii": ""}
+
+            def verify_truth_table(self, c: Any, spec: str, settle_ticks: Any = None, **kw: Any) -> Dict[str, Any]:
+                recorded_settle["truth_table"] = settle_ticks
+                return {"verified": True}
+
+            def verify_symbolic_sat(self, c: Any, spec: str, settle_ticks: Any = None, **kw: Any) -> Dict[str, Any]:
+                recorded_settle["sat"] = settle_ticks
+                return {"verified": True}
+
+            def verify_hazards(self, c: Any, settle_ticks: Any = None, **kw: Any) -> Dict[str, Any]:
+                recorded_settle["hazards"] = settle_ticks
+                return {"hazard_free": True}
+
+            def hill_climb(self, c: Any, settle_ticks: Any = None, **kw: Any) -> Dict[str, Any]:
+                recorded_settle["hill_climb"] = settle_ticks
+                return {
+                    "elapsed_ms": 1.0, "evaluations": 1, "pruned_blocks": 0,
+                    "initial_metrics": {}, "best_metrics": {}, "pareto_front": [], "best_circuit": dict(c),
+                }
+
+            def verify_cross_version(self, c: Any, spec: str, settle_ticks: Any = None, **kw: Any) -> Dict[str, Any]:
+                recorded_settle["cross_version"] = settle_ticks
+                return {"entries": []}
+
+            def optimize_mace_loadout(self, **kw: Any) -> Dict[str, Any]:
+                recorded_settle["mace"] = kw
+                return {"best_choice": "breach_4"}
+
+        with RedstoneMcpServer(mode="full", engine=_SettleSpyEngine()) as legacy_mcp:  # type: ignore[arg-type]
+            legacy_mcp.circuits["c1"] = {"name": "c1", "blocks": [], "inputs": [], "outputs": []}
+            legacy_mcp.call_tool("rs_verify_truth_table", {"circuit_id": "c1", "spec": "Y = A"})
+            legacy_mcp.call_tool("rs_verify_symbolic_sat", {"circuit_id": "c1", "spec": "Y = A"})
+            legacy_mcp.call_tool("rs_verify_hazards", {"circuit_id": "c1"})
+            legacy_mcp.call_tool("rs_hill_climb", {"circuit_id": "c1", "spec": "Y = A"})
+            legacy_mcp.call_tool("rs_verify_cross_version", {"circuit_id": "c1", "spec": "Y = A"})
+            legacy_mcp.call_tool("rs_optimize_mace_loadout", {"armor_toughness": 8.0, "allow_crit": False})
+
+        for k in ("truth_table", "sat", "hazards", "hill_climb", "cross_version"):
+            self.assertIsNone(recorded_settle[k], f"Legacy handler {k} did not pass settle_ticks=None")
+        self.assertEqual(recorded_settle["mace"]["toughness"], 8.0)
+        self.assertFalse(recorded_settle["mace"]["critical"])
+
+        # 3. CLI argparse parity for mace, cannon, spawn-proof / world-optimize, cross-verify, timing
+        parser = build_parser()
+        a_mace = parser.parse_args(["mace", "--health", "40", "--armor", "16", "--toughness", "8", "--protection", "12", "--max-height", "48", "--no-crit", "--markdown", "--out-html", "m.html"])
+        self.assertEqual(a_mace.cmd, "mace")
+        self.assertEqual(a_mace.health, 40.0)
+        self.assertTrue(a_mace.no_crit)
+        self.assertTrue(a_mace.markdown)
+        self.assertEqual(a_mace.out_html, "m.html")
+
+        a_can = parser.parse_args([
+            "cannon", "tnt_cannon", "--aim", "20", "2", "1", "--fire-port", "GO", "--total-ticks", "120",
+            "--seed", "99", "--min-charge-tnt", "2", "--max-charge-tnt", "5", "--restarts", "4",
+            "--exhaustive", "--reach-tolerance", "2.5", "--max-shots-logged", "32",
+            "--out-json", "c.json", "--out-litematic", "c.litematic", "--out-mcfunction", "c.mcfunction", "--out-html", "c.html",
+        ])
+        self.assertEqual(a_can.fire_port, "GO")
+        self.assertEqual(a_can.min_charge_tnt, 2)
+        self.assertEqual(a_can.max_charge_tnt, 5)
+        self.assertTrue(a_can.exhaustive)
+        self.assertEqual(a_can.reach_tolerance, 2.5)
+        self.assertEqual(a_can.out_html, "c.html")
+
+        a_wo = parser.parse_args(["world-optimize", "dark_room", "--objective", "crop_layout", "--allow-replace-blocks", "--biome", "swamp", "--moon-phase", "0", "--witch-hut"])
+        self.assertEqual(a_wo.cmd, "world-optimize")
+        self.assertEqual(a_wo.objective, "crop_layout")
+        self.assertIsNone(a_wo.steps)
+        self.assertTrue(a_wo.allow_replace_blocks)
+        self.assertEqual(a_wo.biome, "swamp")
+        self.assertTrue(a_wo.witch_hut)
+
+        a_cv = parser.parse_args(["cross-verify", "xor_gate", "--spec", "Y = A ^ B", "--versions", "java_1_21_4,bedrock_1_21", "--settle", "30", "--no-drc"])
+        self.assertEqual(a_cv.versions, "java_1_21_4,bedrock_1_21")
+        self.assertEqual(a_cv.settle, 30)
+        self.assertTrue(a_cv.no_drc)
+
+        a_ti = parser.parse_args(["timing", "xor_gate", "--sta-md", "--out-html", "t.html"])
+        self.assertTrue(a_ti.sta_md)
+        self.assertEqual(a_ti.out_html, "t.html")
+
+        # Subprocess CLI verification for timing --sta-md --out-html (offline) + mace --json --out-html
+        env_cli = dict(_os.environ)
+        env_cli["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_circ = td_p / "tiny.json"
+            p_circ.write_text(
+                json.dumps({
+                    "name": "tiny_sta",
+                    "blocks": [
+                        {"pos": [0, 0, 0], "type": "lever", "attached": "down"},
+                        {"pos": [1, 0, 0], "type": "repeater", "facing": "east", "delay": 2},
+                        {"pos": [2, 0, 0], "type": "lamp"},
+                    ],
+                    "inputs": [{"name": "A", "pos": [0, 0, 0]}],
+                    "outputs": [{"name": "Y", "pos": [2, 0, 0]}],
+                }),
+                encoding="utf-8",
+            )
+            p_sta_html = td_p / "sta.html"
+            r_sta = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "timing", str(p_circ), "--sta-md", "--out-html", str(p_sta_html)],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            self.assertIn("### Static Timing Analysis", r_sta.stdout)
+            self.assertTrue(p_sta_html.exists())
+            self.assertIn('id="card-sta"', p_sta_html.read_text(encoding="utf-8"))
+
+            p_mace_html = td_p / "mace.html"
+            r_mace = _subproc.run(
+                [_sys.executable, "-m", "rsforge.cli", "mace", "--health", "20", "--max-height", "32", "--json", "--out-html", str(p_mace_html)],
+                capture_output=True, text=True, env=env_cli, check=True,
+            )
+            mace_j = json.loads(r_mace.stdout)
+            self.assertIn("best_choice", mace_j)
+            self.assertIn("damage_curve", mace_j)
+            self.assertTrue(p_mace_html.exists())
+            self.assertIn('id="sec-mace"', p_mace_html.read_text(encoding="utf-8"))
+
+        # 4. Strict stdlib-only & zero-emoji hygiene across python/rsforge/*.py
+        pkg_dir = Path(__file__).resolve().parents[1] / "rsforge"
+        stdlib_names = set(_sys.stdlib_module_names) | {"rsforge"}
+        for py_f in sorted(pkg_dir.glob("*.py")):
+            src = py_f.read_text(encoding="utf-8")
+            for ch in src:
+                cp = ord(ch)
+                self.assertFalse(
+                    (0x1F300 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF),
+                    f"Emoji U+{cp:04X} found in {py_f.name}",
+                )
+            if py_f.name == "mujoco_bridge.py":
+                continue
+            tree = _ast.parse(src, filename=str(py_f))
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        self.assertIn(top, stdlib_names, f"Non-stdlib import '{top}' in {py_f.name}")
+                elif isinstance(node, _ast.ImportFrom):
+                    if node.level == 0 and node.module:
+                        top = node.module.split(".", 1)[0]
+                        self.assertIn(top, stdlib_names, f"Non-stdlib from-import '{top}' in {py_f.name}")
+
+    def test_50_wave20_rpcs_templates_and_zero_floating_diodes(self) -> None:
+        from rsforge.client import TimelineSession
+        from rsforge.mcp_server import RedstoneMcpServer
+
+        # 1. Exact JSON-RPC wire payload verification for all 5 Wave 20 RPCs + axe/shield options
+        recorded: List[Tuple[str, Dict[str, Any]]] = []
+
+        class _SpyEngine20:
+            def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                recorded.append((method, dict(params or {})))
+                return {"ok": True, "method": method}
+
+            def timeline_open(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+                return {"timeline_id": 20}
+
+            def timeline_close(self, tid: int) -> Dict[str, Any]:
+                return {"closed": tid}
+
+            def close(self) -> None:
+                pass
+
+            timeline_feed_mob = RedstoneEngine.timeline_feed_mob
+            timeline_bucket_mob = RedstoneEngine.timeline_bucket_mob
+            timeline_launch_trident = RedstoneEngine.timeline_launch_trident
+            timeline_shoot_crossbow = RedstoneEngine.timeline_shoot_crossbow
+            timeline_set_environment = RedstoneEngine.timeline_set_environment
+            timeline_damage_mob = RedstoneEngine.timeline_damage_mob
+            timeline_equip_mob = RedstoneEngine.timeline_equip_mob
+
+        spy = _SpyEngine20()
+        with TimelineSession(spy, {"name": "spy20", "blocks": []}) as tl_spy:  # type: ignore[arg-type]
+            tl_spy.feed_mob(entity_id=3, item="amethyst_shard")
+            tl_spy.bucket_mob(action="release", pos=(2.5, 1.0, 2.5), mob_type="axolotl", variant="blue")
+            tl_spy.launch_trident(pos=(0.5, 1.5, 0.5), vel=(1.0, 0.1, 0.0), impaling=5, loyalty=3, channeling=True, owner_pos=(0.5, 1.5, 0.5))
+            tl_spy.shoot_crossbow(pos=(0.5, 1.5, 0.5), vel=(2.0, 0.0, 0.0), piercing=4, spectral=True, arrow_effect="poison", on_fire=True)
+            tl_spy.set_environment(biome="swamp", moon_phase=0, weather="rain", time_of_day=18000, difficulty="hard", witch_hut=True, pillager_outpost=False, player_pos=(4.0, 1.0, 4.0), player_mending_damage=12)
+            tl_spy.equip_mob(entity_id=5, item="shield", shield_raised=True)
+            tl_spy.damage_mob(entity_id=5, amount=6.0, is_axe=True)
+
+        self.assertEqual(
+            [m for m, _ in recorded],
+            [
+                "timeline_feed_mob",
+                "timeline_bucket_mob",
+                "timeline_launch_trident",
+                "timeline_shoot_crossbow",
+                "timeline_set_environment",
+                "timeline_equip_mob",
+                "timeline_damage_mob",
+            ],
+        )
+        self.assertEqual(recorded[0][1]["item"], "amethyst_shard")
+        self.assertEqual(recorded[1][1]["variant"], 4)
+        self.assertEqual(recorded[2][1]["impaling"], 5)
+        self.assertEqual(recorded[2][1]["loyalty"], 3)
+        self.assertTrue(recorded[2][1]["channeling"])
+        self.assertEqual(recorded[3][1]["piercing"], 4)
+        self.assertTrue(recorded[3][1]["spectral"])
+        self.assertEqual(recorded[4][1]["biome"], "swamp")
+        self.assertEqual(recorded[4][1]["moon_phase"], 0)
+        self.assertTrue(recorded[4][1]["witch_hut"])
+        self.assertEqual(recorded[4][1]["player_mending_damage"], 12)
+        self.assertTrue(recorded[5][1]["shield_raised"])
+        self.assertTrue(recorded[6][1]["is_axe"])
+
+        # Code-Mode MCP rs.timeline.* exposes all 5 Wave 20 helpers
+        with RedstoneMcpServer(mode="code", engine=spy) as mcp20:  # type: ignore[arg-type]
+            for h_nm in ("feed_mob", "bucket_mob", "launch_trident", "shoot_crossbow", "set_environment"):
+                self.assertTrue(callable(getattr(mcp20._rs_api.timeline, h_nm, None)), f"rs.timeline missing {h_nm}")
+
+        # 2. Live Wave 20 Rust engine integration (#104-#106 templates + 5 RPCs + 0 floating diodes across all 106)
+        tpl_list = self.engine.list_templates()
+        tpl_names = [t["name"] for t in tpl_list]
+        if len(tpl_names) < 106:
+            self.skipTest(
+                f"Wave 20 Rust binary has {len(tpl_names)} templates (<106); wire-format & MCP checks passed, awaiting rsforge.exe rebuild."
+            )
+
+        for req_tpl, req_ports in (
+            ("jukebox_allay_parrot_duplicator", ("PLAY_DISC", "JUKEBOX_IDLE_TORCH", "RABBIT_RAID_DETECTED", "CORAL_DRIED")),
+            ("axolotl_guardian_trident_arena", ("DISPENSE_AXOLOTL", "FIRE_SPECTRAL", "TARGET_HIT")),
+            ("swamp_husk_snowgolem_biome_lab", ("HARVEST_COCOA", "COCOA_BARREL")),
+        ):
+            self.assertIn(req_tpl, tpl_names)
+            tc = self.engine.get_template(req_tpl)
+            self.assertGreater(len(tc.get("blocks") or []), 0)
+            p_names = {p["name"] for p in (tc.get("inputs") or []) + (tc.get("outputs") or [])}
+            for rp in req_ports:
+                self.assertIn(rp, p_names, f"{req_tpl} missing port {rp}")
+
+        # Zero floating diodes (repeater/comparator/dust) across all 106 templates
+        for tname in tpl_names:
+            tc = self.engine.get_template(tname)
+            drc_r = self.engine.drc(tc)
+            floating = [
+                iss for iss in (drc_r.get("issues") or [])
+                if "floating" in str(iss.get("code", "")).lower() or "floating" in str(iss.get("message", "")).lower()
+            ]
+            self.assertEqual(floating, [], f"Template {tname} has floating diode/dust DRC issue: {floating}")
+
+        # Live Wave 20 RPC round-trip
+        live20 = (
+            CircuitBuilder("w20_live_rpcs")
+            .floor(0, 0, 8, 6, y=0)
+            .parrot((1.5, 1.0, 1.5))
+            .axolotl((2.5, 1.0, 1.5), axolotl_variant=4)
+            .husk((5.5, 1.0, 1.5))
+            .to_dict()
+        )
+        with self.engine.open_timeline(live20) as tl20:
+            ents = tl20.state().get("entities") or []
+            parrots = [e for e in ents if e.get("mob") == "parrot" and "id" in e]
+            axolotls = [e for e in ents if e.get("mob") == "axolotl" and "id" in e]
+            if parrots:
+                self.assertTrue(tl20.feed_mob(int(parrots[0]["id"]), "wheat_seeds").get("ok"))
+            if axolotls:
+                scoop = tl20.bucket_mob(action="scoop", entity_id=int(axolotls[0]["id"]))
+                self.assertTrue(scoop.get("ok"))
+                rel = tl20.bucket_mob(action="release", pos=(2.5, 1.0, 2.5), mob_type="axolotl", variant=4)
+                self.assertTrue(rel.get("ok"))
+            self.assertTrue(tl20.launch_trident(pos=(0.5, 1.5, 1.5), vel=(1.0, 0.0, 0.0), impaling=5, loyalty=3, owner_pos=(0.5, 1.5, 1.5)).get("ok"))
+            self.assertTrue(tl20.shoot_crossbow(pos=(0.5, 1.5, 2.5), vel=(1.5, 0.0, 0.0), piercing=4, spectral=True).get("ok"))
+            env_r = tl20.set_environment(biome="swamp", moon_phase=0, witch_hut=True)
+            self.assertTrue(env_r.get("ok"))
+            self.assertEqual(env_r.get("biome"), "swamp")
+            self.assertEqual(env_r.get("moon_phase"), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

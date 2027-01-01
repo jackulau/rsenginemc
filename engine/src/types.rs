@@ -991,6 +991,11 @@ pub fn classify_mc_block_flags(id: &str, props: &BTreeMap<String, String>) -> u8
         return MC_FLAG_TRANSPARENT | MC_FLAG_WATER_BREAK;
     }
 
+    // 6a. Cocoa pods (attached to jungle logs): transparent, collidable, water-breakable & piston-destroyed!
+    if clean == "cocoa" {
+        return MC_FLAG_TRANSPARENT | MC_FLAG_COLLIDABLE | MC_FLAG_WATER_BREAK;
+    }
+
     // 6b. Custom trapdoors (spruce_trapdoor, birch_trapdoor, etc.): transparent; collidable only when closed
     if clean.ends_with("_trapdoor") {
         let is_open = props.get("open").map(|s| s == "true").unwrap_or(false);
@@ -2370,6 +2375,10 @@ impl Block {
                 }
                 "dragon_egg" => Some(("dragon_egg", 1)),
                 "scaffolding" => Some(("scaffolding", 1)),
+                "cocoa" => {
+                    let age = props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                    Some(("cocoa_beans", if age >= 2 { 3 } else { 1 }))
+                }
                 _ => None,
             },
             _ => None,
@@ -2508,6 +2517,12 @@ impl Block {
                     } else {
                         Dir::Down
                     })
+                } else if id == "cocoa" {
+                    // Vanilla Mojang CocoaBlock: `facing` points TOWARD the attached jungle log!
+                    props
+                        .get("facing")
+                        .and_then(|s| Dir::from_str(s))
+                        .or(Some(Dir::North))
                 } else if id == "redstone_wall_torch"
                     || id == "wall_torch"
                     || id == "soul_wall_torch"
@@ -3529,6 +3544,10 @@ pub enum MobKind {
     Goat,
     Ocelot,
     Pufferfish,
+    Parrot,
+    Husk,
+    Axolotl,
+    Rabbit,
 }
 
 impl MobKind {
@@ -3595,6 +3614,10 @@ impl MobKind {
             MobKind::Goat => "goat",
             MobKind::Ocelot => "ocelot",
             MobKind::Pufferfish => "pufferfish",
+            MobKind::Parrot => "parrot",
+            MobKind::Husk => "husk",
+            MobKind::Axolotl => "axolotl",
+            MobKind::Rabbit => "rabbit",
         }
     }
 
@@ -3606,7 +3629,8 @@ impl MobKind {
             "sheep" => Some(MobKind::Sheep),
             "chicken" => Some(MobKind::Chicken),
             "iron_golem" | "golem" => Some(MobKind::IronGolem),
-            "zombie" | "husk" => Some(MobKind::Zombie),
+            "zombie" => Some(MobKind::Zombie),
+            "husk" => Some(MobKind::Husk),
             "drowned" => Some(MobKind::Drowned),
             "skeleton" => Some(MobKind::Skeleton),
             "stray" => Some(MobKind::Stray),
@@ -3664,21 +3688,26 @@ impl MobKind {
             "glow_squid" => Some(MobKind::GlowSquid),
             "goat" => Some(MobKind::Goat),
             "pufferfish" => Some(MobKind::Pufferfish),
+            "parrot" => Some(MobKind::Parrot),
+            "axolotl" => Some(MobKind::Axolotl),
+            "rabbit" | "killer_bunny" => Some(MobKind::Rabbit),
             _ => None,
         }
     }
 
     pub const fn max_health(self) -> f32 {
         match self {
-            MobKind::Pufferfish => 3.0,
+            MobKind::Pufferfish | MobKind::Rabbit => 3.0,
             MobKind::Chicken | MobKind::SnowGolem => 4.0,
+            MobKind::Parrot => 6.0,
             MobKind::Sheep | MobKind::Endermite | MobKind::Silverfish | MobKind::Wolf => 8.0,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Pig | MobKind::Cat | MobKind::Ocelot | MobKind::Goat | MobKind::Bee | MobKind::Frog | MobKind::Fox | MobKind::Ghast | MobKind::Dolphin | MobKind::Squid | MobKind::GlowSquid => 10.0,
             MobKind::CopperGolem | MobKind::Armadillo | MobKind::CaveSpider => 12.0,
             MobKind::Piglin | MobKind::Spider | MobKind::Slime | MobKind::MagmaCube | MobKind::Bogged => 16.0,
             MobKind::Creaking => 1.0,
-            MobKind::Vex | MobKind::Sniffer => 14.0,
+            MobKind::Vex | MobKind::Sniffer | MobKind::Axolotl => 14.0,
             MobKind::Zombie
+            | MobKind::Husk
             | MobKind::ZombieVillager
             | MobKind::Drowned
             | MobKind::Skeleton
@@ -3706,9 +3735,10 @@ impl MobKind {
     pub const fn half_width(self) -> f64 {
         match self {
             MobKind::Pufferfish => 0.175,
-            MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex => 0.2,
-            MobKind::CopperGolem | MobKind::Frog => 0.25,
+            MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex | MobKind::Rabbit => 0.2,
+            MobKind::CopperGolem | MobKind::Frog | MobKind::Parrot => 0.25,
             MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo | MobKind::CaveSpider => 0.35,
+            MobKind::Axolotl => 0.375,
             MobKind::Squid | MobKind::GlowSquid => 0.4,
             MobKind::Guardian => 0.425,
             MobKind::ElderGuardian => 0.99875,
@@ -3732,14 +3762,15 @@ impl MobKind {
             MobKind::Endermite | MobKind::Silverfish => 0.3,
             MobKind::Pufferfish => 0.35,
             MobKind::Turtle => 0.4,
-            MobKind::Frog | MobKind::Phantom | MobKind::CaveSpider => 0.5,
+            MobKind::Axolotl => 0.42,
+            MobKind::Frog | MobKind::Phantom | MobKind::CaveSpider | MobKind::Rabbit => 0.5,
             MobKind::Allay | MobKind::Bee | MobKind::Dolphin => 0.6,
             MobKind::Armadillo => 0.65,
             MobKind::Chicken | MobKind::Cat | MobKind::Ocelot | MobKind::Fox => 0.7,
             MobKind::Vex | MobKind::Squid | MobKind::GlowSquid => 0.8,
             MobKind::Guardian | MobKind::Wolf => 0.85,
             MobKind::ElderGuardian => 1.9975,
-            MobKind::Pig | MobKind::Spider => 0.9,
+            MobKind::Pig | MobKind::Spider | MobKind::Parrot => 0.9,
             MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep | MobKind::Goat => 1.3,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Hoglin | MobKind::Zoglin => 1.4,
@@ -3749,6 +3780,7 @@ impl MobKind {
             MobKind::Blaze => 1.8,
             MobKind::SnowGolem => 1.9,
             MobKind::Zombie
+            | MobKind::Husk
             | MobKind::ZombieVillager
             | MobKind::Drowned
             | MobKind::Villager
@@ -3802,6 +3834,7 @@ impl MobKind {
         matches!(
             self,
             MobKind::Zombie
+                | MobKind::Husk
                 | MobKind::ZombieVillager
                 | MobKind::Drowned
                 | MobKind::Skeleton
@@ -3857,6 +3890,7 @@ impl MobKind {
                 | MobKind::Vex
                 | MobKind::Ghast
                 | MobKind::Phantom
+                | MobKind::Parrot
         )
     }
 
@@ -3884,13 +3918,30 @@ impl MobKind {
                 | MobKind::ElderGuardian
                 | MobKind::Turtle
                 | MobKind::Pufferfish
+                | MobKind::Axolotl
         )
+    }
+
+    /// Wave 20: Alias for `is_aquatic()` used by Java/Bedrock Impaling & Axolotl checks.
+    #[inline]
+    pub const fn is_aquatic_mob(self) -> bool {
+        self.is_aquatic()
+    }
+
+    /// Wave 20: Vanilla natural mob armor points (Zombie/Husk/Drowned/ZombieVillager = 2.0; Killer Bunny adds 8.0 via meta).
+    #[inline]
+    pub const fn natural_armor(self) -> f32 {
+        match self {
+            MobKind::Zombie | MobKind::Husk | MobKind::Drowned | MobKind::ZombieVillager => 2.0,
+            _ => 0.0,
+        }
     }
 
     pub const fn is_undead_mob(self) -> bool {
         matches!(
             self,
             MobKind::Zombie
+                | MobKind::Husk
                 | MobKind::ZombieVillager
                 | MobKind::Drowned
                 | MobKind::Skeleton
@@ -4026,7 +4077,7 @@ impl MobKind {
                 ("leather", 1),
             ],
             MobKind::Zoglin => vec![("rotten_flesh", 2)],
-            MobKind::Zombie | MobKind::ZombieVillager => vec![("rotten_flesh", 1)],
+            MobKind::Zombie | MobKind::Husk | MobKind::ZombieVillager => vec![("rotten_flesh", 1)],
             MobKind::Drowned => vec![("rotten_flesh", 1), ("copper_ingot", 1)],
             MobKind::Skeleton => vec![("bone", 1), ("arrow", 1)],
             MobKind::Stray => vec![("bone", 1), ("tipped_arrow", 1)],
@@ -4070,6 +4121,11 @@ impl MobKind {
             MobKind::Ghast => vec![("ghast_tear", 1), ("gunpowder", 2)],
             MobKind::Phantom => vec![("phantom_membrane", 1)],
             MobKind::Pufferfish => vec![("pufferfish", 1)],
+            MobKind::Parrot => vec![("feather", 2)],
+            MobKind::Rabbit => vec![
+                ("rabbit_hide", 1),
+                (if cooked { "cooked_rabbit" } else { "rabbit" }, 1),
+            ],
             MobKind::Villager
             | MobKind::Allay
             | MobKind::Bee
@@ -4084,7 +4140,8 @@ impl MobKind {
             | MobKind::Armadillo
             | MobKind::Sniffer
             | MobKind::Goat
-            | MobKind::Ocelot => vec![],
+            | MobKind::Ocelot
+            | MobKind::Axolotl => vec![],
         }
     }
 
@@ -4115,7 +4172,10 @@ impl MobKind {
             | MobKind::GlowSquid
             | MobKind::Goat
             | MobKind::Ocelot
-            | MobKind::Pufferfish => 2,
+            | MobKind::Pufferfish
+            | MobKind::Parrot
+            | MobKind::Axolotl
+            | MobKind::Rabbit => 2,
             MobKind::Endermite | MobKind::Vex => 3,
             MobKind::Blaze | MobKind::Guardian | MobKind::ElderGuardian | MobKind::Breeze | MobKind::Evoker => 10,
             MobKind::Ravager | MobKind::PiglinBrute => 20,
@@ -4467,6 +4527,36 @@ pub struct EntityMeta {
     pub puffer_state: u8,
     pub puffer_inflate_ticks: u16,
     pub puffer_deflate_ticks: u16,
+    /// Wave 20 Gap #1: Allay dancing near playing Jukebox (<=3 blks) & 6000-GT Amethyst Shard duplication cooldown.
+    pub allay_dancing: bool,
+    pub allay_duplication_cooldown: u16,
+    /// Wave 20 Gap #2: Parrot jukebox dancing, seed taming, 20-block hostile mimicry & Bedrock Fatal Poison (`20000 GT`).
+    pub parrot_dancing: bool,
+    pub parrot_tamed: bool,
+    pub parrot_mimic_kind: Option<MobKind>,
+    pub fatal_poison_ticks: u16,
+    /// Wave 20 Gap #3: Husk difficulty-scaled Hunger melee effect (`140`/`280`/`420 GT`).
+    pub hunger_ticks: u16,
+    /// Wave 20 Gap #4: Axolotl variant (`0..=4`), 6000-GT dry-out counter, 200-GT Play Dead & Mining Fatigue timer.
+    pub axolotl_variant: u8,
+    pub axolotl_dry_ticks: u16,
+    pub play_dead_ticks: u16,
+    pub mining_fatigue_ticks: u16,
+    /// Wave 20 Gap #5: Rabbit fur variant (`0..=5`, `99` = Killer Bunny) & 40-GT carrot-raid cooldown.
+    pub rabbit_variant: u8,
+    pub rabbit_more_carrot_ticks: u16,
+    /// Wave 20 Gap #8: Crossbow Piercing (`0..=4`), Java-only Spectral Arrow, pierced IDs, Shield raise/disable (`100 GT`).
+    pub arrow_piercing: u8,
+    pub arrow_is_spectral: bool,
+    pub arrow_pierced_ids: Vec<u32>,
+    pub shield_raised_ticks: u8,
+    pub shield_disabled_ticks: u16,
+    /// Wave 20 Gap #9: Trident `Impaling I-V` & `Loyalty I-III` return flight state.
+    pub trident_impaling: u8,
+    pub trident_loyalty: u8,
+    pub trident_owner_pos: Option<[f64; 3]>,
+    pub trident_returning: bool,
+    pub trident_returned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

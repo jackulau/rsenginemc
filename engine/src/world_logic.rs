@@ -75,6 +75,70 @@ impl Dimension {
     }
 }
 
+/// Wave 20 Gap #6: Minecraft biome selector driving Swamp Slime Moon-Phase spawning,
+/// MushroomFields/DeepDark zero-hostile rules, Desert Husk & SnowyPlains Stray overrides,
+/// and Snow Golem temperature trails / hot-biome melting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Biome {
+    #[default]
+    Plains,
+    Swamp,
+    Desert,
+    SnowyPlains,
+    MushroomFields,
+    DeepDark,
+    Jungle,
+    Badlands,
+    Savanna,
+}
+
+impl Biome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Biome::Plains => "plains",
+            Biome::Swamp => "swamp",
+            Biome::Desert => "desert",
+            Biome::SnowyPlains => "snowy_plains",
+            Biome::MushroomFields => "mushroom_fields",
+            Biome::DeepDark => "deep_dark",
+            Biome::Jungle => "jungle",
+            Biome::Badlands => "badlands",
+            Biome::Savanna => "savanna",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        let low = s.to_ascii_lowercase();
+        let clean = low.strip_prefix("minecraft:").unwrap_or(&low);
+        match clean {
+            "plains" => Some(Biome::Plains),
+            "swamp" | "swampland" | "mangrove_swamp" => Some(Biome::Swamp),
+            "desert" => Some(Biome::Desert),
+            "snowy_plains" | "snowy_tundra" | "ice_spikes" | "snowy_taiga" => Some(Biome::SnowyPlains),
+            "mushroom_fields" | "mushroom_island" => Some(Biome::MushroomFields),
+            "deep_dark" => Some(Biome::DeepDark),
+            "jungle" | "bamboo_jungle" | "sparse_jungle" => Some(Biome::Jungle),
+            "badlands" | "mesa" => Some(Biome::Badlands),
+            "savanna" => Some(Biome::Savanna),
+            _ => None,
+        }
+    }
+
+    /// Exact Mojang base biome temperature (`SnowGolem` leaves snow at `<= 0.8`, takes heat damage at `> 1.0`).
+    #[inline]
+    pub const fn temperature(self) -> f32 {
+        match self {
+            Biome::SnowyPlains => 0.0,
+            Biome::Plains | Biome::Swamp | Biome::MushroomFields | Biome::DeepDark => 0.8,
+            Biome::Jungle => 0.95,
+            Biome::Desert | Biome::Badlands | Biome::Savanna => 2.0,
+        }
+    }
+}
+
+/// Exact Mojang `MOON_BRIGHTNESS_PER_PHASE`: phase `0` = Full Moon (`1.0`), phase `4` = New Moon (`0.0`).
+pub const MOON_BRIGHTNESS_PER_PHASE: [f64; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
+
 /// Environmental context for lighting, mob spawning, crops, and world-logic analysis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldEnvironment {
@@ -110,6 +174,14 @@ pub struct WorldEnvironment {
     pub difficulty: std::borrow::Cow<'static, str>,
     /// Wave 17: True when the simulated player wears at least 1 piece of golden armor (keeps adult Piglins neutral).
     pub player_gold_armor: bool,
+    /// Wave 20 Gap #6: Active biome (Plains default; Swamp/Desert/SnowyPlains/MushroomFields/DeepDark/Jungle/Badlands/Savanna).
+    pub biome: Biome,
+    /// Wave 20 Gap #6: Lunar phase `0..=7` (`0` = Full Moon `1.0`, `4` = New Moon `0.0` disabling Swamp Slimes!).
+    pub moon_phase: u8,
+    /// Wave 20 Gap #6: Swamp Witch Hut bounding box (restricts Overworld hostile spawns strictly to Witches).
+    pub witch_hut: bool,
+    /// Wave 20 Gap #6: Pillager Outpost bounding box (restricts Overworld hostile spawns strictly to Pillagers).
+    pub pillager_outpost: bool,
 }
 
 impl WorldEnvironment {
@@ -124,6 +196,10 @@ impl WorldEnvironment {
     #[inline]
     pub fn is_peaceful(&self) -> bool {
         self.difficulty.eq_ignore_ascii_case("peaceful")
+    }
+    #[inline]
+    pub const fn moon_brightness(&self) -> f64 {
+        MOON_BRIGHTNESS_PER_PHASE[(self.moon_phase & 7) as usize]
     }
 }
 
@@ -145,6 +221,10 @@ impl Default for WorldEnvironment {
             snowy: false,
             difficulty: std::borrow::Cow::Borrowed("normal"),
             player_gold_armor: false,
+            biome: Biome::Plains,
+            moon_phase: 0,
+            witch_hut: false,
+            pillager_outpost: false,
         }
     }
 }
@@ -824,103 +904,131 @@ const fn occ_piston_head(facing: Dir) -> u32 {
     0xF << occ_shift_for_dir(facing)
 }
 
-/// Exact Minecraft Java 1.14–1.21.4 directional face light-occlusion mask for blocks with
-/// `useShapeForLightOcclusion() == true` (slabs, stairs, farmland, dirt_path, snow layers 1..7,
-/// daylight_detector, extended piston, piston_head, enchanting_table, lectern, stonecutter,
-/// end_portal_frame).
-///
-/// Returns `0` for all blocks with `useShapeForLightOcclusion() == false` (including full opaque
-/// cubes, which block incoming light via `block_light_opacity >= 15` while allowing full-block
-/// emitters like Glowstone/Lamp/Lava to radiate outward).
-pub fn block_light_occlusion_mask(block: &Block) -> u32 {
-    match block {
-        Block::TopSlab => OCC_TOP_SLAB,
-        Block::DaylightDetector { .. } => OCC_BOTTOM_ONLY,
-        Block::Container {
-            kind: ContainerKind::Lectern,
-            ..
-        } => OCC_BOTTOM_ONLY,
-        Block::Piston {
-            facing,
-            extended: true,
-            ..
-        } => occ_extended_piston(*facing),
-        Block::PistonHead { facing, .. } => occ_piston_head(*facing),
-        Block::Custom { id, props, .. } => {
-            let clean = clean_id(id);
-            if clean.ends_with("_slab") {
-                return match props.get("type").map(String::as_str) {
-                    Some("double") => 0,
-                    Some("top") => OCC_TOP_SLAB,
-                    _ => OCC_BOTTOM_SLAB,
-                };
-            }
-            if clean.ends_with("_stairs") {
-                let facing = props
-                    .get("facing")
-                    .and_then(|s| Dir::from_str(s))
-                    .filter(|d| d.is_horizontal())
-                    .unwrap_or(Dir::North);
-                let is_top = props.get("half").map(String::as_str) == Some("top");
-                let back = stair_side_quads(facing);
-                let left = stair_side_quads(facing.rotate_ccw());
-                let right = stair_side_quads(facing.rotate_cw());
-                let step = match props.get("shape").map(String::as_str) {
-                    Some("inner_left") => back | left,
-                    Some("inner_right") => back | right,
-                    Some("outer_left") => back & left,
-                    Some("outer_right") => back & right,
-                    _ => back,
-                };
-                return if is_top {
+/// Wave 20 Perf P0.1: Compact 1-byte directional occlusion ID (`0..=55`) + 256-byte L1 `OCC_LUT`.
+const OCC_ID_NONE: u8 = 0;
+const OCC_ID_BOTTOM_SLAB: u8 = 1;
+const OCC_ID_TOP_SLAB: u8 = 2;
+const OCC_ID_BOTTOM_ONLY: u8 = 3;
+
+#[inline]
+const fn occ_dir_idx(d: Dir) -> u8 {
+    match d {
+        Dir::North => 0,
+        Dir::South => 1,
+        Dir::East => 2,
+        Dir::West => 3,
+        Dir::Up => 4,
+        Dir::Down => 5,
+    }
+}
+
+const fn build_occ_lut() -> [u32; 64] {
+    let mut lut = [0u32; 64];
+    lut[OCC_ID_NONE as usize] = 0;
+    lut[OCC_ID_BOTTOM_SLAB as usize] = OCC_BOTTOM_SLAB;
+    lut[OCC_ID_TOP_SLAB as usize] = OCC_TOP_SLAB;
+    lut[OCC_ID_BOTTOM_ONLY as usize] = OCC_BOTTOM_ONLY;
+    let dirs = [Dir::North, Dir::South, Dir::East, Dir::West, Dir::Up, Dir::Down];
+    let mut di = 0usize;
+    while di < 6 {
+        lut[4 + di] = occ_extended_piston(dirs[di]);
+        lut[10 + di] = occ_piston_head(dirs[di]);
+        di += 1;
+    }
+    let hdirs = [Dir::North, Dir::South, Dir::East, Dir::West];
+    let mut top = 0usize;
+    while top < 2 {
+        let mut fi = 0usize;
+        while fi < 4 {
+            let f = hdirs[fi];
+            let back = stair_side_quads(f);
+            let left = stair_side_quads(f.rotate_ccw());
+            let right = stair_side_quads(f.rotate_cw());
+            let shapes = [back, back | left, back | right, back & left, back & right];
+            let mut si = 0usize;
+            while si < 5 {
+                let step = shapes[si];
+                lut[16 + top * 20 + fi * 5 + si] = if top != 0 {
                     occ_from_octants(step, 0xF)
                 } else {
                     occ_from_octants(0xF, step)
                 };
+                si += 1;
             }
-            if matches!(
-                clean,
-                "farmland" | "dirt_path" | "enchanting_table" | "end_portal_frame" | "stonecutter"
-            ) {
-                // Height >= 8/16 and < 16/16: full bottom face, empty top face, side faces cover [0, >=8/16]
-                // so side union with any top-half slab/stair covers the full 1x1 face.
-                return OCC_BOTTOM_SLAB;
-            }
-            if matches!(clean, "daylight_detector" | "lectern") {
-                // Height < 8/16: full bottom face only.
-                return OCC_BOTTOM_ONLY;
-            }
-            if clean == "snow" {
-                let layers = props
-                    .get("layers")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(1);
-                return if layers >= 8 {
-                    0
-                } else if layers >= 4 {
-                    OCC_BOTTOM_SLAB
-                } else {
-                    OCC_BOTTOM_ONLY
+            fi += 1;
+        }
+        top += 1;
+    }
+    lut
+}
+
+const OCC_LUT: [u32; 64] = build_occ_lut();
+
+/// Exact 1-byte directional occlusion ID (`0..=55`) bijective with `block_light_occlusion_mask`.
+#[inline]
+fn block_light_occlusion_id(block: &Block) -> u8 {
+    match block {
+        Block::TopSlab => OCC_ID_TOP_SLAB,
+        Block::DaylightDetector { .. } => OCC_ID_BOTTOM_ONLY,
+        Block::Container { kind: ContainerKind::Lectern, .. } => OCC_ID_BOTTOM_ONLY,
+        Block::Piston { facing, extended: true, .. } => 4 + occ_dir_idx(*facing),
+        Block::PistonHead { facing, .. } => 10 + occ_dir_idx(*facing),
+        Block::Custom { id, props, .. } => {
+            let clean = clean_id(id);
+            if clean.ends_with("_slab") {
+                return match props.get("type").map(String::as_str) {
+                    Some("double") => OCC_ID_NONE,
+                    Some("top") => OCC_ID_TOP_SLAB,
+                    _ => OCC_ID_BOTTOM_SLAB,
                 };
             }
+            if clean.ends_with("_stairs") {
+                let fi = match props.get("facing").and_then(|s| Dir::from_str(s)) {
+                    Some(Dir::North) => 0u8,
+                    Some(Dir::South) => 1,
+                    Some(Dir::East) => 2,
+                    Some(Dir::West) => 3,
+                    _ => 0,
+                };
+                let top = if props.get("half").map(String::as_str) == Some("top") { 20u8 } else { 0 };
+                let si = match props.get("shape").map(String::as_str) {
+                    Some("inner_left") => 1u8,
+                    Some("inner_right") => 2,
+                    Some("outer_left") => 3,
+                    Some("outer_right") => 4,
+                    _ => 0,
+                };
+                return 16 + top + fi * 5 + si;
+            }
+            if matches!(clean, "farmland" | "dirt_path" | "enchanting_table" | "end_portal_frame" | "stonecutter") {
+                return OCC_ID_BOTTOM_SLAB;
+            }
+            if matches!(clean, "daylight_detector" | "lectern") {
+                return OCC_ID_BOTTOM_ONLY;
+            }
+            if clean == "snow" {
+                let layers = props.get("layers").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                return if layers >= 8 { OCC_ID_NONE } else if layers >= 4 { OCC_ID_BOTTOM_SLAB } else { OCC_ID_BOTTOM_ONLY };
+            }
             if matches!(clean, "piston" | "sticky_piston") && prop_is_true(props, "extended", false) {
-                let facing = props
-                    .get("facing")
-                    .and_then(|s| Dir::from_str(s))
-                    .unwrap_or(Dir::North);
-                return occ_extended_piston(facing);
+                let facing = props.get("facing").and_then(|s| Dir::from_str(s)).unwrap_or(Dir::North);
+                return 4 + occ_dir_idx(facing);
             }
             if clean == "piston_head" {
-                let facing = props
-                    .get("facing")
-                    .and_then(|s| Dir::from_str(s))
-                    .unwrap_or(Dir::North);
-                return occ_piston_head(facing);
+                let facing = props.get("facing").and_then(|s| Dir::from_str(s)).unwrap_or(Dir::North);
+                return 10 + occ_dir_idx(facing);
             }
-            0
+            OCC_ID_NONE
         }
-        _ => 0,
+        _ => OCC_ID_NONE,
     }
+}
+
+/// Exact Minecraft Java 1.14–1.21.4 directional face light-occlusion mask for blocks with
+/// `useShapeForLightOcclusion() == true`.
+#[inline]
+pub fn block_light_occlusion_mask(block: &Block) -> u32 {
+    OCC_LUT[block_light_occlusion_id(block) as usize]
 }
 
 /// Returns `true` iff light traveling from `from_occ` into `to_occ` in direction `dir`
@@ -1239,88 +1347,124 @@ fn run_light_bfs_padded(
     run_light_bfs_padded_mask(light, opacity, buckets, stride_z, stride_y, active_mask, None);
 }
 
-/// Exact sentinel-padded vertical sky-light trace + sequential direct-relax pass + 3D BFS.
+/// Ensure `sky_15_layer` holds `15` on interior `(1..=sx, 1..=sz)` and `0` on the 1-voxel sentinel border.
+#[inline]
+fn ensure_sky_15_layer(layer: &mut Vec<u8>, dims: &mut (usize, usize), gx: usize, gz: usize) {
+    if *dims == (gx, gz) && layer.len() == gx * gz {
+        return;
+    }
+    let stride_y = gx * gz;
+    layer.clear();
+    layer.resize(stride_y, 0);
+    let sx = gx.saturating_sub(2);
+    let sz = gz.saturating_sub(2);
+    for lz in 1..=sz {
+        let row = lz * gx + 1;
+        layer[row..row + sx].fill(15u8);
+    }
+    *dims = (gx, gz);
+}
+
+/// Wave 20 Perf P0.2: Flat-2D 16-wide SSE2/simd128 vertical sky-light propagation for one layer.
+/// Sentinel border cells have `col_sky == 0 && opacity == 15`, so borders stay `0` and never trigger `any_dark`.
+/// Returns `true` iff any non-opaque voxel in this layer ended with `sky_light < 14`.
+#[inline]
+fn vertical_sky_step_flat(col_sky: &mut [u8], op_layer: &[u8], sky_layer: &mut [u8]) -> bool {
+    let n = col_sky.len();
+    let mut off = 0usize;
+    let mut any_dark = false;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let v0 = _mm_setzero_si128();
+        let v1 = _mm_set1_epi8(1);
+        let v14 = _mm_set1_epi8(14);
+        let v15 = _mm_set1_epi8(15);
+        let mut v_any_dark = _mm_setzero_si128();
+        let cs_ptr = col_sky.as_mut_ptr();
+        let op_ptr = op_layer.as_ptr();
+        let sk_ptr = sky_layer.as_mut_ptr();
+        while off + 16 <= n {
+            let vs = _mm_loadu_si128(cs_ptr.add(off) as *const __m128i);
+            let vop = _mm_loadu_si128(op_ptr.add(off) as *const __m128i);
+            let keep15 = _mm_and_si128(_mm_cmpeq_epi8(vop, v0), _mm_cmpeq_epi8(vs, v15));
+            let atten = _mm_andnot_si128(keep15, _mm_max_epu8(vop, v1));
+            let vns = _mm_subs_epu8(vs, atten);
+            _mm_storeu_si128(cs_ptr.add(off) as *mut __m128i, vns);
+            _mm_storeu_si128(sk_ptr.add(off) as *mut __m128i, vns);
+            let dark = _mm_and_si128(_mm_cmplt_epi8(vns, v14), _mm_cmplt_epi8(vop, v15));
+            v_any_dark = _mm_or_si128(v_any_dark, dark);
+            off += 16;
+        }
+        if _mm_movemask_epi8(v_any_dark) != 0 {
+            any_dark = true;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let v0 = u8x16_splat(0);
+        let v1 = u8x16_splat(1);
+        let v14 = u8x16_splat(14);
+        let v15 = u8x16_splat(15);
+        let mut v_any_dark = u8x16_splat(0);
+        let cs_ptr = col_sky.as_mut_ptr();
+        let op_ptr = op_layer.as_ptr();
+        let sk_ptr = sky_layer.as_mut_ptr();
+        while off + 16 <= n {
+            let vs = unsafe { v128_load(cs_ptr.add(off) as *const v128) };
+            let vop = unsafe { v128_load(op_ptr.add(off) as *const v128) };
+            let keep15 = v128_and(u8x16_eq(vop, v0), u8x16_eq(vs, v15));
+            let atten = v128_andnot(u8x16_max(vop, v1), keep15);
+            let vns = u8x16_sub_sat(vs, atten);
+            unsafe {
+                v128_store(cs_ptr.add(off) as *mut v128, vns);
+                v128_store(sk_ptr.add(off) as *mut v128, vns);
+            }
+            let dark = v128_and(u8x16_lt(vns, v14), u8x16_lt(vop, v15));
+            v_any_dark = v128_or(v_any_dark, dark);
+            off += 16;
+        }
+        if u8x16_bitmask(v_any_dark) != 0 {
+            any_dark = true;
+        }
+    }
+
+    while off < n {
+        let s = col_sky[off];
+        let op = op_layer[off];
+        let ns = if op == 0 && s == 15 {
+            15
+        } else {
+            s.saturating_sub(op.max(1))
+        };
+        col_sky[off] = ns;
+        sky_layer[off] = ns;
+        if ns < 14 && op < 15 {
+            any_dark = true;
+        }
+        off += 1;
+    }
+    any_dark
+}
+
+/// Contiguous flat-3D SIMD direct-relax sky-light pass + non-directional BFS (shared by plain & bypassed directional grids).
 #[allow(clippy::too_many_arguments)]
-fn fill_sky_light_and_bfs_padded(
+fn relax_sky_light_nondirectional_and_bfs(
     sky_light: &mut [u8],
     opacity: &[u8],
     buckets: &mut [Vec<u32>; 16],
-    col_sky: &mut Vec<u8>,
-    _dark_cells: &mut Vec<u32>,
-    min_y: i32,
-    light_floor_y: Option<i32>,
+    highest_dark_ly: usize,
     sx: usize,
-    sy: usize,
     sz: usize,
 ) {
-    let gx = sx + 2;
-    let gz = sz + 2;
-    let stride_y_g = gx * gz;
-    let cols = sx * sz;
-    if col_sky.len() == cols {
-        col_sky.fill(15u8);
-    } else {
-        col_sky.clear();
-        col_sky.resize(cols, 15u8);
-    }
-
-    let mut highest_dark_ly: usize = 0;
-    for ly in (1..=sy).rev() {
-        let y = min_y + (ly - 1) as i32;
-        if let Some(fy) = light_floor_y {
-            if y < fy {
-                sky_light[stride_y_g..(ly + 1) * stride_y_g].fill(0);
-                if highest_dark_ly == 0 {
-                    highest_dark_ly = ly;
-                }
-                break;
-            }
-        }
-        let y_off = ly * stride_y_g;
-        let mut layer_dark = false;
-        for dz in 0..sz {
-            let row_off = y_off + (dz + 1) * gx + 1;
-            let col_off = dz * sx;
-            let op_row = &opacity[row_off..row_off + sx];
-            let sky_row = &mut sky_light[row_off..row_off + sx];
-            let cs_row = &mut col_sky[col_off..col_off + sx];
-            for dx in 0..sx {
-                let mut s = cs_row[dx];
-                let op = op_row[dx];
-                if s == 0 {
-                    sky_row[dx] = 0;
-                    layer_dark = true;
-                    continue;
-                }
-                if op == 0 && s == 15 {
-                    sky_row[dx] = 15;
-                } else if op >= 15 {
-                    cs_row[dx] = 0;
-                    sky_row[dx] = 0;
-                    layer_dark = true;
-                } else {
-                    // Only full sky light 15 falls without loss; below water or leaves every step costs at least 1.
-                    s = s.saturating_sub(op.max(1));
-                    cs_row[dx] = s;
-                    sky_row[dx] = s;
-                    if s < 14 {
-                        layer_dark = true;
-                    }
-                }
-            }
-        }
-        if layer_dark && highest_dark_ly == 0 {
-            highest_dark_ly = ly;
-        }
-    }
-
     if highest_dark_ly == 0 {
         return;
     }
-
-    // Wave 19 Perf P1.2: Contiguous flat-3D SIMD 16-voxel skip across ALL dark layers at once!
-    // Sentinel border cells have `opacity == 15`, so `vop < 15` is automatically FALSE on all borders,
-    // unlocking full 16-wide SSE2/simd128 throughput even on narrow `sx < 16` farms (like `creeper_trapdoor_farm`, sx=11)!
+    let gx = sx + 2;
+    let stride_y_g = gx * (sz + 2);
     let mut active_mask: u16 = 0;
     let mut idx = stride_y_g + gx + 1;
     let scan_end = highest_dark_ly * stride_y_g + sz * gx + sx + 1;
@@ -1494,13 +1638,65 @@ fn fill_sky_light_and_bfs_padded(
     }
 }
 
-/// `run_light_bfs_padded_mask` for grids with partial blocks: a step between two cells is also blocked
-/// when their touching faces together cover the whole square (`Shapes.faceShapeOccludes`).
+/// Exact sentinel-padded vertical sky-light trace (flat-2D SSE2/simd128) + direct-relax pass + 3D BFS.
 #[allow(clippy::too_many_arguments)]
-fn run_light_bfs_padded_directional(
+fn fill_sky_light_and_bfs_padded(
+    sky_light: &mut [u8],
+    opacity: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    col_sky: &mut Vec<u8>,
+    sky_15_layer: &mut Vec<u8>,
+    sky_15_dims: &mut (usize, usize),
+    min_y: i32,
+    light_floor_y: Option<i32>,
+    top_non_air_ly: usize,
+    sx: usize,
+    sy: usize,
+    sz: usize,
+) {
+    let gx = sx + 2;
+    let gz = sz + 2;
+    let stride_y_g = gx * gz;
+    ensure_sky_15_layer(sky_15_layer, sky_15_dims, gx, gz);
+    col_sky.clear();
+    col_sky.extend_from_slice(sky_15_layer);
+
+    let mut highest_dark_ly: usize = 0;
+    for ly in (1..=sy).rev() {
+        let y = min_y + (ly - 1) as i32;
+        if let Some(fy) = light_floor_y {
+            if y < fy {
+                sky_light[stride_y_g..(ly + 1) * stride_y_g].fill(0);
+                if highest_dark_ly == 0 {
+                    highest_dark_ly = ly;
+                }
+                break;
+            }
+        }
+        let y_off = ly * stride_y_g;
+        if ly > top_non_air_ly {
+            sky_light[y_off..y_off + stride_y_g].copy_from_slice(sky_15_layer);
+            continue;
+        }
+        let layer_dark = vertical_sky_step_flat(
+            col_sky,
+            &opacity[y_off..y_off + stride_y_g],
+            &mut sky_light[y_off..y_off + stride_y_g],
+        );
+        if layer_dark && highest_dark_ly == 0 {
+            highest_dark_ly = ly;
+        }
+    }
+    relax_sky_light_nondirectional_and_bfs(sky_light, opacity, buckets, highest_dark_ly, sx, sz);
+}
+
+/// Wave 20 Perf P0.3: Monomorphized directional light BFS using 1-byte `occ_id` + 256-byte `OCC_LUT`.
+/// Checks `nl <= light[v]` BEFORE reading `occ_id[v]` and skips `OCC_LUT` whenever both cells are non-partial.
+#[allow(clippy::too_many_arguments)]
+fn run_light_bfs_padded_directional_inner<const TRACK_TOUCHED: bool>(
     light: &mut [u8],
     opacity: &[u8],
-    occlusion: &[u32],
+    occ_id: &[u8],
     buckets: &mut [Vec<u32>; 16],
     stride_z: usize,
     stride_y: usize,
@@ -1515,7 +1711,8 @@ fn run_light_bfs_padded_directional(
             if light[u] != level {
                 continue;
             }
-            let occ_u = occlusion[u];
+            let oid_u = occ_id[u];
+            let occ_u = if oid_u != 0 { OCC_LUT[oid_u as usize] } else { 0 };
             for (v, su, sv) in [
                 (u - 1, OCC_WEST_SHIFT, OCC_EAST_SHIFT),
                 (u + 1, OCC_EAST_SHIFT, OCC_WEST_SHIFT),
@@ -1526,10 +1723,16 @@ fn run_light_bfs_padded_directional(
             ] {
                 let op = opacity[v];
                 let nl = level.saturating_sub(op.max(1));
-                if op >= 15 || nl <= light[v] || (((occ_u >> su) | (occlusion[v] >> sv)) & 0xF) == 0xF {
+                if nl <= light[v] {
                     continue;
                 }
-                if light[v] == 0 {
+                let oid_v = occ_id[v];
+                if (oid_u | oid_v) != 0
+                    && (((occ_u >> su) | (OCC_LUT[oid_v as usize] >> sv)) & 0xF) == 0xF
+                {
+                    continue;
+                }
+                if TRACK_TOUCHED && light[v] == 0 {
                     if let Some(t) = touched.as_deref_mut() {
                         t.push(v as u32);
                     }
@@ -1544,74 +1747,302 @@ fn run_light_bfs_padded_directional(
     }
 }
 
-/// `fill_sky_light_and_bfs_padded` for grids with partial blocks. Direct sky light `15` falls down each
-/// column until something takes light away or a pair of faces closes the way; the rest is flooded.
+/// Wave 20 Perf P0.2: Band-split flat-2D SSE2 vertical sky trace + exact non-directional bypass (`pmin_ly > highest_dark_ly + 1`)
+/// + SSE2/simd128-prefiltered directional dark-cell direct-relax + directional BFS!
 #[allow(clippy::too_many_arguments)]
 fn fill_sky_light_and_bfs_padded_directional(
     sky_light: &mut [u8],
     opacity: &[u8],
-    occlusion: &[u32],
+    occ_id: &[u8],
     buckets: &mut [Vec<u32>; 16],
-    col_down_face: &mut Vec<u8>,
+    col_sky: &mut Vec<u8>,
+    col_down: &mut Vec<u8>,
+    sky_15_layer: &mut Vec<u8>,
+    sky_15_dims: &mut (usize, usize),
     min_y: i32,
     light_floor_y: Option<i32>,
+    top_non_air_ly: usize,
+    pmin_ly: usize,
+    pmax_ly: usize,
     sx: usize,
     sy: usize,
     sz: usize,
 ) {
-    const CLOSED: u8 = 0xFF;
     let gx = sx + 2;
-    let stride_y_g = gx * (sz + 2);
-    sky_light.fill(0);
-    col_down_face.clear();
-    col_down_face.resize(sx * sz, 0);
+    let gz = sz + 2;
+    let stride_y_g = gx * gz;
+    ensure_sky_15_layer(sky_15_layer, sky_15_dims, gx, gz);
+    col_sky.clear();
+    col_sky.extend_from_slice(sky_15_layer);
+    let mut down_initialized = false;
+
+    let mut highest_dark_ly: usize = 0;
     for ly in (1..=sy).rev() {
-        if light_floor_y.is_some_and(|fy| min_y + (ly as i32 - 1) < fy) {
-            break;
+        let y = min_y + (ly - 1) as i32;
+        if let Some(fy) = light_floor_y {
+            if y < fy {
+                sky_light[stride_y_g..(ly + 1) * stride_y_g].fill(0);
+                if highest_dark_ly == 0 {
+                    highest_dark_ly = ly;
+                }
+                break;
+            }
         }
-        for dz in 0..sz {
-            let row = ly * stride_y_g + (dz + 1) * gx + 1;
-            for dx in 0..sx {
-                let down = &mut col_down_face[dz * sx + dx];
-                if *down == CLOSED {
-                    continue;
+        let y_off = ly * stride_y_g;
+        if ly > top_non_air_ly && ly > pmax_ly {
+            sky_light[y_off..y_off + stride_y_g].copy_from_slice(sky_15_layer);
+            continue;
+        }
+        if ly > pmax_ly || ly + 1 < pmin_ly {
+            let layer_dark = vertical_sky_step_flat(
+                col_sky,
+                &opacity[y_off..y_off + stride_y_g],
+                &mut sky_light[y_off..y_off + stride_y_g],
+            );
+            if layer_dark && highest_dark_ly == 0 {
+                highest_dark_ly = ly;
+            }
+        } else if ly + 1 == pmin_ly {
+            // Transition layer immediately below `pmin_ly`: `occ_id == 0` everywhere here, so a column is blocked
+            // iff the layer above ended with a full bottom occlusion face (`col_down == 0xF`).
+            if down_initialized {
+                for off in 0..stride_y_g {
+                    if col_down[off] == 0xF {
+                        col_sky[off] = 0;
+                    }
                 }
-                let idx = row + dx;
-                let occ = occlusion[idx];
-                if opacity[idx] > 0 || (*down as u32 | ((occ >> OCC_UP_SHIFT) & 0xF)) == 0xF {
-                    *down = CLOSED;
-                    continue;
+            }
+            let layer_dark = vertical_sky_step_flat(
+                col_sky,
+                &opacity[y_off..y_off + stride_y_g],
+                &mut sky_light[y_off..y_off + stride_y_g],
+            );
+            if layer_dark && highest_dark_ly == 0 {
+                highest_dark_ly = ly;
+            }
+        } else {
+            // Inside partial band `pmin_ly..=pmax_ly`.
+            if !down_initialized {
+                if col_down.len() == stride_y_g {
+                    col_down.fill(0);
+                } else {
+                    col_down.clear();
+                    col_down.resize(stride_y_g, 0);
                 }
-                sky_light[idx] = 15;
-                *down = ((occ >> OCC_DOWN_SHIFT) & 0xF) as u8;
+                down_initialized = true;
+            }
+            let mut layer_dark = false;
+            let op_layer = &opacity[y_off..y_off + stride_y_g];
+            let occ_layer = &occ_id[y_off..y_off + stride_y_g];
+            let sky_layer = &mut sky_light[y_off..y_off + stride_y_g];
+            for off in 0..stride_y_g {
+                let s0 = col_sky[off];
+                let op = op_layer[off];
+                let oid = occ_layer[off];
+                let down = col_down[off];
+                let ns = if s0 == 0 || op >= 15 {
+                    col_down[off] = 0;
+                    0
+                } else if (down | oid) == 0 {
+                    if op == 0 && s0 == 15 { 15 } else { s0.saturating_sub(op.max(1)) }
+                } else {
+                    let occ = OCC_LUT[oid as usize];
+                    let up = ((occ >> OCC_UP_SHIFT) & 0xF) as u8;
+                    if (down | up) == 0xF {
+                        col_down[off] = 0;
+                        0
+                    } else {
+                        let v = if op == 0 && s0 == 15 { 15 } else { s0.saturating_sub(op.max(1)) };
+                        col_down[off] = if v > 0 { ((occ >> OCC_DOWN_SHIFT) & 0xF) as u8 } else { 0 };
+                        v
+                    }
+                };
+                col_sky[off] = ns;
+                sky_layer[off] = ns;
+                if ns < 14 && op < 15 {
+                    layer_dark = true;
+                }
+            }
+            if layer_dark && highest_dark_ly == 0 {
+                highest_dark_ly = ly;
             }
         }
     }
 
-    // Only cells next to something darker can light anything up.
-    for ly in 1..=sy {
-        for lz in 1..=sz {
-            let row = ly * stride_y_g + lz * gx;
-            for idx in row + 1..=row + sx {
-                if sky_light[idx] != 15 {
-                    continue;
-                }
-                let dark = |v: usize| sky_light[v] < 14 && opacity[v] < 15;
-                if dark(idx - 1)
-                    || dark(idx + 1)
-                    || dark(idx - gx)
-                    || dark(idx + gx)
-                    || dark(idx - stride_y_g)
-                    || dark(idx + stride_y_g)
-                {
-                    buckets[15].push(idx as u32);
+    if highest_dark_ly == 0 {
+        return;
+    }
+
+    // Mathematical bit-exact bypass: every improving relaxation touches `(u -> v)` with `ly(v) <= highest_dark_ly`
+    // and `ly(u) <= highest_dark_ly + 1`. When `pmin_ly > highest_dark_ly + 1`, ZERO partial cells can participate!
+    if pmin_ly > highest_dark_ly + 1 {
+        relax_sky_light_nondirectional_and_bfs(sky_light, opacity, buckets, highest_dark_ly, sx, sz);
+        return;
+    }
+
+    // True directional grid: contiguous flat-3D SIMD unoccluded upper-bound prefilter + directional relaxation!
+    let mut active_mask: u16 = 0;
+    let mut idx = stride_y_g + gx + 1;
+    let scan_end = highest_dark_ly * stride_y_g + sz * gx + sx + 1;
+
+    #[inline(always)]
+    fn relax_dir_voxel(
+        j: usize,
+        sky_light: &mut [u8],
+        opacity: &[u8],
+        occ_id: &[u8],
+        buckets: &mut [Vec<u32>; 16],
+        active_mask: &mut u16,
+        gx: usize,
+        stride_y_g: usize,
+    ) {
+        let cur = sky_light[j];
+        if cur >= 14 {
+            return;
+        }
+        let op = opacity[j];
+        if op >= 15 {
+            return;
+        }
+        let atten = op.max(1);
+        let oid_j = occ_id[j];
+        let occ_j = if oid_j != 0 { OCC_LUT[oid_j as usize] } else { 0 };
+        let mut best = 0u8;
+        for (nb, sj, snb) in [
+            (j - 1, OCC_WEST_SHIFT, OCC_EAST_SHIFT),
+            (j + 1, OCC_EAST_SHIFT, OCC_WEST_SHIFT),
+            (j - gx, OCC_NORTH_SHIFT, OCC_SOUTH_SHIFT),
+            (j + gx, OCC_SOUTH_SHIFT, OCC_NORTH_SHIFT),
+            (j - stride_y_g, OCC_DOWN_SHIFT, OCC_UP_SHIFT),
+            (j + stride_y_g, OCC_UP_SHIFT, OCC_DOWN_SHIFT),
+        ] {
+            let ns = sky_light[nb];
+            if ns <= best {
+                continue;
+            }
+            let oid_nb = occ_id[nb];
+            if (oid_j | oid_nb) != 0
+                && (((occ_j >> sj) | (OCC_LUT[oid_nb as usize] >> snb)) & 0xF) == 0xF
+            {
+                continue;
+            }
+            best = ns;
+        }
+        if best > atten {
+            let nl = best - atten;
+            if nl > cur {
+                sky_light[j] = nl;
+                if nl > 1 {
+                    buckets[nl as usize].push(j as u32);
+                    *active_mask |= 1u16 << nl;
                 }
             }
         }
     }
-    run_light_bfs_padded_directional(
-        sky_light, opacity, occlusion, buckets, gx, stride_y_g, 1 << 15, None,
-    );
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let v1 = _mm_set1_epi8(1);
+        let v14 = _mm_set1_epi8(14);
+        let v15 = _mm_set1_epi8(15);
+        let sky_ptr = sky_light.as_ptr();
+        let op_ptr = opacity.as_ptr();
+        while idx + 16 <= scan_end {
+            let vcur = _mm_loadu_si128(sky_ptr.add(idx) as *const __m128i);
+            let vop = _mm_loadu_si128(op_ptr.add(idx) as *const __m128i);
+            let need = _mm_and_si128(_mm_cmplt_epi8(vcur, v14), _mm_cmplt_epi8(vop, v15));
+            if _mm_movemask_epi8(need) == 0 {
+                idx += 16;
+                continue;
+            }
+            let b0 = _mm_max_epu8(
+                _mm_loadu_si128(sky_ptr.add(idx - 1) as *const __m128i),
+                _mm_loadu_si128(sky_ptr.add(idx + 1) as *const __m128i),
+            );
+            let b1 = _mm_max_epu8(
+                _mm_loadu_si128(sky_ptr.add(idx - gx) as *const __m128i),
+                _mm_loadu_si128(sky_ptr.add(idx + gx) as *const __m128i),
+            );
+            let b2 = _mm_max_epu8(
+                _mm_loadu_si128(sky_ptr.add(idx - stride_y_g) as *const __m128i),
+                _mm_loadu_si128(sky_ptr.add(idx + stride_y_g) as *const __m128i),
+            );
+            let vbest = _mm_max_epu8(_mm_max_epu8(b0, b1), b2);
+            let vatten = _mm_max_epu8(vop, v1);
+            let vnl = _mm_subs_epu8(vbest, vatten);
+            let imp = _mm_movemask_epi8(_mm_and_si128(need, _mm_cmpgt_epi8(vnl, vcur))) as u32;
+            if imp == 0 {
+                idx += 16;
+                continue;
+            }
+            let first = imp.trailing_zeros() as usize;
+            let chunk_end = idx + 16;
+            let mut j = idx + first;
+            while j < chunk_end {
+                relax_dir_voxel(j, sky_light, opacity, occ_id, buckets, &mut active_mask, gx, stride_y_g);
+                j += 1;
+            }
+            idx = chunk_end;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let v1 = u8x16_splat(1);
+        let v14 = u8x16_splat(14);
+        let v15 = u8x16_splat(15);
+        let sky_ptr = sky_light.as_ptr();
+        let op_ptr = opacity.as_ptr();
+        while idx + 16 <= scan_end {
+            let vcur = unsafe { v128_load(sky_ptr.add(idx) as *const v128) };
+            let vop = unsafe { v128_load(op_ptr.add(idx) as *const v128) };
+            let need = v128_and(u8x16_lt(vcur, v14), u8x16_lt(vop, v15));
+            if u8x16_bitmask(need) == 0 {
+                idx += 16;
+                continue;
+            }
+            let b0 = u8x16_max(
+                unsafe { v128_load(sky_ptr.add(idx - 1) as *const v128) },
+                unsafe { v128_load(sky_ptr.add(idx + 1) as *const v128) },
+            );
+            let b1 = u8x16_max(
+                unsafe { v128_load(sky_ptr.add(idx - gx) as *const v128) },
+                unsafe { v128_load(sky_ptr.add(idx + gx) as *const v128) },
+            );
+            let b2 = u8x16_max(
+                unsafe { v128_load(sky_ptr.add(idx - stride_y_g) as *const v128) },
+                unsafe { v128_load(sky_ptr.add(idx + stride_y_g) as *const v128) },
+            );
+            let vbest = u8x16_max(u8x16_max(b0, b1), b2);
+            let vatten = u8x16_max(vop, v1);
+            let vnl = u8x16_sub_sat(vbest, vatten);
+            let imp = u8x16_bitmask(v128_and(need, u8x16_gt(vnl, vcur))) as u32;
+            if imp == 0 {
+                idx += 16;
+                continue;
+            }
+            let first = imp.trailing_zeros() as usize;
+            let chunk_end = idx + 16;
+            let mut j = idx + first;
+            while j < chunk_end {
+                relax_dir_voxel(j, sky_light, opacity, occ_id, buckets, &mut active_mask, gx, stride_y_g);
+                j += 1;
+            }
+            idx = chunk_end;
+        }
+    }
+
+    while idx < scan_end {
+        relax_dir_voxel(idx, sky_light, opacity, occ_id, buckets, &mut active_mask, gx, stride_y_g);
+        idx += 1;
+    }
+    if active_mask != 0 {
+        run_light_bfs_padded_directional_inner::<false>(
+            sky_light, opacity, occ_id, buckets, gx, stride_y_g, active_mask, None,
+        );
+    }
 }
 
 /// Extract unpadded `(sx, sy, sz)` slice from a 1-voxel sentinel-padded `(sx+2, sy+2, sz+2)` buffer.
@@ -1703,8 +2134,11 @@ pub fn compute_light_grid_with_water_opacity(
     let mut heightmap = vec![floor_y; size_x * size_z];
     let mut buckets: [Vec<u32>; 16] = Default::default();
     let mut has_block_emitters = false;
-    // Face masks of partial blocks. Stays empty when there are none, which keeps the fast kernels.
-    let mut occlusion_g: Vec<u32> = Vec::new();
+    // Compact 1-byte occlusion IDs (`0..=55`). Stays empty when no partial blocks exist.
+    let mut occ_id_g: Vec<u8> = Vec::new();
+    let mut top_non_air_ly: usize = 0;
+    let mut pmin_ly: usize = usize::MAX;
+    let mut pmax_ly: usize = 0;
 
     // Step 1: Populate opacity, heightmap, and initial block-light emitters
     for (&p, blk) in blocks {
@@ -1714,7 +2148,11 @@ pub fn compute_light_grid_with_water_opacity(
         let dx = (p.x - min.x) as usize;
         let dy = (p.y - min.y) as usize;
         let dz = (p.z - min.z) as usize;
-        let idx = (dy + 1) * stride_y_g + (dz + 1) * gx + (dx + 1);
+        let ly = dy + 1;
+        let idx = ly * stride_y_g + (dz + 1) * gx + (dx + 1);
+        if ly > top_non_air_ly {
+            top_non_air_ly = ly;
+        }
 
         let mut op = block_light_opacity(blk);
         if water_opacity > 1 && blk.is_water() && op < water_opacity {
@@ -1722,12 +2160,14 @@ pub fn compute_light_grid_with_water_opacity(
         }
         opacity_g[idx] = op;
         if op < 15 {
-            let occ = block_light_occlusion_mask(blk);
-            if occ != 0 {
-                if occlusion_g.is_empty() {
-                    occlusion_g.resize(total_g, 0);
+            let oid = block_light_occlusion_id(blk);
+            if oid != 0 {
+                if occ_id_g.is_empty() {
+                    occ_id_g.resize(total_g, 0);
                 }
-                occlusion_g[idx] = occ;
+                occ_id_g[idx] = oid;
+                pmin_ly = pmin_ly.min(ly);
+                pmax_ly = pmax_ly.max(ly);
             }
         }
 
@@ -1748,40 +2188,50 @@ pub fn compute_light_grid_with_water_opacity(
     }
 
     // Step 2: Block-light multi-source BFS (skipped completely when no emitters exist!)
-    if has_block_emitters && occlusion_g.is_empty() {
+    if has_block_emitters && occ_id_g.is_empty() {
         run_light_bfs_padded(&mut block_light_g, &opacity_g, &mut buckets, gx, stride_y_g);
     } else if has_block_emitters {
-        run_light_bfs_padded_directional(
-            &mut block_light_g, &opacity_g, &occlusion_g, &mut buckets, gx, stride_y_g, 0xFFFC, None,
+        run_light_bfs_padded_directional_inner::<false>(
+            &mut block_light_g, &opacity_g, &occ_id_g, &mut buckets, gx, stride_y_g, 0xFFFC, None,
         );
     }
 
     // Step 3: Sky-light vertical column trace + dark-cell frontier + 3D BFS flood
     if has_sky_light {
         let mut col_sky = Vec::new();
-        if occlusion_g.is_empty() {
-            let mut dark_cells = Vec::new();
+        let mut sky_15_layer = Vec::new();
+        let mut sky_15_dims = (0usize, 0usize);
+        if occ_id_g.is_empty() {
             fill_sky_light_and_bfs_padded(
                 &mut sky_light_g,
                 &opacity_g,
                 &mut buckets,
                 &mut col_sky,
-                &mut dark_cells,
+                &mut sky_15_layer,
+                &mut sky_15_dims,
                 min.y,
                 env.light_floor_y,
+                top_non_air_ly,
                 size_x,
                 size_y,
                 size_z,
             );
         } else {
+            let mut col_down = Vec::new();
             fill_sky_light_and_bfs_padded_directional(
                 &mut sky_light_g,
                 &opacity_g,
-                &occlusion_g,
+                &occ_id_g,
                 &mut buckets,
                 &mut col_sky,
+                &mut col_down,
+                &mut sky_15_layer,
+                &mut sky_15_dims,
                 min.y,
                 env.light_floor_y,
+                top_non_air_ly,
+                pmin_ly,
+                pmax_ly,
                 size_x,
                 size_y,
                 size_z,
@@ -2250,16 +2700,38 @@ pub fn spawn_classes_at(
     match env.dimension {
         Dimension::Overworld => {
             if !magma {
+                if env.witch_hut {
+                    if bl <= max_bl && sl <= 7 && clearance >= 1.95 {
+                        classes.push("witch");
+                    }
+                    return (classes, clearance, spider_blocked);
+                }
+                if env.pillager_outpost {
+                    if bl <= max_bl && sl <= 7 && clearance >= 1.95 {
+                        classes.push("pillager");
+                    }
+                    return (classes, clearance, spider_blocked);
+                }
+                if matches!(env.biome, Biome::MushroomFields | Biome::DeepDark) {
+                    return (classes, clearance, spider_blocked);
+                }
+                let open_sky = light.sky_light_at(pos) == 15;
                 if bl <= max_bl && sl <= 7 {
                     if clearance >= 1.7 {
                         classes.push("creeper");
                     }
                     if clearance >= 1.95 {
                         classes.push("zombie");
+                        if env.biome == Biome::Desert && open_sky {
+                            classes.push("husk");
+                        }
                         classes.push("witch");
                     }
                     if clearance >= 1.99 {
                         classes.push("skeleton");
+                        if env.biome == Biome::SnowyPlains && open_sky {
+                            classes.push("stray");
+                        }
                     }
                     if clearance >= 2.9 {
                         classes.push("enderman");
@@ -2268,8 +2740,15 @@ pub fn spawn_classes_at(
                         classes.push("spider");
                     }
                 }
-                // Slime chunk: y < 40 spawns regardless of light level (Large Slime requires 3x3x3 clearance!)
-                if env.is_slime_chunk_at(pos, version) && pos.y < 40 && clearance >= 2.04 && !spider_blocked {
+                // Slime chunk (y < 40, any light) OR Swamp Moon-Phase (Y=51..=69, bl<=7, moon_brightness>0):
+                let wants_slime = clearance >= 2.04
+                    && !spider_blocked
+                    && ((pos.y < 40 && env.is_slime_chunk_at(pos, version))
+                        || (env.biome == Biome::Swamp
+                            && (51..=69).contains(&pos.y)
+                            && bl <= 7
+                            && env.moon_brightness() > 0.0));
+                if wants_slime {
                     let slime_3x3x3_ok = (1..=2).all(|dy| {
                         (-1..=1).all(|dx| {
                             (-1..=1).all(|dz| {
@@ -2403,6 +2882,9 @@ const MOB_ZOMBIFIED_PIGLIN: u16 = 1 << 9;
 const MOB_MAGMA_CUBE: u16 = 1 << 10;
 const MOB_PIGLIN: u16 = 1 << 11;
 const MOB_GHAST: u16 = 1 << 12;
+const MOB_HUSK: u16 = 1 << 13;
+const MOB_STRAY: u16 = 1 << 14;
+const MOB_PILLAGER: u16 = 1 << 15;
 
 // Packed cell geometry flags (1 byte per padded LightGrid voxel):
 // bits 0..1: overhead offset (0=clear, 1=0.0, 2=0.5 top_slab, 3=0.8125 ceiling_trapdoor)
@@ -2483,42 +2965,33 @@ const PB_BEACON: u16 = 1 << 7;
 const PB_CONDUIT: u16 = 1 << 8;
 const PB_ENCHANTING: u16 = 1 << 9;
 
-/// Set in the opacity a classifier returns for a partial block (slab, stairs, farmland, ...), whose faces
-/// block light by direction: read its `block_light_occlusion_mask`, and remove the bit before use.
-const OP_DIRECTIONAL: u8 = 0x80;
-
-/// `op` marked with `OP_DIRECTIONAL` if `blk` blocks light by direction. Full cubes skip the lookup.
+/// Wave 20 Perf P0.1: Single-dispatch fused classifier returning `(op, emit, cf, presence_bits, occ_id)`.
+/// Zero `BTreeMap::get` lookups on slabs (decoded directly from `MC_FLAG_CONDUCTIVE`/`MC_FLAG_STURDY_TOP`),
+/// fixes `Material::TintedGlass` surface parity, and returns 1-byte `occ_id` directly!
 #[inline]
-fn mark_directional(blk: &Block, op: u8) -> u8 {
-    if op < 15 && block_light_occlusion_mask(blk) != 0 { op | OP_DIRECTIONAL } else { op }
-}
-
-/// Single-dispatch fused classifier for `analyze_world_logic` returning `(op, emit, cf, presence_bits)`:
-/// fast-paths plain opaque solid cubes (`stone_bricks`, `cobblestone`, `netherrack`, etc.) AND
-/// skips redundant `contains("copper")` / `crop_kind_id` scans on slabs/trapdoors/carpets!
-#[inline]
-fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8, u16) {
+fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8, u16, u8) {
     match blk {
         Block::Solid { material } => match material {
-            Material::MagmaBlock => (15, 3, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF, 0),
-            Material::Bedrock => (15, 0, 1 | CF_SPIDER_BLOCK, 0),
-            Material::Ice => (1, 0, 1 | CF_SPIDER_BLOCK, PB_ICE),
-            Material::GrassBlock => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, PB_GRASS),
-            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0),
-            Material::SoulSand => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0),
-            _ => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0),
+            Material::MagmaBlock => (15, 3, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF, 0, 0),
+            Material::Bedrock | Material::TintedGlass => (15, 0, 1 | CF_SPIDER_BLOCK, 0, 0),
+            Material::Ice => (1, 0, 1 | CF_SPIDER_BLOCK, PB_ICE, 0),
+            Material::GrassBlock => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, PB_GRASS, 0),
+            Material::PackedIce | Material::BlueIce => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0),
+            Material::SoulSand => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0),
+            _ => (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0),
         },
         Block::Obsidian | Block::GlazedTerracotta | Block::Target { .. } => {
-            (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0)
+            (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0)
         }
-        Block::Leaves { .. } => (1, 0, 1 | CF_SPIDER_BLOCK, 0),
-        Block::DaylightDetector { .. } => (OP_DIRECTIONAL, 0, encode_cell_flags(blk), PB_DAYLIGHT),
-        Block::Fluid { kind: FluidKind::Water, .. } => (water_opacity, 0, 1 | CF_SPIDER_BLOCK, 0),
-        Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, 1 | CF_SPIDER_BLOCK, PB_LAVA),
+        Block::TopSlab => (0, 0, 2 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, OCC_ID_TOP_SLAB),
+        Block::Leaves { .. } => (1, 0, 1 | CF_SPIDER_BLOCK, 0, 0),
+        Block::DaylightDetector { .. } => (0, 0, encode_cell_flags(blk), PB_DAYLIGHT, OCC_ID_BOTTOM_ONLY),
+        Block::Fluid { kind: FluidKind::Water, .. } => (water_opacity, 0, 1 | CF_SPIDER_BLOCK, 0, 0),
+        Block::Fluid { kind: FluidKind::Lava, .. } => (0, 15, 1 | CF_SPIDER_BLOCK, PB_LAVA, 0),
         Block::CopperBulb { .. }
         | Block::Container { kind: ContainerKind::CopperChest, .. } => {
             let pb = if unwaxed_copper_stage(blk).is_some() { PB_COPPER } else { 0 };
-            (block_light_opacity(blk), block_light_emission(blk), encode_cell_flags(blk), pb)
+            (block_light_opacity(blk), block_light_emission(blk), encode_cell_flags(blk), pb, 0)
         }
         Block::Custom { id, props, flags }
             if (*flags & MC_FLAG_CONDUCTIVE) != 0
@@ -2528,10 +3001,10 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             let clean = clean_id(id);
             let b0 = clean.as_bytes().first().copied().unwrap_or(0);
             if !matches!(b0, b'b' | b'c' | b'e' | b'f' | b'g' | b'i' | b'j' | b'l' | b'm' | b'o' | b'p' | b's' | b't' | b'v' | b'w') {
-                return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0);
+                return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0);
             }
             if clean == "stone_bricks" || clean == "cobblestone" || clean == "deepslate_bricks" || clean == "polished_andesite" || clean == "netherrack" || clean == "stone" || clean == "dirt" {
-                return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0);
+                return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0);
             }
             let op = 15u8;
             let mut pb = 0u16;
@@ -2562,7 +3035,7 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                 "magma_block" => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF | CF_MAGMA_SURF,
                 _ => 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF,
             };
-            (op, emit, cf, pb)
+            (op, emit, cf, pb, 0)
         }
         Block::Custom { id, props, flags } => {
             let clean = clean_id(id);
@@ -2574,33 +3047,43 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                     let mut is_bottom = false;
                     for (k, v) in props {
                         match k.as_bytes().first() {
-                            Some(&b'w') if k == "waterlogged" && v == "true" => op = 1,
+                            Some(&b'w') if k == "waterlogged" && v == "true" => op = water_opacity.max(1),
                             Some(&b'h') if k == "half" && v == "bottom" => is_bottom = true,
                             _ => {}
                         }
                     }
                     let oh = if open || is_bottom { 1u8 } else { 3u8 };
-                    return (op, 0, oh | CF_SPIDER_BLOCK, 0);
+                    return (op, 0, oh | CF_SPIDER_BLOCK, 0, 0);
                 }
                 b't' if clean == "carpet" || clean.ends_with("_carpet") => {
-                    return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+                    return (0, 0, 1 | CF_SPIDER_BLOCK, 0, 0);
                 }
                 b'b' if clean.ends_with("_slab") => {
                     let is_double = (*flags & crate::types::MC_FLAG_CONDUCTIVE) != 0;
-                    let is_top = !is_double && (*flags & crate::types::MC_FLAG_STURDY_TOP) != 0;
+                    if is_double {
+                        return (15, 0, 1 | CF_SPIDER_BLOCK | CF_SPAWN_SURF, 0, 0);
+                    }
+                    let is_top = (*flags & crate::types::MC_FLAG_STURDY_TOP) != 0;
                     let oh = if is_top { 2u8 } else { 1u8 };
-                    let surf = if is_top || is_double { CF_SPAWN_SURF } else { 0 };
-                    let op = mark_directional(blk, block_light_opacity(blk));
-                    return (op, 0, oh | CF_SPIDER_BLOCK | surf, 0);
+                    let surf = if is_top { CF_SPAWN_SURF } else { 0 };
+                    let mut op = 0u8;
+                    for (k, v) in props {
+                        if k.as_bytes().first() == Some(&b'w') && k == "waterlogged" && v == "true" {
+                            op = water_opacity.max(1);
+                            break;
+                        }
+                    }
+                    let oid = if is_top { OCC_ID_TOP_SLAB } else { OCC_ID_BOTTOM_SLAB };
+                    return (op, 0, oh | CF_SPIDER_BLOCK | surf, 0, oid);
                 }
                 b's' if clean.ends_with("_leaves") => {
-                    return (1, 0, 1 | CF_SPIDER_BLOCK, 0);
+                    return (1, 0, 1 | CF_SPIDER_BLOCK, 0, 0);
                 }
                 b's' if clean == "tinted_glass" => {
-                    return (15, 0, 1 | CF_SPIDER_BLOCK, 0);
+                    return (15, 0, 1 | CF_SPIDER_BLOCK, 0, 0);
                 }
                 b's' if clean == "glass" || clean.ends_with("_stained_glass") => {
-                    return (0, 0, 1 | CF_SPIDER_BLOCK, 0);
+                    return (0, 0, 1 | CF_SPIDER_BLOCK, 0, 0);
                 }
                 _ => {}
             }
@@ -2623,7 +3106,7 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                     "sugar_cane" | "bamboo" | "bamboo_sapling" | "cactus" => pb |= PB_PLANTS,
                     "wheat" | "carrots" | "potatoes" | "beetroots" | "melon_stem"
                     | "pumpkin_stem" | "attached_melon_stem" | "attached_pumpkin_stem"
-                    | "torchflower_crop" | "pitcher_crop" | "nether_wart" => pb |= PB_CROPS,
+                    | "torchflower_crop" | "pitcher_crop" | "nether_wart" | "cocoa" => pb |= PB_CROPS,
                     _ => {
                         if clean.contains("copper") && unwaxed_copper_stage(blk).is_some() {
                             pb |= PB_COPPER;
@@ -2631,7 +3114,8 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
                     }
                 }
             }
-            (mark_directional(blk, op), emit, cf, pb)
+            let oid = if op < 15 { block_light_occlusion_id(blk) } else { 0 };
+            (op, emit, cf, pb, oid)
         }
         _ => {
             let mut op = block_light_opacity(blk);
@@ -2640,19 +3124,21 @@ fn classify_world_logic_block_ex(blk: &Block, water_opacity: u8) -> (u8, u8, u8,
             }
             let emit = block_light_emission(blk);
             let cf = encode_cell_flags(blk);
-            (mark_directional(blk, op), emit, cf, 0)
+            let oid = if op < 15 { block_light_occlusion_id(blk) } else { 0 };
+            (op, emit, cf, 0, oid)
         }
     }
 }
 
-/// Single-dispatch fused classifier for `evaluate_spawns_fast`.
+/// Single-dispatch fused classifier for `evaluate_spawns_fast` returning `(op, emit, cf, occ_id)`.
 #[inline]
-fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8) {
-    let (op, emit, cf, _) = classify_world_logic_block_ex(blk, water_opacity);
-    (op, emit, cf)
+fn classify_world_logic_block(blk: &Block, water_opacity: u8) -> (u8, u8, u8, u8) {
+    let (op, emit, cf, _, oid) = classify_world_logic_block_ex(blk, water_opacity);
+    (op, emit, cf, oid)
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn spawn_mask_from_params(
     pos: Pos,
     magma: bool,
@@ -2661,6 +3147,7 @@ fn spawn_mask_from_params(
     slime_3x3x3_ok: bool,
     bl: u8,
     sl: u8,
+    open_sky: bool,
     max_bl: u8,
     version: MinecraftVersion,
     env: &WorldEnvironment,
@@ -2669,15 +3156,36 @@ fn spawn_mask_from_params(
     match env.dimension {
         Dimension::Overworld => {
             if !magma {
+                if env.witch_hut {
+                    if bl <= max_bl && sl <= 7 && clearance >= 1.95 {
+                        mask |= MOB_WITCH;
+                    }
+                    return mask;
+                }
+                if env.pillager_outpost {
+                    if bl <= max_bl && sl <= 7 && clearance >= 1.95 {
+                        mask |= MOB_PILLAGER;
+                    }
+                    return mask;
+                }
+                if matches!(env.biome, Biome::MushroomFields | Biome::DeepDark) {
+                    return 0;
+                }
                 if bl <= max_bl && sl <= 7 {
                     if clearance >= 1.7 {
                         mask |= MOB_CREEPER;
                     }
                     if clearance >= 1.95 {
                         mask |= MOB_ZOMBIE | MOB_WITCH;
+                        if env.biome == Biome::Desert && open_sky {
+                            mask |= MOB_HUSK;
+                        }
                     }
                     if clearance >= 1.99 {
                         mask |= MOB_SKELETON;
+                        if env.biome == Biome::SnowyPlains && open_sky {
+                            mask |= MOB_STRAY;
+                        }
                     }
                     if clearance >= 2.9 {
                         mask |= MOB_ENDERMAN;
@@ -2687,6 +3195,17 @@ fn spawn_mask_from_params(
                     }
                 }
                 if pos.y < 40 && clearance >= 2.04 && !spider_blocked && slime_3x3x3_ok && env.is_slime_chunk_at(pos, version) {
+                    mask |= MOB_SLIME;
+                }
+                // Wave 20 Gap #6: Swamp Slime Moon-Phase spawning (`Y = 51..=69`, `bl <= 7`, `moon_brightness > 0.0`).
+                if env.biome == Biome::Swamp
+                    && (51..=69).contains(&pos.y)
+                    && bl <= 7
+                    && clearance >= 2.04
+                    && !spider_blocked
+                    && slime_3x3x3_ok
+                    && env.moon_brightness() > 0.0
+                {
                     mask |= MOB_SLIME;
                 }
             }
@@ -2784,7 +3303,9 @@ struct FastSpawnScratch {
     flags: Vec<u8>,
     buckets: [Vec<u32>; 16],
     col_sky: Vec<u8>,
-    dark_cells: Vec<u32>,
+    col_down: Vec<u8>,
+    sky_15_layer: Vec<u8>,
+    sky_15_dims: (usize, usize),
     touched_block_idx: Vec<u32>,
     touched_bl_idx: Vec<u32>,
     bl_full_dirty: bool,
@@ -2793,35 +3314,18 @@ struct FastSpawnScratch {
     surf_pos: Vec<Pos>,
     emitters: Vec<(Pos, u8)>,
     water_positions: Vec<Pos>,
-    raw_blocks: Vec<(Pos, u8, u8)>,
-    /// Face masks of partial blocks: all zero except while `partial_idx` is in use (see `clear_partials`).
-    occlusion: Vec<u32>,
-    partials: Vec<(Pos, u32)>,
+    /// Packed `(pos, op, cf, occ_id)` — stays 16 bytes using the existing 1-byte struct padding!
+    raw_blocks: Vec<(Pos, u8, u8, u8)>,
+    /// Wave 20 Perf P0.1: 1-byte directional occlusion IDs (4× smaller than `Vec<u32>`).
+    occ_id: Vec<u8>,
     partial_idx: Vec<u32>,
 }
 
-/// Write the face masks of `partials` into the padded grid (`index_of` maps a position to its cell).
-fn stamp_partials(
-    occlusion: &mut Vec<u32>,
-    partials: &[(Pos, u32)],
-    partial_idx: &mut Vec<u32>,
-    total: usize,
-    index_of: impl Fn(Pos) -> usize,
-) {
-    if occlusion.len() < total {
-        occlusion.resize(total, 0);
-    }
-    for &(p, occ) in partials {
-        let idx = index_of(p);
-        occlusion[idx] = occ;
-        partial_idx.push(idx as u32);
-    }
-}
-
-/// Zero the cells `stamp_partials` wrote, so the next build can use the buffer at any grid size.
-fn clear_partials(occlusion: &mut [u32], partial_idx: &mut Vec<u32>) {
+/// Zero the cells written to `occ_id`, keeping the buffer clean for the next build at any grid size.
+#[inline]
+fn clear_partial_ids(occ_id: &mut [u8], partial_idx: &mut Vec<u32>) {
     for i in partial_idx.drain(..) {
-        occlusion[i as usize] = 0;
+        occ_id[i as usize] = 0;
     }
 }
 
@@ -2839,7 +3343,9 @@ impl Default for FastSpawnScratch {
             flags: Vec::new(),
             buckets: Default::default(),
             col_sky: Vec::new(),
-            dark_cells: Vec::new(),
+            col_down: Vec::new(),
+            sky_15_layer: Vec::new(),
+            sky_15_dims: (0, 0),
             touched_block_idx: Vec::new(),
             touched_bl_idx: Vec::new(),
             bl_full_dirty: false,
@@ -2849,8 +3355,7 @@ impl Default for FastSpawnScratch {
             emitters: Vec::new(),
             water_positions: Vec::new(),
             raw_blocks: Vec::new(),
-            occlusion: Vec::new(),
-            partials: Vec::new(),
+            occ_id: Vec::new(),
             partial_idx: Vec::new(),
         }
     }
@@ -2975,12 +3480,20 @@ fn evaluate_spawns_fast(
         }
         sc.surfaces.clear();
         sc.water_positions.clear();
-        sc.partials.clear();
+        sc.partial_idx.clear();
 
         let mut proof_blocks_used = 0usize;
         let mut light_sources_used = 0usize;
         let mut bl_active_mask: u16 = 0;
         let want_ocean = env.ocean_monument && env.dimension == Dimension::Overworld;
+        let mut top_non_air_ly: usize = 0;
+        let mut pmin_ly: usize = usize::MAX;
+        let mut pmax_ly: usize = 0;
+        let mut pmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+        let mut pmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+        let mut emin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+        let mut emax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+        let mut max_emit: u8 = 0;
 
         for (&p, blk) in blocks {
             if blk.is_air() {
@@ -2989,12 +3502,27 @@ fn evaluate_spawns_fast(
             let dx = (p.x - min.x) as usize;
             let dy = (p.y - min.y) as usize;
             let dz = (p.z - min.z) as usize;
-            let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
+            let ly = dy + 1;
+            let idx = ly * stride_y + (dz + 1) * stride_z + (dx + 1);
+            if ly > top_non_air_ly {
+                top_non_air_ly = ly;
+            }
 
-            let (mut op, emit, cf) = classify_world_logic_block(blk, water_opacity);
-            if (op & OP_DIRECTIONAL) != 0 {
-                op &= !OP_DIRECTIONAL;
-                sc.partials.push((p, block_light_occlusion_mask(blk)));
+            let (op, emit, cf, oid) = classify_world_logic_block(blk, water_opacity);
+            if oid != 0 {
+                if sc.occ_id.len() < total {
+                    sc.occ_id.resize(total, 0);
+                }
+                sc.occ_id[idx] = oid;
+                sc.partial_idx.push(idx as u32);
+                pmin_ly = pmin_ly.min(ly);
+                pmax_ly = pmax_ly.max(ly);
+                pmin.x = pmin.x.min(p.x);
+                pmin.y = pmin.y.min(p.y);
+                pmin.z = pmin.z.min(p.z);
+                pmax.x = pmax.x.max(p.x);
+                pmax.y = pmax.y.max(p.y);
+                pmax.z = pmax.z.max(p.z);
             }
             sc.opacity[idx] = op;
             sc.flags[idx] = cf;
@@ -3013,6 +3541,15 @@ fn evaluate_spawns_fast(
                     sc.touched_bl_idx.push(idx as u32);
                 }
                 sc.block_light[idx] = emit;
+                if emit > max_emit {
+                    max_emit = emit;
+                }
+                emin.x = emin.x.min(p.x);
+                emin.y = emin.y.min(p.y);
+                emin.z = emin.z.min(p.z);
+                emax.x = emax.x.max(p.x);
+                emax.y = emax.y.max(p.y);
+                emax.z = emax.z.max(p.z);
                 if emit > 1 {
                     bl_active_mask |= 1u16 << emit;
                     sc.buckets[emit as usize].push(idx as u32);
@@ -3042,29 +3579,32 @@ fn evaluate_spawns_fast(
             flags,
             buckets,
             col_sky,
-            dark_cells,
+            col_down,
+            sky_15_layer,
+            sky_15_dims,
             touched_bl_idx,
             surfaces,
             water_positions,
-            occlusion,
-            partials,
+            occ_id,
             partial_idx,
             ..
         } = &mut *sc;
-        let directional = !partials.is_empty();
-        if directional {
-            stamp_partials(occlusion, partials, partial_idx, total, |p| {
-                (p.y - min.y + 1) as usize * stride_y
-                    + (p.z - min.z + 1) as usize * stride_z
-                    + (p.x - min.x + 1) as usize
-            });
-        }
+        let directional = !partial_idx.is_empty();
+        let reach = max_emit.saturating_sub(1) as i32;
+        let bl_directional = directional
+            && bl_active_mask != 0
+            && !(emax.x + reach < pmin.x
+                || emin.x - reach > pmax.x
+                || emax.y + reach < pmin.y
+                || emin.y - reach > pmax.y
+                || emax.z + reach < pmin.z
+                || emin.z - reach > pmax.z);
 
-        if bl_active_mask != 0 && directional {
-            run_light_bfs_padded_directional(
+        if bl_active_mask != 0 && bl_directional {
+            run_light_bfs_padded_directional_inner::<true>(
                 block_light,
                 opacity,
-                occlusion,
+                occ_id,
                 buckets,
                 gx,
                 stride_y,
@@ -3087,11 +3627,17 @@ fn evaluate_spawns_fast(
             fill_sky_light_and_bfs_padded_directional(
                 sky_light,
                 opacity,
-                occlusion,
+                occ_id,
                 buckets,
                 col_sky,
+                col_down,
+                sky_15_layer,
+                sky_15_dims,
                 min.y,
                 env.light_floor_y,
+                top_non_air_ly,
+                pmin_ly,
+                pmax_ly,
                 sx,
                 sy,
                 sz,
@@ -3102,16 +3648,18 @@ fn evaluate_spawns_fast(
                 opacity,
                 buckets,
                 col_sky,
-                dark_cells,
+                sky_15_layer,
+                sky_15_dims,
                 min.y,
                 env.light_floor_y,
+                top_non_air_ly,
                 sx,
                 sy,
                 sz,
             );
         }
         if directional {
-            clear_partials(occlusion, partial_idx);
+            clear_partial_ids(occ_id, partial_idx);
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
@@ -3155,10 +3703,10 @@ fn evaluate_spawns_fast(
             let sl_spawn = sl_raw.saturating_sub(spawn_sky_darken);
             let slime_3x3x3_ok = if env.dimension == Dimension::Overworld
                 && !magma
-                && pos.y < 40
                 && clearance >= 2.04
                 && !spider_blocked
-                && (env.slime_chunk || env.world_seed.is_some())
+                && ((pos.y < 40 && (env.slime_chunk || env.world_seed.is_some()))
+                    || (env.biome == Biome::Swamp && (51..=69).contains(&pos.y) && bl <= 7 && env.moon_brightness() > 0.0))
             {
                 let mut ok = true;
                 for sdy in 1..=2usize {
@@ -3195,6 +3743,7 @@ fn evaluate_spawns_fast(
                 slime_3x3x3_ok,
                 bl,
                 sl_spawn,
+                sl_raw == 15,
                 max_bl,
                 version,
                 env,
@@ -4717,7 +5266,7 @@ pub fn analyze_world_logic(
         sc.raw_blocks.clear();
         sc.emitters.clear();
         sc.water_positions.clear();
-        sc.partials.clear();
+        sc.partial_idx.clear();
         let mut presence_bits = 0u16;
         for (&p, blk) in blocks {
             if blk.is_air() {
@@ -4729,16 +5278,12 @@ pub fn analyze_world_logic(
             bmax.x = bmax.x.max(p.x);
             bmax.y = bmax.y.max(p.y);
             bmax.z = bmax.z.max(p.z);
-            let (mut op, emit, cf, pb) = classify_world_logic_block_ex(blk, water_opacity);
-            if (op & OP_DIRECTIONAL) != 0 {
-                op &= !OP_DIRECTIONAL;
-                sc.partials.push((p, block_light_occlusion_mask(blk)));
-            }
+            let (op, emit, cf, pb, oid) = classify_world_logic_block_ex(blk, water_opacity);
             if emit > 0 {
                 sc.emitters.push((p, emit));
             }
             presence_bits |= pb;
-            sc.raw_blocks.push((p, op, cf));
+            sc.raw_blocks.push((p, op, cf, oid));
             if want_ocean && blk.is_water() {
                 sc.water_positions.push(p);
             }
@@ -4826,7 +5371,9 @@ pub fn analyze_world_logic(
             flags,
             buckets,
             col_sky,
-            dark_cells,
+            col_down,
+            sky_15_layer,
+            sky_15_dims,
             touched_block_idx,
             touched_bl_idx,
             surf_idx,
@@ -4834,28 +5381,44 @@ pub fn analyze_world_logic(
             emitters,
             water_positions,
             raw_blocks,
-            occlusion,
-            partials,
+            occ_id,
             partial_idx,
             ..
         } = &mut *sc;
-        let directional = !partials.is_empty();
-        if directional {
-            stamp_partials(occlusion, partials, partial_idx, total, |p| {
-                (p.y - min.y + 1) as usize * stride_y
-                    + (p.z - min.z + 1) as usize * stride_z
-                    + (p.x - min.x + 1) as usize
-            });
-        }
 
-        for &(p, op, cf) in raw_blocks.iter() {
+        let mut top_non_air_ly: usize = 0;
+        let mut pmin_ly: usize = usize::MAX;
+        let mut pmax_ly: usize = 0;
+        let mut pmin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+        let mut pmax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+
+        for &(p, op, cf, oid) in raw_blocks.iter() {
             let dx = (p.x - min.x) as usize;
             let dy = (p.y - min.y) as usize;
             let dz = (p.z - min.z) as usize;
-            let idx = (dy + 1) * stride_y + (dz + 1) * stride_z + (dx + 1);
+            let ly = dy + 1;
+            let idx = ly * stride_y + (dz + 1) * stride_z + (dx + 1);
+            if ly > top_non_air_ly {
+                top_non_air_ly = ly;
+            }
 
             opacity[idx] = op;
             flags[idx] = cf;
+            if oid != 0 {
+                if occ_id.len() < total {
+                    occ_id.resize(total, 0);
+                }
+                occ_id[idx] = oid;
+                partial_idx.push(idx as u32);
+                pmin_ly = pmin_ly.min(ly);
+                pmax_ly = pmax_ly.max(ly);
+                pmin.x = pmin.x.min(p.x);
+                pmin.y = pmin.y.min(p.y);
+                pmin.z = pmin.z.min(p.z);
+                pmax.x = pmax.x.max(p.x);
+                pmax.y = pmax.y.max(p.y);
+                pmax.z = pmax.z.max(p.z);
+            }
             if use_sparse_clear {
                 touched_block_idx.push(idx as u32);
             }
@@ -4870,11 +5433,33 @@ pub fn analyze_world_logic(
                 surf_pos.push(p);
             }
         }
+        let directional = !partial_idx.is_empty();
 
         if any_block_emit {
-            // Wave 18 Perf P4.2: Ultra-fast stack-only 2-hop relaxation when all emitters have emit <= 3 (e.g. Magma Block)!
-            let max_emit = emitters.iter().map(|&(_, e)| e).max().unwrap_or(0);
-            if max_emit <= 3 && emitters.len() <= 8 && !directional {
+            let mut max_emit = 0u8;
+            let mut emin = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+            let mut emax = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+            for &(p, e) in emitters.iter() {
+                if e > max_emit {
+                    max_emit = e;
+                }
+                emin.x = emin.x.min(p.x);
+                emin.y = emin.y.min(p.y);
+                emin.z = emin.z.min(p.z);
+                emax.x = emax.x.max(p.x);
+                emax.y = emax.y.max(p.y);
+                emax.z = emax.z.max(p.z);
+            }
+            let reach = max_emit.saturating_sub(1) as i32;
+            let bl_directional = directional
+                && !(emax.x + reach < pmin.x
+                    || emin.x - reach > pmax.x
+                    || emax.y + reach < pmin.y
+                    || emin.y - reach > pmax.y
+                    || emax.z + reach < pmin.z
+                    || emin.z - reach > pmax.z);
+            // Wave 20 Perf P0.3: Disjoint-BBox bypass restores stack-only 2-hop fast path when emitters cannot reach partial blocks!
+            if max_emit <= 3 && emitters.len() <= 8 && !bl_directional {
                 let mut lvl2_buf = [0usize; 48];
                 let mut lvl2_n = 0usize;
                 for &(p, emit) in emitters.iter() {
@@ -4937,11 +5522,11 @@ pub fn analyze_world_logic(
                         }
                     }
                 }
-                if bl_active_mask != 0 && directional {
-                    run_light_bfs_padded_directional(
+                if bl_active_mask != 0 && bl_directional {
+                    run_light_bfs_padded_directional_inner::<true>(
                         block_light,
                         opacity,
-                        occlusion,
+                        occ_id,
                         buckets,
                         gx,
                         stride_y,
@@ -4966,11 +5551,17 @@ pub fn analyze_world_logic(
             fill_sky_light_and_bfs_padded_directional(
                 sky_light,
                 opacity,
-                occlusion,
+                occ_id,
                 buckets,
                 col_sky,
+                col_down,
+                sky_15_layer,
+                sky_15_dims,
                 min.y,
                 env.light_floor_y,
+                top_non_air_ly,
+                pmin_ly,
+                pmax_ly,
                 sx,
                 sy,
                 sz,
@@ -4981,16 +5572,18 @@ pub fn analyze_world_logic(
                 opacity,
                 buckets,
                 col_sky,
-                dark_cells,
+                sky_15_layer,
+                sky_15_dims,
                 min.y,
                 env.light_floor_y,
+                top_non_air_ly,
                 sx,
                 sy,
                 sz,
             );
         }
         if directional {
-            clear_partials(occlusion, partial_idx);
+            clear_partial_ids(occ_id, partial_idx);
         }
 
         const BASE_FACTOR: f64 = (72_000.0 / 256.0) * 2.5;
@@ -5003,8 +5596,10 @@ pub fn analyze_world_logic(
         let mut raw_total_int = 0.0f64;
         let mut raw_creeper_all = 0.0f64;
         let mut raw_creeper_int = 0.0f64;
-        let is_overworld_std =
-            env.dimension == Dimension::Overworld && !env.slime_chunk && env.world_seed.is_none();
+        let is_overworld_std = env.dimension == Dimension::Overworld
+            && !env.slime_chunk
+            && env.world_seed.is_none()
+            && env.biome != Biome::Swamp;
         // Wave 18 Perf P4.4: SoA `surf_idx` prefilter skips ~90% buried/lit surfaces before loading `surf_pos`!
         for (si, &packed_idx) in surf_idx.iter().enumerate() {
             let s_idx = (packed_idx & 0x7FFF_FFFF) as usize;
@@ -5040,10 +5635,10 @@ pub fn analyze_world_logic(
 
             let slime_3x3x3_ok = if env.dimension == Dimension::Overworld
                 && !magma
-                && pos.y < 40
                 && clearance >= 2.04
                 && !spider_blocked
-                && (env.slime_chunk || env.world_seed.is_some())
+                && ((pos.y < 40 && (env.slime_chunk || env.world_seed.is_some()))
+                    || (env.biome == Biome::Swamp && (51..=69).contains(&pos.y) && bl <= 7 && env.moon_brightness() > 0.0))
             {
                 let mut ok = true;
                 for sdy in 1..=2usize {
@@ -5080,6 +5675,7 @@ pub fn analyze_world_logic(
                 slime_3x3x3_ok,
                 bl,
                 sl_spawn,
+                sl_raw == 15,
                 max_bl,
                 version,
                 env,
@@ -5145,14 +5741,19 @@ pub fn analyze_world_logic(
                     }
                     MOB_ENDERMAN => std::borrow::Cow::Borrowed(&["enderman"]),
                     MOB_SLIME => std::borrow::Cow::Borrowed(&["slime"]),
+                    MOB_WITCH => std::borrow::Cow::Borrowed(&["witch"]),
+                    MOB_PILLAGER => std::borrow::Cow::Borrowed(&["pillager"]),
                     MOB_WITHER_SKELETON => std::borrow::Cow::Borrowed(&["wither_skeleton"]),
                     MOB_BLAZE => std::borrow::Cow::Borrowed(&["blaze"]),
                     _ => {
                         let mut c = Vec::with_capacity(mask.count_ones() as usize);
                         if (mask & MOB_CREEPER) != 0 { c.push("creeper"); }
                         if (mask & MOB_ZOMBIE) != 0 { c.push("zombie"); }
+                        if (mask & MOB_HUSK) != 0 { c.push("husk"); }
                         if (mask & MOB_WITCH) != 0 { c.push("witch"); }
+                        if (mask & MOB_PILLAGER) != 0 { c.push("pillager"); }
                         if (mask & MOB_SKELETON) != 0 { c.push("skeleton"); }
+                        if (mask & MOB_STRAY) != 0 { c.push("stray"); }
                         if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { c.push("enderman"); }
                         if (mask & MOB_SPIDER) != 0 { c.push("spider"); }
                         if (mask & MOB_SLIME) != 0 { c.push("slime"); }
@@ -5170,8 +5771,11 @@ pub fn analyze_world_logic(
                 let mut c = Vec::with_capacity(mask.count_ones() as usize + 1);
                 if (mask & MOB_CREEPER) != 0 { c.push("creeper"); }
                 if (mask & MOB_ZOMBIE) != 0 { c.push("zombie"); }
+                if (mask & MOB_HUSK) != 0 { c.push("husk"); }
                 if (mask & MOB_WITCH) != 0 { c.push("witch"); }
+                if (mask & MOB_PILLAGER) != 0 { c.push("pillager"); }
                 if (mask & MOB_SKELETON) != 0 { c.push("skeleton"); }
+                if (mask & MOB_STRAY) != 0 { c.push("stray"); }
                 if (mask & MOB_ENDERMAN) != 0 && env.dimension == Dimension::Overworld { c.push("enderman"); }
                 if (mask & MOB_SPIDER) != 0 { c.push("spider"); }
                 if (mask & MOB_SLIME) != 0 { c.push("slime"); }
@@ -5866,7 +6470,7 @@ pub struct IncrementalMobFarmEvaluator {
     want_ocean: bool,
 
     opacity: Vec<u8>,
-    occlusion: Vec<u32>,
+    occ_id: Vec<u8>,
     emit: Vec<u8>,
     flags: Vec<u8>,
     non_air: Vec<u8>,
@@ -5875,17 +6479,21 @@ pub struct IncrementalMobFarmEvaluator {
     count_x: Vec<usize>,
     count_y: Vec<usize>,
     count_z: Vec<usize>,
+    partial_count_y: Vec<usize>,
     block_count: usize,
     emitter_count: usize,
     directional_count: usize,
     surfaces: Vec<usize>,
+    surface_coords: Vec<Pos>,
     surface_pos: Vec<i32>, // index into `surfaces`, or -1 if not a surface
 
     block_light: Vec<u8>,
     sky_light: Vec<u8>,
     buckets: [Vec<u32>; 16],
     col_sky: Vec<u8>,
-    dark_scratch: Vec<u32>,
+    col_down: Vec<u8>,
+    sky_15_layer: Vec<u8>,
+    sky_15_dims: (usize, usize),
     sky_dirty: bool,
     block_dirty: bool,
     /// Lowest layer the full evaluator would include. The empty layer right below is stamped opaque,
@@ -5947,7 +6555,7 @@ impl IncrementalMobFarmEvaluator {
             has_sky_light: env.dimension.has_sky_light(),
             want_ocean: env.ocean_monument && env.dimension == Dimension::Overworld,
             opacity,
-            occlusion: vec![0u32; total],
+            occ_id: vec![0u8; total],
             emit: vec![0u8; total],
             flags: vec![CF_AIR_DEFAULT; total],
             non_air: vec![0u8; total],
@@ -5956,16 +6564,20 @@ impl IncrementalMobFarmEvaluator {
             count_x: vec![0usize; size_x],
             count_y: vec![0usize; size_y],
             count_z: vec![0usize; size_z],
+            partial_count_y: vec![0usize; size_y],
             block_count: 0,
             emitter_count: 0,
             directional_count: 0,
             surfaces: Vec::new(),
+            surface_coords: Vec::new(),
             surface_pos: vec![-1i32; total],
             block_light: vec![0u8; total],
             sky_light: vec![0u8; total],
             buckets: Default::default(),
             col_sky: Vec::new(),
-            dark_scratch: Vec::new(),
+            col_down: Vec::new(),
+            sky_15_layer: Vec::new(),
+            sky_15_dims: (0, 0),
             sky_dirty: true,
             block_dirty: true,
             bottom_dy: 0,
@@ -6023,18 +6635,18 @@ impl IncrementalMobFarmEvaluator {
         if new_non_air == 0 && old_non_air == 0 {
             return;
         }
-        let (new_op, new_occ, new_emit, new_flags, new_water) = if new_non_air == 0 {
+        let (new_op, new_oid, new_emit, new_flags, new_water) = if new_non_air == 0 {
             (0, 0, 0, CF_AIR_DEFAULT, 0)
         } else {
-            let (op, emit, cf) = classify_world_logic_block(blk, self.water_opacity);
-            let occ = if (op & OP_DIRECTIONAL) != 0 { block_light_occlusion_mask(blk) } else { 0 };
-            (op & !OP_DIRECTIONAL, occ, emit, cf, blk.is_water() as u8)
+            let (op, emit, cf, oid) = classify_world_logic_block(blk, self.water_opacity);
+            (op, oid, emit, cf, blk.is_water() as u8)
         };
 
+        let dy_cell = (p.y - self.min.y) as usize;
         if old_non_air != new_non_air {
             self.non_air[idx] = new_non_air;
             let dx = (p.x - self.min.x) as usize;
-            let dy = (p.y - self.min.y) as usize;
+            let dy = dy_cell;
             let dz = (p.z - self.min.z) as usize;
             let col = dz * self.size_x + dx;
             let dy_i = dy as i32;
@@ -6067,12 +6679,19 @@ impl IncrementalMobFarmEvaluator {
             self.emit[idx] = new_emit;
             self.block_dirty = true;
         }
-        let old_occ = self.occlusion[idx];
-        if self.opacity[idx] != new_op || old_occ != new_occ {
-            self.directional_count -= (old_occ != 0) as usize;
-            self.directional_count += (new_occ != 0) as usize;
+        let old_oid = self.occ_id[idx];
+        if self.opacity[idx] != new_op || old_oid != new_oid {
+            if (old_oid != 0) != (new_oid != 0) {
+                if old_oid != 0 {
+                    self.directional_count -= 1;
+                    self.partial_count_y[dy_cell] -= 1;
+                } else {
+                    self.directional_count += 1;
+                    self.partial_count_y[dy_cell] += 1;
+                }
+            }
             self.opacity[idx] = new_op;
-            self.occlusion[idx] = new_occ;
+            self.occ_id[idx] = new_oid;
             self.sky_dirty = true;
             self.block_dirty = true;
         }
@@ -6085,11 +6704,14 @@ impl IncrementalMobFarmEvaluator {
             if new_surf {
                 self.surface_pos[idx] = self.surfaces.len() as i32;
                 self.surfaces.push(idx);
+                self.surface_coords.push(p.offset(Dir::Up));
             } else {
                 let at = self.surface_pos[idx] as usize;
                 let last_idx = self.surfaces.pop().unwrap();
+                let last_pos = self.surface_coords.pop().unwrap();
                 if at < self.surfaces.len() {
                     self.surfaces[at] = last_idx;
+                    self.surface_coords[at] = last_pos;
                     self.surface_pos[last_idx] = at as i32;
                 }
                 self.surface_pos[idx] = -1;
@@ -6152,10 +6774,10 @@ impl IncrementalMobFarmEvaluator {
                     }
                 }
                 if self.directional_count > 0 {
-                    run_light_bfs_padded_directional(
+                    run_light_bfs_padded_directional_inner::<false>(
                         &mut self.block_light,
                         &self.opacity,
-                        &self.occlusion,
+                        &self.occ_id,
                         &mut self.buckets,
                         self.stride_z,
                         self.stride_y,
@@ -6179,15 +6801,24 @@ impl IncrementalMobFarmEvaluator {
 
         if self.sky_dirty {
             if self.has_sky_light {
+                let top_non_air_ly = self.count_y.iter().rposition(|&c| c > 0).map_or(0, |dy| dy + 1);
                 if self.directional_count > 0 {
+                    let pmin_ly = self.partial_count_y.iter().position(|&c| c > 0).map_or(usize::MAX, |dy| dy + 1);
+                    let pmax_ly = self.partial_count_y.iter().rposition(|&c| c > 0).map_or(0, |dy| dy + 1);
                     fill_sky_light_and_bfs_padded_directional(
                         &mut self.sky_light,
                         &self.opacity,
-                        &self.occlusion,
+                        &self.occ_id,
                         &mut self.buckets,
                         &mut self.col_sky,
+                        &mut self.col_down,
+                        &mut self.sky_15_layer,
+                        &mut self.sky_15_dims,
                         self.min.y,
                         self.env.light_floor_y,
+                        top_non_air_ly,
+                        pmin_ly,
+                        pmax_ly,
                         self.size_x,
                         self.size_y,
                         self.size_z,
@@ -6198,9 +6829,11 @@ impl IncrementalMobFarmEvaluator {
                         &self.opacity,
                         &mut self.buckets,
                         &mut self.col_sky,
-                        &mut self.dark_scratch,
+                        &mut self.sky_15_layer,
+                        &mut self.sky_15_dims,
                         self.min.y,
                         self.env.light_floor_y,
+                        top_non_air_ly,
                         self.size_x,
                         self.size_y,
                         self.size_z,
@@ -6213,10 +6846,23 @@ impl IncrementalMobFarmEvaluator {
 
     /// Mobs that can spawn with their feet in cell `idx0` on top of surface `surf_idx` at block light
     /// `bl`, and whether the 3x3 ring around the feet stops spiders. Same rules as `evaluate_spawns_fast`.
-    fn spawn_mask_at(&self, surf_idx: usize, bl: u8) -> (u16, bool) {
+    #[inline]
+    fn spawn_mask_at_pos(&self, surf_idx: usize, pos: Pos, bl: u8) -> (u16, bool) {
         let idx0 = surf_idx + self.stride_y;
         let flags = &self.flags;
         if (flags[idx0] & CF_NON_BLOCKING) == 0 {
+            return (0, false);
+        }
+        let magma = (flags[surf_idx] & CF_MAGMA_SURF) != 0;
+        let sl_raw = self.sky_light[idx0];
+        let sl_spawn = sl_raw.saturating_sub(self.spawn_sky_darken);
+        let env = &self.env;
+        if env.dimension == Dimension::Overworld
+            && !env.slime_chunk
+            && env.world_seed.is_none()
+            && env.biome != Biome::Swamp
+            && (magma || bl > self.max_bl || sl_spawn > 7)
+        {
             return (0, false);
         }
         let (sy, sz) = (self.stride_y, self.stride_z);
@@ -6235,18 +6881,16 @@ impl IncrementalMobFarmEvaluator {
             ]
         };
         let spider_blocked = ring(idx0).iter().any(|f| f & CF_SPIDER_BLOCK != 0);
-        let magma = (flags[surf_idx] & CF_MAGMA_SURF) != 0;
-        let pos = self.pos_of(idx0);
-        let env = &self.env;
-        let slime_3x3x3_ok = !(pos.y < 40
+        let slime_3x3x3_ok = !(env.dimension == Dimension::Overworld
+            && !magma
             && clearance >= 2.04
             && !spider_blocked
-            && (env.slime_chunk || env.world_seed.is_some()))
+            && ((pos.y < 40 && (env.slime_chunk || env.world_seed.is_some()))
+                || (env.biome == Biome::Swamp && (51..=69).contains(&pos.y) && bl <= 7 && env.moon_brightness() > 0.0)))
             || (1..=2usize).all(|k| {
                 let base = idx0 + k * sy;
                 (ring(base).iter().fold(flags[base], |a, f| a & f) & CF_NON_BLOCKING) != 0
             });
-        let sl_spawn = self.sky_light[idx0].saturating_sub(self.spawn_sky_darken);
         let mut mask = spawn_mask_from_params(
             pos,
             magma,
@@ -6255,6 +6899,7 @@ impl IncrementalMobFarmEvaluator {
             slime_3x3x3_ok,
             bl,
             sl_spawn,
+            sl_raw == 15,
             self.max_bl,
             self.version,
             env,
@@ -6274,6 +6919,11 @@ impl IncrementalMobFarmEvaluator {
             mask &= MOB_WITHER_SKELETON;
         }
         (mask, spider_blocked)
+    }
+
+    fn spawn_mask_at(&self, surf_idx: usize, bl: u8) -> (u16, bool) {
+        let pos = self.pos_of(surf_idx + self.stride_y);
+        self.spawn_mask_at_pos(surf_idx, pos, bl)
     }
 
     /// Water cells of an ocean monument that guardians spawn in: `(position, rate multiplier)`.
@@ -6320,13 +6970,13 @@ impl IncrementalMobFarmEvaluator {
         let mut raw_total = 0.0;
         let mut raw_creeper = 0.0;
 
-        for &surf_idx in &self.surfaces {
+        for (si, &surf_idx) in self.surfaces.iter().enumerate() {
             let idx0 = surf_idx + self.stride_y;
-            let (mask, spider_blocked) = self.spawn_mask_at(surf_idx, self.block_light[idx0]);
+            let pos = self.surface_coords[si];
+            let (mask, spider_blocked) = self.spawn_mask_at_pos(surf_idx, pos, self.block_light[idx0]);
             if mask == 0 {
                 continue;
             }
-            let pos = self.pos_of(idx0);
             let hm_y = self.heightmap_y(pos, floor_y);
             let heightmap_span = (hm_y - floor_y + 1).max(1);
             let on_outer_edge =
@@ -6472,8 +7122,9 @@ impl IncrementalLightCoverEvaluator {
         &self.dark_cells
     }
 
-    /// Flood the light of one lantern and list the dark cells it reaches (with a level that matters).
-    fn flood_lantern(&mut self, start: usize) -> Vec<u32> {
+    /// Wave 20 Perf P0.4: Monomorphized local lantern BFS skipping `OCC_LUT` on non-partial builds
+    /// and gating bucket pushes on `nl > min_req.max(1)` (~40% fewer pushes!).
+    fn flood_lantern_inner<const DIRECTIONAL: bool>(&mut self, start: usize) -> Vec<u32> {
         self.cur_stamp = self.cur_stamp.wrapping_add(1);
         if self.cur_stamp == 0 {
             self.stamp.fill(0);
@@ -6482,7 +7133,8 @@ impl IncrementalLightCoverEvaluator {
         let st = self.cur_stamp;
         let (sz, sy) = (self.grid.stride_z, self.grid.stride_y);
         let min_req = self.min_req_bl;
-        for b in &mut self.buckets {
+        let push_min = min_req.max(1);
+        for b in &mut self.buckets[(push_min as usize + 1)..=15] {
             b.clear();
         }
         self.stamp[start] = st;
@@ -6492,13 +7144,14 @@ impl IncrementalLightCoverEvaluator {
         if self.dark_idx_at_voxel[start] >= 0 {
             reached.push(self.dark_idx_at_voxel[start] as u32);
         }
-        for level in ((min_req + 1).max(2)..=15u8).rev() {
+        for level in ((push_min + 1)..=15u8).rev() {
             while let Some(u) = self.buckets[level as usize].pop() {
                 let u = u as usize;
                 if self.local_light[u] != level {
                     continue;
                 }
-                let occ_u = self.grid.occlusion[u];
+                let oid_u = if DIRECTIONAL { self.grid.occ_id[u] } else { 0 };
+                let occ_u = if DIRECTIONAL && oid_u != 0 { OCC_LUT[oid_u as usize] } else { 0 };
                 for (v, su, sv) in [
                     (u - 1, OCC_WEST_SHIFT, OCC_EAST_SHIFT),
                     (u + 1, OCC_EAST_SHIFT, OCC_WEST_SHIFT),
@@ -6508,24 +7161,40 @@ impl IncrementalLightCoverEvaluator {
                     (u + sy, OCC_UP_SHIFT, OCC_DOWN_SHIFT),
                 ] {
                     let op = self.grid.opacity[v];
-                    if op >= 15 || (((occ_u >> su) | (self.grid.occlusion[v] >> sv)) & 0xF) == 0xF {
-                        continue;
-                    }
                     let nl = level.saturating_sub(op.max(1));
                     let first = self.stamp[v] != st;
                     if nl < min_req || (!first && nl <= self.local_light[v]) {
                         continue;
+                    }
+                    if DIRECTIONAL {
+                        let oid_v = self.grid.occ_id[v];
+                        if (oid_u | oid_v) != 0
+                            && (((occ_u >> su) | (OCC_LUT[oid_v as usize] >> sv)) & 0xF) == 0xF
+                        {
+                            continue;
+                        }
                     }
                     self.stamp[v] = st;
                     self.local_light[v] = nl;
                     if first && self.dark_idx_at_voxel[v] >= 0 {
                         reached.push(self.dark_idx_at_voxel[v] as u32);
                     }
-                    self.buckets[nl as usize].push(v as u32);
+                    if nl > push_min {
+                        self.buckets[nl as usize].push(v as u32);
+                    }
                 }
             }
         }
         reached
+    }
+
+    #[inline]
+    fn flood_lantern(&mut self, start: usize) -> Vec<u32> {
+        if self.grid.directional_count > 0 {
+            self.flood_lantern_inner::<true>(start)
+        } else {
+            self.flood_lantern_inner::<false>(start)
+        }
     }
 
     /// Dark cells so close to `spot` that a lantern there takes up space the mobs need.
@@ -6687,6 +7356,18 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(pga) = j.get("player_gold_armor").and_then(Json::as_bool) {
         env.player_gold_armor = pga;
     }
+    if let Some(b) = j.get("biome").and_then(Json::as_str).and_then(Biome::from_str) {
+        env.biome = b;
+    }
+    if let Some(mp) = j.get("moon_phase").and_then(Json::as_u64) {
+        env.moon_phase = (mp & 7) as u8;
+    }
+    if let Some(wh) = j.get("witch_hut").and_then(Json::as_bool) {
+        env.witch_hut = wh;
+    }
+    if let Some(po) = j.get("pillager_outpost").and_then(Json::as_bool) {
+        env.pillager_outpost = po;
+    }
     env
 }
 
@@ -6730,6 +7411,18 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if env.player_gold_armor {
         o.insert("player_gold_armor", Json::Bool(true));
+    }
+    if env.biome != Biome::Plains {
+        o.insert("biome", Json::Str(env.biome.as_str().to_string()));
+    }
+    if env.moon_phase != 0 {
+        o.insert("moon_phase", Json::Num(env.moon_phase as f64));
+    }
+    if env.witch_hut {
+        o.insert("witch_hut", Json::Bool(true));
+    }
+    if env.pillager_outpost {
+        o.insert("pillager_outpost", Json::Bool(true));
     }
     o
 }

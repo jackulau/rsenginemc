@@ -798,6 +798,7 @@ _KNOWN_MOB_IDS = {
     "zombie_villager", "fox", "turtle", "axolotl", "strider", "wolf", "armadillo",
     "dolphin", "sniffer", "squid", "glow_squid",
     "goat", "ocelot", "pufferfish",
+    "parrot", "rabbit",
 }
 
 _WAVE18_EFFECT_TICK_FIELDS: Tuple[Tuple[str, str, str], ...] = (
@@ -1137,6 +1138,88 @@ _FROG_VARIANT_TO_INT: Dict[str, int] = {v: k for k, v in _FROG_VARIANT_FROM_INT.
 
 _AXOLOTL_VARIANT_FROM_INT: Dict[int, str] = {0: "lucy", 1: "wild", 2: "gold", 3: "cyan", 4: "blue"}
 _AXOLOTL_VARIANT_TO_INT: Dict[str, int] = {v: k for k, v in _AXOLOTL_VARIANT_FROM_INT.items()}
+
+_PARROT_VARIANT_FROM_INT: Dict[int, str] = {0: "red_blue", 1: "blue", 2: "green", 3: "yellow_blue", 4: "gray"}
+_PARROT_VARIANT_TO_INT: Dict[str, int] = {v: k for k, v in _PARROT_VARIANT_FROM_INT.items()}
+
+_RABBIT_VARIANT_FROM_INT: Dict[int, str] = {
+    0: "brown",
+    1: "white",
+    2: "black",
+    3: "white_splotched",
+    4: "gold",
+    5: "salt",
+    99: "evil",
+}
+_RABBIT_VARIANT_TO_INT: Dict[str, int] = {v: k for k, v in _RABBIT_VARIANT_FROM_INT.items()}
+
+
+def _serialize_environment_nbt(env: Dict[str, Any]) -> Dict[str, Any]:
+    """Serialize an RSEngineMC WorldEnvironment dict into a compact NBT compound (lossless across formats)."""
+    comp: Dict[str, Any] = {}
+    if env.get("time_of_day") is not None:
+        comp["time_of_day"] = nbt_int(int(env["time_of_day"]) % 24000)
+    for sk in ("weather", "dimension", "biome", "difficulty"):
+        if env.get(sk) is not None and str(env[sk]).strip():
+            comp[sk] = nbt_str(str(env[sk]).strip().lower())
+    if env.get("moon_phase") is not None:
+        comp["moon_phase"] = nbt_int(int(env["moon_phase"]) % 8)
+    for bk in (
+        "witch_hut",
+        "pillager_outpost",
+        "slime_chunk",
+        "nether_fortress",
+        "ocean_monument",
+        "snowy",
+        "movable_block_entities",
+        "player_gold_armor",
+    ):
+        if bk in env and env[bk] is not None:
+            comp[bk] = nbt_byte(1 if bool(env[bk]) else 0)
+    for ik in ("light_floor_y", "random_tick_speed"):
+        if env.get(ik) is not None:
+            comp[ik] = nbt_int(int(env[ik]))
+    if env.get("world_seed") is not None:
+        comp["world_seed"] = nbt_long(int(env["world_seed"]))
+    if env.get("minecart_max_speed") is not None:
+        comp["minecart_max_speed"] = nbt_double(float(env["minecart_max_speed"]))
+    pp = env.get("player_pos")
+    if isinstance(pp, (list, tuple)) and len(pp) >= 3:
+        comp["player_pos"] = nbt_list(TAG_DOUBLE, [nbt_double(float(pp[0])), nbt_double(float(pp[1])), nbt_double(float(pp[2]))])
+    return comp
+
+
+def _parse_environment_nbt(comp: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse an `RSEngineEnvironment` NBT compound back into an RSEngineMC WorldEnvironment dict."""
+    env: Dict[str, Any] = {}
+    if comp.get("time_of_day") is not None:
+        env["time_of_day"] = int(comp["time_of_day"]) % 24000
+    for sk in ("weather", "dimension", "biome", "difficulty"):
+        if comp.get(sk) is not None and str(comp[sk]).strip():
+            env[sk] = str(comp[sk]).strip().lower()
+    if comp.get("moon_phase") is not None:
+        env["moon_phase"] = int(comp["moon_phase"]) % 8
+    for bk in (
+        "witch_hut",
+        "pillager_outpost",
+        "slime_chunk",
+        "nether_fortress",
+        "ocean_monument",
+        "snowy",
+        "movable_block_entities",
+        "player_gold_armor",
+    ):
+        if bk in comp and comp[bk] is not None:
+            env[bk] = bool(comp[bk])
+    for ik in ("light_floor_y", "random_tick_speed", "world_seed"):
+        if comp.get(ik) is not None:
+            env[ik] = int(comp[ik])
+    if comp.get("minecart_max_speed") is not None:
+        env["minecart_max_speed"] = float(comp["minecart_max_speed"])
+    pp = comp.get("player_pos")
+    if isinstance(pp, (list, tuple)) and len(pp) >= 3:
+        env["player_pos"] = [float(pp[0]), float(pp[1]), float(pp[2])]
+    return env
 
 _CAT_VARIANT_FROM_INT: Dict[int, str] = {
     0: "tabby",
@@ -1590,16 +1673,76 @@ def _parse_entity_nbt(
                 ent[ent_k] = float(ent_nbt[ent_k])
         if rot is not None:
             ent["rotation"] = rot
-    elif short in ("arrow", "ender_pearl", "wind_charge", "trident", "egg", "snowball", "fishing_bobber", "experience_bottle"):
-        ent = {"type": short, "pos": pos, "vel": vel}
+    elif short in ("arrow", "spectral_arrow", "ender_pearl", "wind_charge", "trident", "egg", "snowball", "fishing_bobber", "experience_bottle"):
+        is_spec_id = (short == "spectral_arrow")
+        norm_proj = "arrow" if is_spec_id else short
+        ent = {"type": norm_proj, "pos": pos, "vel": vel}
         if "inGround" in ent_nbt:
             ent["stuck"] = bool(ent_nbt["inGround"])
         fire_on = ("Fire" in ent_nbt and int(ent_nbt["Fire"]) > 0) or bool(ent_nbt.get("arrow_on_fire")) or bool(ent_nbt.get("on_fire"))
         if fire_on:
-            if short == "arrow":
+            if norm_proj == "arrow":
                 ent["arrow_on_fire"] = True
             else:
                 ent["on_fire"] = True
+        if norm_proj == "arrow":
+            if is_spec_id or ent_nbt.get("ArrowIsSpectral") or ent_nbt.get("arrow_is_spectral"):
+                ent["arrow_is_spectral"] = True
+            raw_pierce = ent_nbt.get("PierceLevel")
+            if raw_pierce is None:
+                raw_pierce = ent_nbt.get("arrow_piercing")
+            if raw_pierce is not None and int(raw_pierce) > 0:
+                ent["arrow_piercing"] = max(0, min(4, int(raw_pierce)))
+            raw_aeff = ent_nbt.get("arrow_effect") or ent_nbt.get("Potion")
+            if raw_aeff is None and isinstance(ent_nbt.get("item"), dict):
+                ic = ent_nbt["item"].get("components") if isinstance(ent_nbt["item"].get("components"), dict) else {}
+                pc = ic.get("minecraft:potion_contents") or ic.get("potion_contents")
+                if isinstance(pc, dict):
+                    raw_aeff = pc.get("potion")
+            if raw_aeff is not None and str(raw_aeff).strip():
+                ent["arrow_effect"] = _strip_ns(str(raw_aeff)).lower()
+        elif norm_proj == "trident":
+            imp_v: Optional[int] = None
+            loy_v: Optional[int] = None
+            chan_v: bool = bool(ent_nbt.get("TridentChanneling") or ent_nbt.get("channeling"))
+            if "TridentImpaling" in ent_nbt and int(ent_nbt["TridentImpaling"]) > 0:
+                imp_v = int(ent_nbt["TridentImpaling"])
+            elif "trident_impaling" in ent_nbt and int(ent_nbt["trident_impaling"]) > 0:
+                imp_v = int(ent_nbt["trident_impaling"])
+            if "TridentLoyalty" in ent_nbt and int(ent_nbt["TridentLoyalty"]) > 0:
+                loy_v = int(ent_nbt["TridentLoyalty"])
+            elif "trident_loyalty" in ent_nbt and int(ent_nbt["trident_loyalty"]) > 0:
+                loy_v = int(ent_nbt["trident_loyalty"])
+            tri_item = ent_nbt.get("item") if isinstance(ent_nbt.get("item"), dict) else (
+                ent_nbt.get("Trident") if isinstance(ent_nbt.get("Trident"), dict) else None
+            )
+            if isinstance(tri_item, dict):
+                t_comps = tri_item.get("components") if isinstance(tri_item.get("components"), dict) else {}
+                t_ench = t_comps.get("minecraft:enchantments") or t_comps.get("enchantments")
+                if isinstance(t_ench, dict):
+                    el = t_ench.get("levels") if isinstance(t_ench.get("levels"), dict) else t_ench
+                    if isinstance(el, dict):
+                        for ek, ev in el.items():
+                            ek_s = _strip_ns(str(ek)).lower()
+                            if ek_s == "impaling" and imp_v is None and int(ev) > 0:
+                                imp_v = int(ev)
+                            elif ek_s == "loyalty" and loy_v is None and int(ev) > 0:
+                                loy_v = int(ev)
+                            elif ek_s == "channeling" and int(ev) > 0:
+                                chan_v = True
+            if imp_v is not None and imp_v > 0:
+                ent["trident_impaling"] = max(0, min(5, imp_v))
+            if loy_v is not None and loy_v > 0:
+                ent["trident_loyalty"] = max(0, min(3, loy_v))
+            if chan_v:
+                ent["channeling"] = True
+            raw_op = ent_nbt.get("TridentOwnerPos") or ent_nbt.get("trident_owner_pos")
+            if isinstance(raw_op, (list, tuple)) and len(raw_op) >= 3:
+                ent["trident_owner_pos"] = [float(raw_op[0]), float(raw_op[1]), float(raw_op[2])]
+            if ent_nbt.get("TridentReturning") or ent_nbt.get("trident_returning"):
+                ent["trident_returning"] = True
+            if ent_nbt.get("TridentReturned") or ent_nbt.get("trident_returned"):
+                ent["trident_returned"] = True
         if rot is not None:
             ent["rotation"] = rot
     elif short == "boat" or short.endswith("_boat") or short == "chest_boat" or short.endswith("_chest_boat"):
@@ -1849,6 +1992,17 @@ def _parse_entity_nbt(
             ent["guardian_beam_ticks"] = int(ent_nbt["GuardianBeamTicks"])
         elif "guardian_beam_ticks" in ent_nbt and int(ent_nbt["guardian_beam_ticks"]) > 0:
             ent["guardian_beam_ticks"] = int(ent_nbt["guardian_beam_ticks"])
+        # Wave 20 living mob status / shield ticks
+        for nbt_k_w20, ent_k_w20 in (
+            ("ShieldRaisedTicks", "shield_raised_ticks"),
+            ("ShieldDisabledTicks", "shield_disabled_ticks"),
+            ("FatalPoisonTicks", "fatal_poison_ticks"),
+            ("HungerTicks", "hunger_ticks"),
+            ("MiningFatigueTicks", "mining_fatigue_ticks"),
+        ):
+            raw_w20 = ent_nbt.get(nbt_k_w20) if nbt_k_w20 in ent_nbt else ent_nbt.get(ent_k_w20)
+            if raw_w20 is not None and int(raw_w20) > 0:
+                ent[ent_k_w20] = int(raw_w20)
         # Mob variant NBT attributes (Creeper, Sheep, Mooshroom, Villager, Copper Golem, Slime/MagmaCube, Frog, Warden, Wither)
         if short == "creeper":
             if ent_nbt.get("powered") or ent_nbt.get("IsPowered"):
@@ -2014,14 +2168,87 @@ def _parse_entity_nbt(
             elif ent_nbt.get("Variant") is not None and str(ent_nbt["Variant"]).strip():
                 ent["variant"] = _strip_ns(str(ent_nbt["Variant"])).lower()
         elif short == "axolotl":
-            if ent_nbt.get("variant") is not None and str(ent_nbt["variant"]).strip():
-                ent["variant"] = _strip_ns(str(ent_nbt["variant"])).lower()
-            elif "Variant" in ent_nbt:
+            ax_v_int: Optional[int] = None
+            ax_v_str: Optional[str] = None
+            if ent_nbt.get("axolotl_variant") is not None:
+                raw_ax = ent_nbt["axolotl_variant"]
+                if isinstance(raw_ax, int) and not isinstance(raw_ax, bool):
+                    ax_v_int = max(0, min(4, raw_ax))
+                    ax_v_str = _AXOLOTL_VARIANT_FROM_INT.get(ax_v_int, str(ax_v_int))
+                else:
+                    s_ax = _strip_ns(str(raw_ax)).lower()
+                    if s_ax in _AXOLOTL_VARIANT_TO_INT:
+                        ax_v_int = _AXOLOTL_VARIANT_TO_INT[s_ax]
+                        ax_v_str = s_ax
+            if ax_v_int is None and "Variant" in ent_nbt:
                 v_raw = ent_nbt["Variant"]
                 if isinstance(v_raw, int) and not isinstance(v_raw, bool):
-                    ent["variant"] = _AXOLOTL_VARIANT_FROM_INT.get(v_raw, str(v_raw))
+                    ax_v_int = max(0, min(4, v_raw))
+                    ax_v_str = _AXOLOTL_VARIANT_FROM_INT.get(ax_v_int, str(ax_v_int))
                 else:
-                    ent["variant"] = _strip_ns(str(v_raw)).lower()
+                    s_ax = _strip_ns(str(v_raw)).lower()
+                    ax_v_str = s_ax
+                    if s_ax in _AXOLOTL_VARIANT_TO_INT:
+                        ax_v_int = _AXOLOTL_VARIANT_TO_INT[s_ax]
+            if ax_v_str is None and ent_nbt.get("variant") is not None and str(ent_nbt["variant"]).strip():
+                s_ax = _strip_ns(str(ent_nbt["variant"])).lower()
+                ax_v_str = s_ax
+                if s_ax in _AXOLOTL_VARIANT_TO_INT:
+                    ax_v_int = _AXOLOTL_VARIANT_TO_INT[s_ax]
+            if ax_v_str is not None:
+                ent["variant"] = ax_v_str
+            if ax_v_int is not None:
+                ent["axolotl_variant"] = ax_v_int
+            if "AxolotlDryTicks" in ent_nbt and int(ent_nbt["AxolotlDryTicks"]) > 0:
+                ent["axolotl_dry_ticks"] = int(ent_nbt["AxolotlDryTicks"])
+            elif "axolotl_dry_ticks" in ent_nbt and int(ent_nbt["axolotl_dry_ticks"]) > 0:
+                ent["axolotl_dry_ticks"] = int(ent_nbt["axolotl_dry_ticks"])
+            if "PlayDeadTicks" in ent_nbt and int(ent_nbt["PlayDeadTicks"]) > 0:
+                ent["play_dead_ticks"] = int(ent_nbt["PlayDeadTicks"])
+            elif "play_dead_ticks" in ent_nbt and int(ent_nbt["play_dead_ticks"]) > 0:
+                ent["play_dead_ticks"] = int(ent_nbt["play_dead_ticks"])
+        elif short == "allay":
+            if ent_nbt.get("AllayDancing") or ent_nbt.get("allay_dancing"):
+                ent["allay_dancing"] = True
+            raw_adc = ent_nbt.get("DuplicationCooldown") if "DuplicationCooldown" in ent_nbt else ent_nbt.get("allay_duplication_cooldown")
+            if raw_adc is not None and int(raw_adc) > 0:
+                ent["allay_duplication_cooldown"] = int(raw_adc)
+        elif short == "parrot":
+            if ent_nbt.get("ParrotTamed") or ent_nbt.get("parrot_tamed") or ent_nbt.get("Tamed") or ent_nbt.get("Owner"):
+                ent["parrot_tamed"] = True
+            if ent_nbt.get("ParrotDancing") or ent_nbt.get("parrot_dancing"):
+                ent["parrot_dancing"] = True
+            raw_pmk = ent_nbt.get("ParrotMimicKind") or ent_nbt.get("parrot_mimic_kind")
+            if raw_pmk is not None and str(raw_pmk).strip():
+                ent["parrot_mimic_kind"] = _strip_ns(str(raw_pmk)).lower()
+            if "Variant" in ent_nbt:
+                pv_raw = ent_nbt["Variant"]
+                if isinstance(pv_raw, int) and not isinstance(pv_raw, bool):
+                    ent["variant"] = _PARROT_VARIANT_FROM_INT.get(pv_raw, str(pv_raw))
+                else:
+                    ent["variant"] = _strip_ns(str(pv_raw)).lower()
+            elif ent_nbt.get("variant") is not None and str(ent_nbt["variant"]).strip():
+                ent["variant"] = _strip_ns(str(ent_nbt["variant"])).lower()
+        elif short == "rabbit":
+            raw_rv = None
+            for rvk in ("RabbitType", "rabbit_variant", "Variant", "variant"):
+                if rvk in ent_nbt and ent_nbt[rvk] is not None:
+                    raw_rv = ent_nbt[rvk]
+                    break
+            if raw_rv is not None:
+                if isinstance(raw_rv, int) and not isinstance(raw_rv, bool):
+                    rv_i = 99 if raw_rv == 99 else max(0, min(5, raw_rv))
+                    ent["rabbit_variant"] = rv_i
+                else:
+                    rv_s = _strip_ns(str(raw_rv)).lower()
+                    if rv_s in _RABBIT_VARIANT_TO_INT:
+                        ent["rabbit_variant"] = _RABBIT_VARIANT_TO_INT[rv_s]
+                    elif rv_s.isdigit():
+                        rv_n = int(rv_s)
+                        ent["rabbit_variant"] = 99 if rv_n == 99 else max(0, min(5, rv_n))
+            raw_mct = ent_nbt.get("MoreCarrotTicks") if "MoreCarrotTicks" in ent_nbt else ent_nbt.get("rabbit_more_carrot_ticks")
+            if raw_mct is not None and int(raw_mct) > 0:
+                ent["rabbit_more_carrot_ticks"] = int(raw_mct)
         elif short == "cat":
             if ent_nbt.get("variant") is not None and str(ent_nbt["variant"]).strip():
                 ent["variant"] = _strip_ns(str(ent_nbt["variant"])).lower()
@@ -2161,6 +2388,8 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
         mc_id = "minecraft:experience_orb"
     elif etype == "large_fireball":
         mc_id = "minecraft:fireball"
+    elif etype == "arrow" and ent.get("arrow_is_spectral"):
+        mc_id = "minecraft:spectral_arrow"
     elif etype in ("boat", "chest_boat"):
         wood = str(ent.get("wood") or "oak").lower()
         mc_id = f"minecraft:{wood}_{etype}"
@@ -2462,6 +2691,15 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             comp["Crackiness"] = nbt_str(str(ent["crackiness"]).strip().lower())
         if ent.get("guardian_beam_ticks") is not None and int(ent["guardian_beam_ticks"]) > 0:
             comp["GuardianBeamTicks"] = nbt_int(max(0, min(255, int(ent["guardian_beam_ticks"]))))
+        for ent_k_w20, nbt_k_w20 in (
+            ("shield_raised_ticks", "ShieldRaisedTicks"),
+            ("shield_disabled_ticks", "ShieldDisabledTicks"),
+            ("fatal_poison_ticks", "FatalPoisonTicks"),
+            ("hunger_ticks", "HungerTicks"),
+            ("mining_fatigue_ticks", "MiningFatigueTicks"),
+        ):
+            if ent.get(ent_k_w20) is not None and int(ent[ent_k_w20]) > 0:
+                comp[nbt_k_w20] = nbt_int(int(ent[ent_k_w20]))
         # Mob variant NBT attributes
         if mob_name == "creeper":
             if ent.get("powered") or ent.get("charged"):
@@ -2585,16 +2823,59 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
                     wv = f"minecraft:{wv}"
                 comp["variant"] = nbt_str(wv)
         elif mob_name == "axolotl":
-            if ent.get("variant") is not None and str(ent["variant"]).strip():
-                av_raw = ent["variant"]
+            av_raw = ent.get("axolotl_variant") if ent.get("axolotl_variant") is not None else ent.get("variant")
+            if av_raw is not None and str(av_raw).strip():
                 if isinstance(av_raw, int) and not isinstance(av_raw, bool):
-                    comp["Variant"] = nbt_int(av_raw)
+                    comp["Variant"] = nbt_int(max(0, min(4, av_raw)))
                 else:
                     av_s = _strip_ns(str(av_raw)).lower()
                     if av_s in _AXOLOTL_VARIANT_TO_INT:
                         comp["Variant"] = nbt_int(_AXOLOTL_VARIANT_TO_INT[av_s])
+                    elif av_s.isdigit():
+                        comp["Variant"] = nbt_int(max(0, min(4, int(av_s))))
                     else:
                         comp["variant"] = nbt_str(av_s)
+            if ent.get("axolotl_dry_ticks") is not None and int(ent["axolotl_dry_ticks"]) > 0:
+                comp["AxolotlDryTicks"] = nbt_int(int(ent["axolotl_dry_ticks"]))
+            if ent.get("play_dead_ticks") is not None and int(ent["play_dead_ticks"]) > 0:
+                comp["PlayDeadTicks"] = nbt_int(int(ent["play_dead_ticks"]))
+        elif mob_name == "allay":
+            if ent.get("allay_dancing"):
+                comp["AllayDancing"] = nbt_byte(1)
+            if ent.get("allay_duplication_cooldown") is not None and int(ent["allay_duplication_cooldown"]) > 0:
+                comp["DuplicationCooldown"] = nbt_int(int(ent["allay_duplication_cooldown"]))
+        elif mob_name == "parrot":
+            if ent.get("parrot_tamed"):
+                comp["ParrotTamed"] = nbt_byte(1)
+                comp["Tamed"] = nbt_byte(1)
+            if ent.get("parrot_dancing"):
+                comp["ParrotDancing"] = nbt_byte(1)
+            if ent.get("parrot_mimic_kind") is not None and str(ent["parrot_mimic_kind"]).strip():
+                comp["ParrotMimicKind"] = nbt_str(_strip_ns(str(ent["parrot_mimic_kind"])).lower())
+            if ent.get("variant") is not None and str(ent["variant"]).strip():
+                pv_raw = ent["variant"]
+                if isinstance(pv_raw, int) and not isinstance(pv_raw, bool):
+                    comp["Variant"] = nbt_int(max(0, min(4, pv_raw)))
+                else:
+                    pv_s = _strip_ns(str(pv_raw)).lower()
+                    if pv_s in _PARROT_VARIANT_TO_INT:
+                        comp["Variant"] = nbt_int(_PARROT_VARIANT_TO_INT[pv_s])
+                    else:
+                        comp["variant"] = nbt_str(pv_s)
+        elif mob_name == "rabbit":
+            rv_raw = ent.get("rabbit_variant") if ent.get("rabbit_variant") is not None else ent.get("variant")
+            if rv_raw is not None and str(rv_raw).strip():
+                if isinstance(rv_raw, int) and not isinstance(rv_raw, bool):
+                    comp["RabbitType"] = nbt_int(99 if rv_raw == 99 else max(0, min(5, rv_raw)))
+                else:
+                    rv_s = _strip_ns(str(rv_raw)).lower()
+                    if rv_s in _RABBIT_VARIANT_TO_INT:
+                        comp["RabbitType"] = nbt_int(_RABBIT_VARIANT_TO_INT[rv_s])
+                    elif rv_s.isdigit():
+                        rv_n = int(rv_s)
+                        comp["RabbitType"] = nbt_int(99 if rv_n == 99 else max(0, min(5, rv_n)))
+            if ent.get("rabbit_more_carrot_ticks") is not None and int(ent["rabbit_more_carrot_ticks"]) > 0:
+                comp["MoreCarrotTicks"] = nbt_int(int(ent["rabbit_more_carrot_ticks"]))
         elif mob_name == "cat":
             if ent.get("variant") is not None and str(ent["variant"]).strip():
                 cv = str(ent["variant"]).strip().lower()
@@ -2682,6 +2963,43 @@ def _serialize_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, float, float
             fire_raw_p = ent.get("arrow_on_fire") if ent.get("arrow_on_fire") is not None else ent.get("on_fire")
             fire_t_p = 100 if fire_raw_p is True else max(1, int(fire_raw_p))
             comp["Fire"] = nbt_short(fire_t_p)
+        if etype == "arrow":
+            if ent.get("arrow_piercing") is not None and int(ent["arrow_piercing"]) > 0:
+                comp["PierceLevel"] = nbt_byte(max(0, min(4, int(ent["arrow_piercing"]))))
+            if ent.get("arrow_is_spectral"):
+                comp["ArrowIsSpectral"] = nbt_byte(1)
+            if ent.get("arrow_effect") is not None and str(ent["arrow_effect"]).strip():
+                aeff_s = _strip_ns(str(ent["arrow_effect"])).lower()
+                comp["Potion"] = nbt_str(f"minecraft:{aeff_s}")
+        elif etype == "trident":
+            tri_enchs: Dict[str, Any] = {}
+            if ent.get("trident_impaling") is not None and int(ent["trident_impaling"]) > 0:
+                ti_v = max(0, min(5, int(ent["trident_impaling"])))
+                comp["TridentImpaling"] = nbt_byte(ti_v)
+                tri_enchs["minecraft:impaling"] = nbt_int(ti_v)
+            if ent.get("trident_loyalty") is not None and int(ent["trident_loyalty"]) > 0:
+                tl_v = max(0, min(3, int(ent["trident_loyalty"])))
+                comp["TridentLoyalty"] = nbt_byte(tl_v)
+                tri_enchs["minecraft:loyalty"] = nbt_int(tl_v)
+            if ent.get("channeling"):
+                comp["TridentChanneling"] = nbt_byte(1)
+                tri_enchs["minecraft:channeling"] = nbt_int(1)
+            if tri_enchs:
+                comp["item"] = {
+                    "id": nbt_str("minecraft:trident"),
+                    "count": nbt_int(1),
+                    "components": {"minecraft:enchantments": {"levels": tri_enchs}},
+                }
+            raw_top = ent.get("trident_owner_pos")
+            if isinstance(raw_top, (list, tuple)) and len(raw_top) >= 3:
+                comp["TridentOwnerPos"] = nbt_list(
+                    TAG_DOUBLE,
+                    [nbt_double(float(raw_top[0])), nbt_double(float(raw_top[1])), nbt_double(float(raw_top[2]))],
+                )
+            if ent.get("trident_returning"):
+                comp["TridentReturning"] = nbt_byte(1)
+            if ent.get("trident_returned"):
+                comp["TridentReturned"] = nbt_byte(1)
 
     # Common entity metadata
     cname = ent.get("custom_name")
@@ -4542,6 +4860,10 @@ def load_litematic(path: str | Path) -> Dict[str, Any]:
             }
             for (r_name, rox, roy, roz, rax, ray, raz) in region_meta
         ]
+    if isinstance(meta.get("RSEngineEnvironment"), dict):
+        env_parsed = _parse_environment_nbt(meta["RSEngineEnvironment"])
+        if env_parsed:
+            out["environment"] = env_parsed
     return out
 
 
@@ -4929,21 +5251,25 @@ def export_litematic(
             total_volume = enc_sx * enc_sy * enc_sz
             region_count = 1
 
+    meta_root: Dict[str, Any] = {
+        "Author": nbt_str("RSEngineMC"),
+        "Description": nbt_str("Exported by RSEngineMC"),
+        "EnclosingSize": {"x": nbt_int(enc_sx), "y": nbt_int(enc_sy), "z": nbt_int(enc_sz)},
+        "Name": nbt_str(cname),
+        "RegionCount": nbt_int(region_count),
+        "TimeCreated": nbt_long(now_ms),
+        "TimeModified": nbt_long(now_ms),
+        "TotalBlocks": nbt_int(total_non_air),
+        "TotalVolume": nbt_int(total_volume),
+    }
+    if isinstance(circuit.get("environment"), dict) and circuit["environment"]:
+        meta_root["RSEngineEnvironment"] = _serialize_environment_nbt(circuit["environment"])
+
     root: Dict[str, Any] = {
         "MinecraftDataVersion": nbt_int(4189),  # Minecraft Java 1.21.4
         "Version": nbt_int(7),
         "SubVersion": nbt_int(1),
-        "Metadata": {
-            "Author": nbt_str("RSEngineMC"),
-            "Description": nbt_str("Exported by RSEngineMC"),
-            "EnclosingSize": {"x": nbt_int(enc_sx), "y": nbt_int(enc_sy), "z": nbt_int(enc_sz)},
-            "Name": nbt_str(cname),
-            "RegionCount": nbt_int(region_count),
-            "TimeCreated": nbt_long(now_ms),
-            "TimeModified": nbt_long(now_ms),
-            "TotalBlocks": nbt_int(total_non_air),
-            "TotalVolume": nbt_int(total_volume),
-        },
+        "Metadata": meta_root,
         "Regions": regions_nbt,
     }
 
@@ -5184,6 +5510,10 @@ def load_schem(path: str | Path) -> Dict[str, Any]:
         out["pending_fluid_ticks"] = pending_fluid_ticks
     if biomes_out is not None:
         out["biomes"] = biomes_out
+    if isinstance(meta.get("RSEngineEnvironment"), dict):
+        env_parsed = _parse_environment_nbt(meta["RSEngineEnvironment"])
+        if env_parsed:
+            out["environment"] = env_parsed
     return out
 
 
@@ -5241,6 +5571,10 @@ def _parse_structure_nbt_root(root: Dict[str, Any], name: str = "structure") -> 
         out["waterlogged"] = sorted([x, y, z] for (x, y, z) in waterlogged_set)
     if entities:
         out["entities"] = entities
+    if isinstance(root.get("RSEngineEnvironment"), dict):
+        env_parsed = _parse_environment_nbt(root["RSEngineEnvironment"])
+        if env_parsed:
+            out["environment"] = env_parsed
     return out
 
 
@@ -5346,6 +5680,8 @@ def save_structure_nbt(circuit: Dict[str, Any], out_path: str | Path) -> Path:
         "blocks": nbt_list(TAG_COMPOUND, nbt_blocks),
         "entities": nbt_list(TAG_COMPOUND, nbt_entities),
     }
+    if isinstance(circuit.get("environment"), dict) and circuit["environment"]:
+        root["RSEngineEnvironment"] = _serialize_environment_nbt(circuit["environment"])
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(write_nbt_bytes("", root, compress=True))
@@ -7270,6 +7606,30 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             fire_raw_bp = ent.get("arrow_on_fire") if ent.get("arrow_on_fire") is not None else ent.get("on_fire")
             fire_t_bp = 100 if fire_raw_bp is True else max(1, int(fire_raw_bp))
             comp["Fire"] = nbt_short(fire_t_bp)
+        if etype == "arrow":
+            if ent.get("arrow_piercing") is not None and int(ent["arrow_piercing"]) > 0:
+                comp["PierceLevel"] = nbt_byte(max(0, min(4, int(ent["arrow_piercing"]))))
+            if ent.get("arrow_is_spectral"):
+                comp["ArrowIsSpectral"] = nbt_byte(1)
+            if ent.get("arrow_effect") is not None and str(ent["arrow_effect"]).strip():
+                comp["Potion"] = nbt_str(f"minecraft:{_strip_ns(str(ent['arrow_effect'])).lower()}")
+        elif etype == "trident":
+            if ent.get("trident_impaling") is not None and int(ent["trident_impaling"]) > 0:
+                comp["TridentImpaling"] = nbt_byte(max(0, min(5, int(ent["trident_impaling"]))))
+            if ent.get("trident_loyalty") is not None and int(ent["trident_loyalty"]) > 0:
+                comp["TridentLoyalty"] = nbt_byte(max(0, min(3, int(ent["trident_loyalty"]))))
+            if ent.get("channeling"):
+                comp["TridentChanneling"] = nbt_byte(1)
+            raw_top_b = ent.get("trident_owner_pos")
+            if isinstance(raw_top_b, (list, tuple)) and len(raw_top_b) >= 3:
+                comp["TridentOwnerPos"] = nbt_list(
+                    TAG_FLOAT,
+                    [nbt_float(float(raw_top_b[0])), nbt_float(float(raw_top_b[1])), nbt_float(float(raw_top_b[2]))],
+                )
+            if ent.get("trident_returning"):
+                comp["TridentReturning"] = nbt_byte(1)
+            if ent.get("trident_returned"):
+                comp["TridentReturned"] = nbt_byte(1)
     elif etype == "mob":
         mob_name = _strip_ns(str(ent.get("mob") or "sheep")).lower()
         if ent.get("health") is not None:
@@ -7446,6 +7806,15 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
             comp["Crackiness"] = nbt_str(str(ent["crackiness"]).strip().lower())
         if ent.get("guardian_beam_ticks") is not None and int(ent["guardian_beam_ticks"]) > 0:
             comp["GuardianBeamTicks"] = nbt_int(max(0, min(255, int(ent["guardian_beam_ticks"]))))
+        for ent_k_w20, nbt_k_w20 in (
+            ("shield_raised_ticks", "ShieldRaisedTicks"),
+            ("shield_disabled_ticks", "ShieldDisabledTicks"),
+            ("fatal_poison_ticks", "FatalPoisonTicks"),
+            ("hunger_ticks", "HungerTicks"),
+            ("mining_fatigue_ticks", "MiningFatigueTicks"),
+        ):
+            if ent.get(ent_k_w20) is not None and int(ent[ent_k_w20]) > 0:
+                comp[nbt_k_w20] = nbt_int(int(ent[ent_k_w20]))
         # Mob variant NBT attributes
         if mob_name == "creeper":
             if ent.get("powered") or ent.get("charged"):
@@ -7560,11 +7929,59 @@ def _serialize_bedrock_entity_nbt(ent: Dict[str, Any], offset: Tuple[float, floa
                 wv = _strip_ns(str(ent["variant"])).lower()
                 comp["variant"] = nbt_str(f"minecraft:{wv}")
         elif mob_name == "axolotl":
+            av_raw_b = ent.get("axolotl_variant") if ent.get("axolotl_variant") is not None else ent.get("variant")
+            if av_raw_b is not None and str(av_raw_b).strip():
+                if isinstance(av_raw_b, int) and not isinstance(av_raw_b, bool):
+                    av_i_b = max(0, min(4, av_raw_b))
+                    comp["Variant"] = nbt_int(av_i_b)
+                    comp["variant"] = nbt_str(_AXOLOTL_VARIANT_FROM_INT.get(av_i_b, str(av_i_b)))
+                else:
+                    av_s = _strip_ns(str(av_raw_b)).lower()
+                    if av_s in _AXOLOTL_VARIANT_TO_INT:
+                        comp["Variant"] = nbt_int(_AXOLOTL_VARIANT_TO_INT[av_s])
+                    elif av_s.isdigit():
+                        comp["Variant"] = nbt_int(max(0, min(4, int(av_s))))
+                    comp["variant"] = nbt_str(av_s)
+            if ent.get("axolotl_dry_ticks") is not None and int(ent["axolotl_dry_ticks"]) > 0:
+                comp["AxolotlDryTicks"] = nbt_int(int(ent["axolotl_dry_ticks"]))
+            if ent.get("play_dead_ticks") is not None and int(ent["play_dead_ticks"]) > 0:
+                comp["PlayDeadTicks"] = nbt_int(int(ent["play_dead_ticks"]))
+        elif mob_name == "allay":
+            if ent.get("allay_dancing"):
+                comp["AllayDancing"] = nbt_byte(1)
+            if ent.get("allay_duplication_cooldown") is not None and int(ent["allay_duplication_cooldown"]) > 0:
+                comp["DuplicationCooldown"] = nbt_int(int(ent["allay_duplication_cooldown"]))
+        elif mob_name == "parrot":
+            if ent.get("parrot_tamed"):
+                comp["ParrotTamed"] = nbt_byte(1)
+                comp["Tamed"] = nbt_byte(1)
+            if ent.get("parrot_dancing"):
+                comp["ParrotDancing"] = nbt_byte(1)
+            if ent.get("parrot_mimic_kind") is not None and str(ent["parrot_mimic_kind"]).strip():
+                comp["ParrotMimicKind"] = nbt_str(_strip_ns(str(ent["parrot_mimic_kind"])).lower())
             if ent.get("variant") is not None and str(ent["variant"]).strip():
-                av_s = _strip_ns(str(ent["variant"])).lower()
-                if av_s in _AXOLOTL_VARIANT_TO_INT:
-                    comp["Variant"] = nbt_int(_AXOLOTL_VARIANT_TO_INT[av_s])
-                comp["variant"] = nbt_str(av_s)
+                pv_raw_b = ent["variant"]
+                if isinstance(pv_raw_b, int) and not isinstance(pv_raw_b, bool):
+                    comp["Variant"] = nbt_int(max(0, min(4, pv_raw_b)))
+                else:
+                    pv_s_b = _strip_ns(str(pv_raw_b)).lower()
+                    if pv_s_b in _PARROT_VARIANT_TO_INT:
+                        comp["Variant"] = nbt_int(_PARROT_VARIANT_TO_INT[pv_s_b])
+                    comp["variant"] = nbt_str(pv_s_b)
+        elif mob_name == "rabbit":
+            rv_raw_b = ent.get("rabbit_variant") if ent.get("rabbit_variant") is not None else ent.get("variant")
+            if rv_raw_b is not None and str(rv_raw_b).strip():
+                if isinstance(rv_raw_b, int) and not isinstance(rv_raw_b, bool):
+                    comp["RabbitType"] = nbt_int(99 if rv_raw_b == 99 else max(0, min(5, rv_raw_b)))
+                else:
+                    rv_s_b = _strip_ns(str(rv_raw_b)).lower()
+                    if rv_s_b in _RABBIT_VARIANT_TO_INT:
+                        comp["RabbitType"] = nbt_int(_RABBIT_VARIANT_TO_INT[rv_s_b])
+                    elif rv_s_b.isdigit():
+                        rv_nb = int(rv_s_b)
+                        comp["RabbitType"] = nbt_int(99 if rv_nb == 99 else max(0, min(5, rv_nb)))
+            if ent.get("rabbit_more_carrot_ticks") is not None and int(ent["rabbit_more_carrot_ticks"]) > 0:
+                comp["MoreCarrotTicks"] = nbt_int(int(ent["rabbit_more_carrot_ticks"]))
         elif mob_name == "cat":
             if ent.get("variant") is not None and str(ent["variant"]).strip():
                 cv = _strip_ns(str(ent["variant"])).lower()
@@ -7772,6 +8189,8 @@ def save_mcstructure(circuit: Dict[str, Any], out_path: str | Path) -> Path:
             },
         },
     }
+    if isinstance(circuit.get("environment"), dict) and circuit["environment"]:
+        root["RSEngineEnvironment"] = _serialize_environment_nbt(circuit["environment"])
 
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -7908,6 +8327,10 @@ def load_mcstructure(path: str | Path) -> Dict[str, Any]:
         out["entities"] = entities
     if has_world_origin:
         out["we_offset"] = [int(world_origin_raw[0]), int(world_origin_raw[1]), int(world_origin_raw[2])]
+    if isinstance(root.get("RSEngineEnvironment"), dict):
+        env_parsed = _parse_environment_nbt(root["RSEngineEnvironment"])
+        if env_parsed:
+            out["environment"] = env_parsed
     return out
 
 
@@ -8002,6 +8425,7 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
     inv_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     waterlogged_set: set = set()
     entities: List[Dict[str, Any]] = []
+    parsed_env: Optional[Dict[str, Any]] = None
     stats = {
         "setblock": 0,
         "fill": 0,
@@ -8045,6 +8469,15 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
             continue
         if line.startswith("#"):
             stats["comments"] += 1
+            if line.lower().startswith("# rsforge:environment "):
+                raw_env_json = line[len("# rsforge:environment ") :].strip()
+                if raw_env_json:
+                    try:
+                        env_obj = json.loads(raw_env_json)
+                        if isinstance(env_obj, dict) and env_obj:
+                            parsed_env = env_obj
+                    except Exception:
+                        pass
             continue
         if line.startswith("/"):
             line = line[1:].lstrip()
@@ -8452,6 +8885,8 @@ def _parse_mcfunction_with_stats(text: str, name: str = "mcfunction") -> Tuple[D
         out["waterlogged"] = norm_wl
     if norm_ents:
         out["entities"] = norm_ents
+    if parsed_env:
+        out["environment"] = parsed_env
     stats["min_origin"] = [int(min_x), int(min_y), int(min_z)]
     if (int(min_x), int(min_y), int(min_z)) != (0, 0, 0):
         out["we_offset"] = [int(min_x), int(min_y), int(min_z)]

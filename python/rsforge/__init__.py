@@ -30,6 +30,7 @@ from .dsl import (
     patch_circuit_blocks,
     replace_blocks,
     rotate_circuit,
+    sta_markdown,
     tile_circuit,
     transform_circuit_dict,
     translate_circuit,
@@ -95,6 +96,8 @@ from .mc_server import (
 )
 from .visualizer import (
     PHASE_META,
+    format_cannon_report,
+    format_mace_report,
     format_waveform_ascii,
     render_chunk_footprint_svg,
     render_contact_sheet_svg,
@@ -142,6 +145,7 @@ __all__ = [
     "crop_circuit",
     "replace_blocks",
     "normalize_origin",
+    "sta_markdown",
     "measure_propagation_matrix",
     "export_vcd",
     "parse_vcd",
@@ -198,6 +202,8 @@ __all__ = [
     "render_waveform_diff_svg",
     "render_wiring_schematic_svg",
     "format_waveform_ascii",
+    "format_cannon_report",
+    "format_mace_report",
     "HeadedVerificationRequiredError",
     "MinecraftServer",
     "MineflayerBot",

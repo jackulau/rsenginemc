@@ -109,6 +109,9 @@ pub fn list_templates() -> Vec<(&'static str, &'static str)> {
         ("lingering_creeper_evoker_arena", "Lingering Potion & Dragon Breath AreaEffectCloud Lab, Autonomous Proximity-Fuse Status Creeper + Ocelot Corridor, and Evoker 16-Fang/5+8 Ring, 3-Vex Starvation, Wololo & Totem of Undying Arena"),
         ("bee_goat_ravager_village_ranch", "Bee Nectar Crop-Fertilization & Campfire-Pacified vs Dispenser Beehive Bench, Goat Ramming & #snaps_goat_horn Collector, and Ravager 40-GT Shield-Stun Roar + Valid-Headroom Villager/Golem Ranch"),
         ("bedrock_cauldron_bookshelf_pufferfish_lab", "Bedrock vs Java Potion Cauldron & 16/32/64 Tipped-Arrow Dipping Station, Chiseled Bookshelf 6-Slot Lock & Lectern Page Encoder, and Silent Wireless Pufferfish Hitbox-Expansion Proximity Detector"),
+        ("jukebox_allay_parrot_duplicator", "Jukebox Song-Timer (Fixed Idle-Torch Re-Light) + Allay Amethyst Duplication Stage, Parrot Dance/Mimicry & Java-vs-Bedrock Cookie Test, Rabbit Carrot-Garden Raider, and Living vs Hydrated Coral Drying Bench"),
+        ("axolotl_guardian_trident_arena", "Axolotl Bucket Dispenser & Guardian Underwater Assist-Regen/Play-Dead Tank, Crossbow Piercing + Spectral Arrow (Java vs Bedrock) & Shield Axe-Disable Arena, and Impaling/Loyalty Trident Lane"),
+        ("swamp_husk_snowgolem_biome_lab", "Swamp Full-Moon Slime & Biome Spawn Matrix, Automatic Jungle-Log Cocoa Bean Harvester (3x Mature Drop), Husk 2-Stage Water Drowning Chamber, Snow Golem Trail/Melt Lab, and XP Orb Mending Collector"),
     ]
 }
 
@@ -217,6 +220,9 @@ pub fn get_template(name: &str) -> Result<Circuit, String> {
         "lingering_creeper_evoker_arena" => Ok(build_lingering_creeper_evoker_arena()),
         "bee_goat_ravager_village_ranch" => Ok(build_bee_goat_ravager_village_ranch()),
         "bedrock_cauldron_bookshelf_pufferfish_lab" => Ok(build_bedrock_cauldron_bookshelf_pufferfish_lab()),
+        "jukebox_allay_parrot_duplicator" => Ok(build_jukebox_allay_parrot_duplicator()),
+        "axolotl_guardian_trident_arena" => Ok(build_axolotl_guardian_trident_arena()),
+        "swamp_husk_snowgolem_biome_lab" => Ok(build_swamp_husk_snowgolem_biome_lab()),
         other => Err(format!("unknown template '{}'", other)),
     }
 }
@@ -2807,17 +2813,20 @@ pub fn build_qc_tree_farm_utf() -> Circuit {
     // Put (2,3,5) Solid strongly powered by Repeater(3,3,5, West): directly powers NoteBlock(2,2,5) below -> Observer(2,2,4, South) ->?
     // Even simpler: Repeater(3,3,5, West) strongly powers Solid(2,3,5) -> powers Dust(1,3,5) on Solid(1,2,5) -> steps down to Dust(1,2,4) on Solid(1,1,4) -> Repeater(2,2,4, East)? No, into Solid(2,2,4) -> Repeater(2,2,3)? No, Repeater(2,2,4, North) facing North into Solid(2,2,3)!
     // Let's trace: (2,3,5) Solid [strong] -> Dust(1,3,5) [on Solid(1,2,5)] -> Dust(1,2,4) [on Solid(1,1,4), climbs down Solid(1,2,5)!] -> Dust(2,2,4) [on Solid(2,1,4)] -> Wait: Repeater(2,2,4, North) reads rear (2,2,5)! So put Dust(1,2,5)? No, put Dust(1,3,5) -> Dust(1,2,6) -> Dust(2,2,6) -> Dust(2,2,5) -> Repeater(2,2,4, North) -> Solid(2,2,3)!
+    // Lower rail (y=2): Grounded West-side route from Dust(1,3,5) down onto y=2 (keeping Solid(2,2,4) intact
+    // beneath Repeater(2,3,4) so ZERO diodes float!), driving Solid(2,2,3) via Repeater(1,2,3, East) (+2 GT identical!).
     c.set(Pos::new(1, 1, 5), Block::solid());
     c.set(Pos::new(1, 2, 5), Block::solid());
     c.set(Pos::new(1, 3, 5), Block::dust());
-    c.set(Pos::new(1, 1, 6), Block::solid());
-    c.set(Pos::new(1, 2, 6), Block::dust());
-    c.set(Pos::new(2, 1, 6), Block::solid());
-    c.set(Pos::new(2, 2, 6), Block::dust());
-    c.set(Pos::new(2, 1, 5), Block::solid());
-    c.set(Pos::new(2, 2, 5), Block::dust());
+    c.set(Pos::new(0, 1, 5), Block::solid());
+    c.set(Pos::new(0, 2, 5), Block::dust());
+    c.set(Pos::new(0, 1, 4), Block::solid());
+    c.set(Pos::new(0, 2, 4), Block::dust());
+    c.set(Pos::new(0, 1, 3), Block::solid());
+    c.set(Pos::new(0, 2, 3), Block::dust());
+    c.set(Pos::new(1, 1, 3), Block::solid());
+    c.set(Pos::new(1, 2, 3), Block::Repeater { facing: Dir::East, delay: 1, powered: false, locked: false });
     c.set(Pos::new(2, 1, 4), Block::solid());
-    c.set(Pos::new(2, 2, 4), Block::Repeater { facing: Dir::North, delay: 1, powered: false, locked: false });
     c.set(Pos::new(2, 2, 3), Block::solid()); // Directly powers Piston(3,2,3) AND QC-powers Piston(3,1,3)!
     c.set(Pos::new(2, 1, 3), Block::NoteBlock { powered: false, note: 0 }); // Updates Piston(3,1,3) when (2,2,3) powers -> instant QC!
 
@@ -3549,7 +3558,7 @@ pub fn build_shulker_box_unloader_1wide() -> Circuit {
     c.set(Pos::new(4, 3, 1), Block::Comparator { facing: Dir::East, mode: ComparatorMode::Compare, output: 1 });
     c.set(Pos::new(5, 3, 1), Block::solid());
     c.set(Pos::new(5, 4, 1), Block::Torch { attached: Dir::Down, lit: false });
-    c.set(Pos::new(4, 4, 1), Block::Repeater { facing: Dir::West, delay: 1, powered: false, locked: false });
+    c.set(Pos::new(4, 4, 1), Block::Observer { facing: Dir::East, powered: false });
     c.set(Pos::new(3, 4, 1), Block::Piston { facing: Dir::Down, sticky: false, extended: false });
     c.set(Pos::new(5, 2, 1), Block::Piston { facing: Dir::Down, sticky: true, extended: true });
     c.set(Pos::new(5, 1, 1), Block::PistonHead { facing: Dir::Down, sticky: true });
@@ -4390,10 +4399,13 @@ pub fn build_slime_chunk_farm_lcg() -> Circuit {
         c.set(Pos::new(2, 1, z), Block::custom("deepslate_bricks", BTreeMap::new()));
         c.set(Pos::new(2, 2, z), Block::custom("magma_block", BTreeMap::new()));
     }
-    // Rail power + bumpers + unload station at (1,0,1) -> Barrel (1,0,0)
-    c.set(Pos::new(0, 1, 4), Block::RedstoneBlock);
+    // Rail power + bumpers + unload station at (1,0,1) -> Barrel (1,0,0), with grounded y=-1 sub-plinth under y=0 recess!
+    c.set(Pos::new(2, 1, 4), Block::RedstoneBlock);
     c.set(Pos::new(1, 1, 0), Block::custom("deepslate_bricks", BTreeMap::new()));
     c.set(Pos::new(1, 1, 8), Block::custom("deepslate_bricks", BTreeMap::new()));
+    for &(px, pz) in &[(0, 0), (1, 0), (1, 1), (2, 1)] {
+        c.set(Pos::new(px, -1, pz), Block::custom("deepslate_bricks", BTreeMap::new()));
+    }
     c.set(
         Pos::new(1, 0, 1),
         Block::Hopper {
@@ -8658,5 +8670,207 @@ pub fn build_bedrock_cauldron_bookshelf_pufferfish_lab() -> Circuit {
     c.add_output("OUT_LECTERN_SS", Pos::new(7, 1, 6), PortKind::Analog);
     c.add_output("OUT_LECTERN_PULSE", Pos::new(6, 1, 5), PortKind::Digital);
     c.add_output("OUT_PUFFER_DETECT", Pos::new(14, 1, 3), PortKind::Digital);
+    c
+}
+
+/// Template #104 (Wave 20): Jukebox Song-Timer (Fixed Idle-Torch Re-Light), Allay Amethyst Duplication,
+/// Parrot Dance/Mimicry & Java-vs-Bedrock Cookie Test, Rabbit Carrot-Garden Raider, and Coral Drying Bench.
+pub fn build_jukebox_allay_parrot_duplicator() -> Circuit {
+    use std::collections::BTreeMap;
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("jukebox_allay_parrot_duplicator");
+    fill_floor(&mut c, 0, 0, 15, 7);
+
+    // Zone 1 (x=0..=5): Dropper -> Jukebox -> Idle Torch + Dancing Allay & Mimicking Parrot
+    c.set(Pos::new(0, 1, 3), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 3), Block::Dropper { facing: Dir::East, items: 1, triggered: false });
+    let mut drop_inv = Inventory::new(9);
+    drop_inv.set_slot(0, Some(ItemStack::new("music_disc_13", 1)));
+    c.set_inventory(Pos::new(1, 1, 3), drop_inv);
+
+    let mut jp = BTreeMap::new();
+    jp.insert("has_record".into(), "false".into());
+    jp.insert("playing".into(), "false".into());
+    jp.insert("song_ticks".into(), "20".into());
+    c.set(Pos::new(2, 1, 3), Block::custom("jukebox", jp));
+    c.set_inventory(Pos::new(2, 1, 3), Inventory::new(1));
+    // Wall torch attached to Jukebox East face: ON when idle/finished, OFF while playing!
+    c.set(Pos::new(3, 1, 3), Block::Torch { attached: Dir::West, lit: true });
+
+    // Allay & Parrot within 3-block dance radius of Jukebox (2,1,3)
+    c.add_entity([2.5, 1.4, 5.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Allay, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([4.5, 1.02, 4.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Parrot, health: 6.0, max_health: 6.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    // Penned Creeper within 20 blocks so Parrot mimics "creeper"
+    for &(gx, gz) in &[(4, 0), (5, 1), (4, 2), (3, 1)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    c.add_entity([4.5, 1.02, 1.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Creeper, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Zone 2 (x=7..=10): Rabbit Carrot-Garden Raider + Observer -> CopperBulb
+    c.set(Pos::new(7, 1, 3), Block::solid());
+    let mut fm_p = BTreeMap::new();
+    fm_p.insert("moisture".into(), "7".into());
+    c.set(Pos::new(8, 1, 3), Block::custom("farmland", fm_p));
+    let mut car_p = BTreeMap::new();
+    car_p.insert("age".into(), "7".into());
+    c.set(Pos::new(8, 2, 3), Block::custom("carrots", car_p));
+    c.set(Pos::new(9, 1, 3), Block::solid());
+    c.set(Pos::new(9, 2, 3), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(10, 1, 3), Block::solid());
+    c.set(Pos::new(10, 2, 3), Block::CopperBulb { lit: false, powered: false });
+    c.add_entity([7.5, 2.02, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Rabbit, health: 3.0, max_health: 3.0, sheared: false, baby: false, ai_timer: 5, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Zone 3 (x=12..=15): Dry Coral Drying Observer + Hydrated Control Coral
+    c.set(Pos::new(13, 1, 3), Block::custom("tube_coral_block", BTreeMap::new()));
+    c.set(Pos::new(14, 1, 3), Block::Observer { facing: Dir::West, powered: false });
+    c.set(Pos::new(15, 1, 3), Block::CopperBulb { lit: false, powered: false });
+
+    c.set(Pos::new(12, 1, 6), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(13, 1, 6), Block::custom("brain_coral_block", BTreeMap::new()));
+    for &(gx, gz) in &[(11, 6), (12, 5), (12, 7)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+    }
+
+    c.add_input("PLAY_DISC", Pos::new(0, 1, 3), PortKind::Digital);
+    c.add_output("JUKEBOX_IDLE_TORCH", Pos::new(3, 1, 3), PortKind::Digital);
+    c.add_output("RABBIT_RAID_DETECTED", Pos::new(10, 2, 3), PortKind::Digital);
+    c.add_output("CORAL_DRIED", Pos::new(15, 1, 3), PortKind::Digital);
+    c
+}
+
+/// Template #105 (Wave 20): Axolotl Bucket Dispenser & Guardian Underwater Combat Tank,
+/// Crossbow Piercing + Spectral Arrow (Java vs Bedrock) & Shield Arena, and Impaling/Loyalty Trident Lane.
+pub fn build_axolotl_guardian_trident_arena() -> Circuit {
+    use std::collections::BTreeMap;
+    use crate::storage::{Inventory, ItemStack};
+    let mut c = Circuit::new("axolotl_guardian_trident_arena");
+    fill_floor(&mut c, 0, 0, 15, 7);
+
+    // Zone 1 (x=0..=5): Glass-walled Water Tank + Axolotl-Bucket Dispenser + Guardian
+    for x in 1..=6 {
+        c.set(Pos::new(x, 1, 1), Block::Glass);
+        c.set(Pos::new(x, 2, 1), Block::Glass);
+        c.set(Pos::new(x, 1, 5), Block::Glass);
+        c.set(Pos::new(x, 2, 5), Block::Glass);
+    }
+    for z in 2..=4 {
+        c.set(Pos::new(6, 1, z), Block::Glass);
+        c.set(Pos::new(6, 2, z), Block::Glass);
+        if z != 3 {
+            c.set(Pos::new(1, 1, z), Block::Glass);
+        }
+        c.set(Pos::new(1, 2, z), Block::Glass);
+    }
+    for x in 2..=5 {
+        for z in 2..=4 {
+            c.set(Pos::new(x, 1, z), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        }
+    }
+    c.set(Pos::new(0, 1, 3), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 3), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Items, items: 1, triggered: false });
+    let mut ax_inv = Inventory::new(9);
+    ax_inv.set_slot(0, Some(ItemStack::new("axolotl_bucket", 1)));
+    c.set_inventory(Pos::new(1, 1, 3), ax_inv);
+    c.add_entity([4.5, 1.1, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Guardian, health: 30.0, max_health: 30.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Zone 2 (x=7..=15): Spectral Arrow Dispenser + Piercing/Shield Mob Range + Target Block
+    c.set(Pos::new(7, 1, 3), Block::solid());
+    c.set(Pos::new(7, 2, 3), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(8, 1, 3), Block::solid());
+    c.set(Pos::new(8, 2, 3), Block::Dispenser { facing: Dir::East, payload: DispenserPayload::Arrows, items: 16, triggered: false });
+    let mut sp_inv = Inventory::new(9);
+    sp_inv.set_slot(0, Some(ItemStack::new("spectral_arrow", 16)));
+    c.set_inventory(Pos::new(8, 2, 3), sp_inv);
+    c.add_entity([10.5, 1.02, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Zombie, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([12.5, 1.02, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Husk, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.set(Pos::new(14, 1, 3), Block::solid());
+    c.set(Pos::new(14, 2, 3), Block::Target { power: 0 });
+    c.set(Pos::new(15, 1, 3), Block::solid());
+    c.set(Pos::new(15, 2, 3), Block::CopperBulb { lit: false, powered: false });
+
+    // Blue Axolotl display pool at z=6
+    c.set(Pos::new(2, 1, 6), Block::Glass);
+    c.set(Pos::new(4, 1, 6), Block::Glass);
+    c.set(Pos::new(3, 1, 7), Block::Glass);
+    c.set(Pos::new(3, 1, 6), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    let ax_id = c.add_entity([3.5, 1.1, 6.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Axolotl, health: 14.0, max_health: 14.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    let mut ax_meta = EntityMeta::default();
+    ax_meta.axolotl_variant = 4;
+    c.entity_meta.insert(ax_id, ax_meta);
+
+    c.add_input("DISPENSE_AXOLOTL", Pos::new(0, 1, 3), PortKind::Digital);
+    c.add_input("FIRE_SPECTRAL", Pos::new(7, 2, 3), PortKind::Digital);
+    c.add_output("TARGET_HIT", Pos::new(15, 2, 3), PortKind::Digital);
+    let _ = BTreeMap::<String, String>::new();
+    c
+}
+
+/// Template #106 (Wave 20): Swamp Full-Moon Slime & Biome Spawn Matrix, Automatic Jungle-Log Cocoa Harvester,
+/// Husk 2-Stage Water Drowning Chamber, Snow Golem Trail/Melt Lab, and XP Orb Mending Collector.
+pub fn build_swamp_husk_snowgolem_biome_lab() -> Circuit {
+    use std::collections::BTreeMap;
+    use crate::storage::Inventory;
+    use crate::world_logic::{Biome, WorldEnvironment};
+    let mut c = Circuit::new("swamp_husk_snowgolem_biome_lab");
+    fill_floor(&mut c, 0, 0, 15, 7);
+    c.environment = Some(WorldEnvironment {
+        biome: Biome::Swamp,
+        moon_phase: 0, // Full Moon (1.0 brightness)
+        time_of_day: 18_000,
+        ..WorldEnvironment::default()
+    });
+
+    // Zone 1 (x=0..=5): Piston Jungle-Log Cocoa Harvester (mature age=2 -> 3x cocoa_beans -> Hopper -> Barrel)
+    c.set(Pos::new(0, 1, 3), Block::solid());
+    c.set(Pos::new(0, 2, 3), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(1, 1, 3), Block::solid());
+    c.set(Pos::new(1, 2, 3), Block::Piston { facing: Dir::East, sticky: true, extended: false });
+    c.set(Pos::new(2, 2, 3), Block::custom("jungle_log", BTreeMap::new()));
+    let mut coco_p = BTreeMap::new();
+    coco_p.insert("facing".into(), "west".into());
+    coco_p.insert("age".into(), "2".into());
+    c.set(Pos::new(3, 2, 3), Block::custom("cocoa", coco_p));
+    c.set(Pos::new(3, 1, 3), Block::Hopper { facing: Dir::East, locked: false, cooldown: 0, items: 0 });
+    c.set_inventory(Pos::new(3, 1, 3), Inventory::new(5));
+    c.set(Pos::new(4, 1, 3), Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+    c.set_inventory(Pos::new(4, 1, 3), Inventory::new(27));
+
+    // Zone 2 (x=7..=9): Husk 2-Stage Water Drowning Tank (Husk -> Zombie -> Drowned)
+    for &(gx, gz) in &[(7, 3), (9, 3), (8, 2), (8, 4)] {
+        c.set(Pos::new(gx, 1, gz), Block::Glass);
+        c.set(Pos::new(gx, 2, gz), Block::Glass);
+    }
+    c.set(Pos::new(8, 1, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.set(Pos::new(8, 2, 3), Block::Fluid { kind: FluidKind::Water, level: 0 });
+    c.add_entity([8.5, 1.02, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::Husk, health: 20.0, max_health: 20.0, sheared: false, baby: false, ai_timer: 10, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+
+    // Zone 3 (x=11..=15): Snow Golem Snow-Trail / Hot-Biome Melt Lab + XP Orb Mending Collector
+    c.add_entity([13.5, 1.02, 3.5], [0.0, 0.0, 0.0], EntityKind::Mob {
+        mob_type: MobKind::SnowGolem, health: 4.0, max_health: 4.0, sheared: false, baby: false, ai_timer: 5, fall_distance: 0.0, hurt_cooldown: 0, on_fire: 0,
+    });
+    c.add_entity([12.5, 1.2, 6.0], [0.0, 0.0, 0.0], EntityKind::XpOrb { value: 3 });
+    c.add_entity([12.75, 1.2, 6.0], [0.0, 0.0, 0.0], EntityKind::XpOrb { value: 4 });
+
+    c.add_input("HARVEST_COCOA", Pos::new(0, 2, 3), PortKind::Digital);
+    c.add_output("COCOA_BARREL", Pos::new(4, 1, 3), PortKind::Analog);
     c
 }

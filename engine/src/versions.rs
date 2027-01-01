@@ -202,6 +202,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
+                has_spectral_arrows: false,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_5 => VersionRules {
                 version: self,
@@ -274,6 +276,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
+                has_spectral_arrows: false,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_8 => VersionRules {
                 version: self,
@@ -346,6 +350,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
+                has_spectral_arrows: false,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_11 => VersionRules {
                 version: self,
@@ -418,6 +424,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: false,
                 has_pufferfish: false,
+                has_spectral_arrows: true,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_13 => VersionRules {
                 version: self,
@@ -490,6 +498,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: false,
                 has_pufferfish: true,
+                has_spectral_arrows: true,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_16 => VersionRules {
                 version: self,
@@ -562,6 +572,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: false,
                 has_pufferfish: true,
+                has_spectral_arrows: true,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_18 => VersionRules {
                 version: self,
@@ -634,6 +646,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: true,
                 has_pufferfish: true,
+                has_spectral_arrows: true,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Java1_21
             | MinecraftVersion::Java1_21_4
@@ -709,6 +723,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: false,
                 has_chiseled_bookshelf: true,
                 has_pufferfish: true,
+                has_spectral_arrows: true,
+                bedrock_impaling_wet: false,
             },
             MinecraftVersion::Bedrock1_21 => VersionRules {
                 version: self,
@@ -781,6 +797,8 @@ impl MinecraftVersion {
                 bedrock_iron_golem_rules: true, // Bedrock: >=10 villagers, >=20 beds, >=75% worked (no Java 3-villager panic shortcut)!
                 has_chiseled_bookshelf: true,
                 has_pufferfish: true,
+                has_spectral_arrows: false,  // Spectral Arrows (Glowing) are Java-exclusive!
+                bedrock_impaling_wet: true,  // Bedrock Impaling boosts damage vs ANY wet/rain-exposed mob!
             },
         }
     }
@@ -919,4 +937,8 @@ pub struct VersionRules {
     pub has_chiseled_bookshelf: bool,
     /// True in Java 1.13+ & Bedrock 1.21: Pufferfish 3-stage proximity hitbox expansion & sting.
     pub has_pufferfish: bool,
+    /// True in Java 1.9/1.11–26.1; FALSE on pre-1.9 Java AND Bedrock (Spectral Arrows apply Glowing only on Java!).
+    pub has_spectral_arrows: bool,
+    /// True ONLY on Bedrock 1.21: Trident Impaling applies bonus damage to ANY mob in water or rain (Java = aquatic mobs only!).
+    pub bedrock_impaling_wet: bool,
 }

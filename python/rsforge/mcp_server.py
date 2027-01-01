@@ -1417,19 +1417,20 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "world.optimize",
         "namespace": "world",
-        "summary": "Hill-climb world-logic goals (`spawn_proof`, `mob_farm`) with minimal block changes.",
-        "signature": "rs.world.optimize(circuit, objective='spawn_proof', version=None, environment=None, steps=200, seed=42) -> dict",
+        "summary": "Optimize Minecraft world-logic objectives (`spawn_proof`, `min_lights`, `mob_farm`, `mob_farm_patch`, `crop_layout`) with minimal block changes.",
+        "signature": "rs.world.optimize(circuit, objective='spawn_proof', version=None, environment=None, steps=None, seed=42, allow_replace_blocks=False) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or store key.",
-            "objective": "'spawn_proof' (0 dark cells with fewest lights/slabs) or 'mob_farm' (0 roof leaks + max spawns/hr).",
+            "objective": "'spawn_proof' | 'min_lights' | 'mob_farm' | 'mob_farm_patch' | 'crop_layout'.",
             "version": "Optional Minecraft version.",
             "environment": "Optional WorldEnvironment dict.",
-            "steps": "Hill-climb steps (default 200).",
+            "steps": "Optional search steps (None = objective-aware engine default: 200 spawn_proof, 1500 crop_layout, 8000 mob_farm, 15000 min_lights).",
             "seed": "Deterministic RNG seed (default 42).",
+            "allow_replace_blocks": "For `min_lights`, allow replacing non-protected blocks with lanterns (default False).",
         },
-        "returns": "Dict with objective, evaluations, blocks_changed, initial_spawn_proof, best_spawn_proof, initial_mob_farm, best_mob_farm, best_circuit.",
-        "tags": ["spawn_proof", "lighting", "mob_farm", "hill_climb"],
-        "example": "opt = rs.world.optimize(room, objective='spawn_proof', steps=160)\nrs.store['proofed'] = opt['best_circuit']\nopt['best_spawn_proof']",
+        "returns": "Dict with objective, evaluations, blocks_changed, initial_spawn_proof, best_spawn_proof, initial_mob_farm, best_mob_farm, initial_crop_layout, best_crop_layout, initial_min_lights, best_min_lights, history, best_circuit.",
+        "tags": ["spawn_proof", "min_lights", "lighting", "mob_farm", "mob_farm_patch", "crop_layout", "hill_climb"],
+        "example": "opt = rs.world.optimize(room, objective='min_lights')\nrs.store['lit'] = opt['best_circuit']\nopt['best_min_lights']",
     },
     {
         "name": "world.spawn_proof",
@@ -1483,7 +1484,7 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "optimize.hill_climb",
         "namespace": "optimize",
         "summary": "Synthesize or compact/speed-up a redstone circuit under formal equivalence proof.",
-        "signature": "rs.optimize.hill_climb(circuit, spec=None, objective='balanced', strategy='hybrid', steps=1200, restarts=2, seed=42, versions=None, version=None, tile_stride=None, editable_bounds=None, vectors=None, settle_ticks=24) -> dict",
+        "signature": "rs.optimize.hill_climb(circuit, spec=None, objective='balanced', strategy='hybrid', steps=1200, restarts=2, seed=42, versions=None, version=None, tile_stride=None, editable_bounds=None, vectors=None, settle_ticks=None) -> dict",
         "params": {
             "circuit": "Circuit dict/builder/store key.",
             "spec": "Target Boolean/analog spec (or pass vectors).",
@@ -1493,7 +1494,7 @@ API_CATALOG: List[Dict[str, Any]] = [
             "restarts": "Multi-start count.",
             "seed": "RNG seed.",
             "versions": "Optional list of Minecraft versions that must all remain verified.",
-            "settle_ticks": "Optional settle ticks per vector (default 24).",
+            "settle_ticks": "Optional settle ticks per vector (default None = engine dynamic default_settle_ticks).",
         },
         "returns": "Dict with elapsed_ms, evaluations, pruned_blocks, initial_metrics, best_metrics, pareto_front, best_circuit.",
         "tags": ["compact", "synthesize", "anneal", "pareto"],
@@ -1502,12 +1503,42 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "optimize.tnt_cannon",
         "namespace": "optimize",
-        "summary": "Hill-climb a TNT cannon's delays & propellant to hit a 3D target with 0 self-damage.",
-        "signature": "rs.optimize.tnt_cannon(circuit, target, steps=40, fire_port='FIRE', total_ticks=140, seed=42) -> dict",
-        "params": {"circuit": "Cannon circuit.", "target": "3-tuple (x, y, z).", "steps": "Optimization steps."},
-        "returns": "Dict with initial_dist, best_dist, best_impact_pos, self_damage, best_circuit.",
-        "tags": ["ballistics", "cannon", "tnt"],
-        "example": "rs.optimize.tnt_cannon(rs.templates.get('tnt_cannon'), (24.0, 2.0, 1.5), steps=25)",
+        "summary": "Optimize a TNT cannon's repeater delays & propellant TNT charges (with restarts, exhaustive search, out-of-reach diagnostics, block diff & shot log) under hard zero self-damage.",
+        "signature": "rs.optimize.tnt_cannon(circuit, target, steps=40, fire_port='FIRE', total_ticks=140, seed=42, max_charge_tnt=None, min_charge_tnt=1, restarts=3, exhaustive=False, max_shots_logged=64, reach_tolerance=3.0) -> dict",
+        "params": {
+            "circuit": "Cannon circuit dict/builder/store key.",
+            "target": "3-tuple `(x, y, z)` impact coordinate.",
+            "steps": "Optimization steps per restart (default 40).",
+            "fire_port": "Trigger input port name (default `'FIRE'`).",
+            "total_ticks": "Ballistic flight simulation horizon in GT (default 140).",
+            "seed": "Deterministic RNG seed (default 42).",
+            "max_charge_tnt": "Optional maximum charge TNT blocks allowed in the barrel.",
+            "min_charge_tnt": "Minimum charge TNT blocks in the barrel (default 1).",
+            "restarts": "Number of stochastic random restarts (default 3).",
+            "exhaustive": "Enumerate all distinct charge/repeater settings when small enough (default False).",
+            "max_shots_logged": "Maximum shot telemetry records returned in `shots` (default 64).",
+            "reach_tolerance": "Miss-distance threshold in blocks below which target is reachable (default 3.0).",
+        },
+        "returns": "Dict with initial_dist, best_dist, best_impact_pos, self_damage, evaluations, out_of_reach, out_of_reach_reason, furthest_impact_pos, furthest_range, exhaustive_used, changes, shots, best_circuit.",
+        "tags": ["ballistics", "cannon", "tnt", "physics", "exhaustive"],
+        "example": "rs.optimize.tnt_cannon(rs.templates.get('tnt_cannon'), (24.0, 2.0, 1.5), steps=25, exhaustive=True)",
+    },
+    {
+        "name": "optimize.mace_loadout",
+        "namespace": "optimize",
+        "summary": "Compute smallest one-shot drop heights, best enchantment choice, and damage-vs-height curves across unenchanted, Breach I-IV, and Density I-V Maces.",
+        "signature": "rs.optimize.mace_loadout(target_health=20.0, armor=20.0, armor_toughness=12.0, protection=16, max_height=64, allow_crit=True) -> dict",
+        "params": {
+            "target_health": "Target mob/player health in half-hearts (default 20.0).",
+            "armor": "Target armor points 0..30 (default 20.0 = full diamond/netherite).",
+            "armor_toughness": "Target armor toughness 0..20 (alias `toughness`, default 12.0 = full netherite).",
+            "protection": "Total Protection EPF points 0..20 (default 16 = Prot IV x4).",
+            "max_height": "Maximum drop height in blocks 2..512 (default 64).",
+            "allow_crit": "Include 1.5x falling critical hit multiplier (alias `critical`, default True).",
+        },
+        "returns": "Dict with target_health, armor, toughness, protection_points, critical, max_height, best_choice, best_min_one_shot_height, loadouts, damage_curve.",
+        "tags": ["mace", "breach", "density", "combat", "loadout", "damage", "optimize"],
+        "example": "rs.optimize.mace_loadout(target_health=20.0, armor=20.0, armor_toughness=12.0, protection=16, max_height=64, allow_crit=True)",
     },
     # timeline
     {
@@ -1833,16 +1864,17 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.damage_mob",
         "namespace": "timeline",
-        "summary": "Deal `amount` damage to a mob entity on an open timeline (triggers drops, Infested/Oozing/Weaving/Wind Charged effects, Creaking resin).",
-        "signature": "rs.timeline.damage_mob(timeline_id: int, entity_id: int, amount=1.0) -> dict",
+        "summary": "Deal `amount` damage to a mob entity on an open timeline (optional `is_axe=True` disables raised shields for 100 GT; triggers drops, Infested/Oozing/Weaving/Wind Charged, Creaking resin).",
+        "signature": "rs.timeline.damage_mob(timeline_id: int, entity_id: int, amount=1.0, is_axe=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "entity_id": "Entity ID of the target mob.",
             "amount": "Damage amount in half-hearts (default 1.0).",
+            "is_axe": "Optional True for axe strike that disables a raised Shield for 100 GT.",
         },
-        "returns": "Dict with damage/death/resin/potion-effect result and updated TimelineState.",
-        "tags": ["mob", "damage", "combat", "creaking", "resin", "infested", "oozing", "timeline"],
-        "example": "rs.timeline.damage_mob(tid, 1, amount=4.0)",
+        "returns": "Dict with damage/death/shield/resin/potion-effect result and updated TimelineState.",
+        "tags": ["mob", "damage", "combat", "shield", "axe", "creaking", "resin", "infested", "oozing", "timeline"],
+        "example": "rs.timeline.damage_mob(tid, 1, amount=4.0, is_axe=True)",
     },
     {
         "name": "timeline.subticks_filtered",
@@ -1889,17 +1921,18 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.equip_mob",
         "namespace": "timeline",
-        "summary": "Equip an armor/helmet/boots item (e.g. `iron_helmet`, `carved_pumpkin`, `diamond_boots` with optional `frost_walker_level`) onto a living mob on an open timeline.",
-        "signature": "rs.timeline.equip_mob(timeline_id: int, entity_id: int, item: str, frost_walker_level=None) -> dict",
+        "summary": "Equip an armor/helmet/boots/shield item (e.g. `iron_helmet`, `carved_pumpkin`, `diamond_boots`, `shield` with optional `shield_raised=True`) onto a living mob on an open timeline.",
+        "signature": "rs.timeline.equip_mob(timeline_id: int, entity_id: int, item: str, frost_walker_level=None, shield_raised=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "entity_id": "Entity ID of the target mob.",
-            "item": "Minecraft item ID (e.g. `'iron_helmet'`, `'golden_helmet'`, `'diamond_boots'`, `'carved_pumpkin'`).",
+            "item": "Minecraft item ID (e.g. `'iron_helmet'`, `'golden_helmet'`, `'diamond_boots'`, `'carved_pumpkin'`, `'shield'`).",
             "frost_walker_level": "Optional Frost Walker enchantment level (e.g. 1 or 2) when equipping boots.",
+            "shield_raised": "Optional True/False to raise or lower an equipped Shield (5 GT warmup before blocking).",
         },
-        "returns": "Dict with equipped armor/durability and updated TimelineState.",
-        "tags": ["mob", "equip", "helmet", "boots", "frost_walker", "armor", "sunlight", "timeline"],
-        "example": "rs.timeline.equip_mob(tid, 1, 'diamond_boots', frost_walker_level=2)",
+        "returns": "Dict with equipped armor/shield/durability and updated TimelineState.",
+        "tags": ["mob", "equip", "helmet", "boots", "shield", "frost_walker", "armor", "sunlight", "timeline"],
+        "example": "rs.timeline.equip_mob(tid, 1, 'shield', shield_raised=True)",
     },
     {
         "name": "timeline.set_mob_immunity",
@@ -2223,6 +2256,94 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with combat outcome, spawned entities, and mob state.",
         "tags": ["evoker", "ravager", "goat", "pufferfish", "combat", "timeline"],
         "example": "rs.timeline.trigger_mob_combat(tid, eid, action='cast_spell', spell='fangs', target_pos=[5.0, 1.0, 0.5])",
+    },
+    {
+        "name": "timeline.feed_mob",
+        "namespace": "timeline",
+        "summary": "Feed `item` to a mob on an open timeline (dancing Allay + `amethyst_shard` duplication, Parrot + seeds tame or `cookie` fatal poison).",
+        "signature": "rs.timeline.feed_mob(timeline_id: int, entity_id: int, item: str) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Target mob entity ID.",
+            "item": "Item ID (e.g. `'amethyst_shard'`, `'wheat_seeds'`, `'cookie'`).",
+        },
+        "returns": "Dict with ok, duplicated_entity_id?, parrot_tamed?, fatal_poison_ticks?, alive, state.",
+        "tags": ["allay", "parrot", "feed", "duplication", "tame", "cookie", "timeline"],
+        "example": "rs.timeline.feed_mob(tid, allay_id, 'amethyst_shard')",
+    },
+    {
+        "name": "timeline.bucket_mob",
+        "namespace": "timeline",
+        "summary": "Scoop an aquatic mob (Axolotl, Pufferfish, etc.) into a bucket or release it at `pos` preserving variant metadata.",
+        "signature": "rs.timeline.bucket_mob(timeline_id: int, action='scoop', entity_id=None, pos=None, mob_type=None, variant=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "action": "'scoop' or 'release' (default 'scoop').",
+            "entity_id": "Entity ID to scoop when action='scoop'.",
+            "pos": "3D release position `[x, y, z]` when action='release'.",
+            "mob_type": "Mob kind to release (e.g. `'axolotl'`, `'pufferfish'`).",
+            "variant": "Optional variant index (0..4 for Axolotl) or name (`'lucy'`, `'blue'`, etc.).",
+        },
+        "returns": "Dict with ok, item?, entity_id?, variant?, state.",
+        "tags": ["axolotl", "bucket", "scoop", "release", "aquatic", "timeline"],
+        "example": "rs.timeline.bucket_mob(tid, action='release', pos=[2.5, 1.0, 2.5], mob_type='axolotl', variant=4)",
+    },
+    {
+        "name": "timeline.launch_trident",
+        "namespace": "timeline",
+        "summary": "Launch a thrown Trident projectile with optional Impaling I-V, Loyalty I-III, Channeling, and `owner_pos` return target.",
+        "signature": "rs.timeline.launch_trident(timeline_id: int, pos, vel, impaling=None, loyalty=None, channeling=None, owner_pos=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "3D launch position `[x, y, z]`.",
+            "vel": "3D initial velocity `[vx, vy, vz]`.",
+            "impaling": "Optional Impaling enchantment level `1..5`.",
+            "loyalty": "Optional Loyalty enchantment level `1..3`.",
+            "channeling": "Optional Channeling flag during thunderstorms.",
+            "owner_pos": "Optional `[x, y, z]` owner return coordinate for Loyalty tridents.",
+        },
+        "returns": "Dict with ok, entity_id, impaling, loyalty, state.",
+        "tags": ["trident", "impaling", "loyalty", "channeling", "projectile", "combat", "timeline"],
+        "example": "rs.timeline.launch_trident(tid, [0.5, 1.5, 0.5], [1.2, 0.1, 0.0], impaling=5, loyalty=3, owner_pos=[0.5, 1.5, 0.5])",
+    },
+    {
+        "name": "timeline.shoot_crossbow",
+        "namespace": "timeline",
+        "summary": "Shoot a Crossbow bolt/arrow with optional Piercing I-IV, Spectral glowing outline, tipped `arrow_effect`, or `on_fire`.",
+        "signature": "rs.timeline.shoot_crossbow(timeline_id: int, pos, vel, piercing=None, spectral=None, arrow_effect=None, on_fire=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "pos": "3D launch position `[x, y, z]`.",
+            "vel": "3D initial velocity `[vx, vy, vz]`.",
+            "piercing": "Optional Piercing enchantment level `1..4` (pierces shields and up to N+1 targets).",
+            "spectral": "Optional True for Spectral Arrow (applies Glowing for 200 GT).",
+            "arrow_effect": "Optional tipped arrow potion effect name.",
+            "on_fire": "Optional True for flaming arrow.",
+        },
+        "returns": "Dict with ok, entity_id, piercing, spectral, state.",
+        "tags": ["crossbow", "piercing", "spectral", "arrow", "shield", "projectile", "timeline"],
+        "example": "rs.timeline.shoot_crossbow(tid, [0.5, 1.5, 0.5], [2.0, 0.0, 0.0], piercing=4, spectral=True)",
+    },
+    {
+        "name": "timeline.set_environment",
+        "namespace": "timeline",
+        "summary": "Mutate live WorldEnvironment (`biome`, `moon_phase` 0..7, `weather`, `time_of_day`, `difficulty`, `witch_hut`, `pillager_outpost`, `player_pos`, `player_mending_damage`) on an open timeline.",
+        "signature": "rs.timeline.set_environment(timeline_id: int, biome=None, moon_phase=None, weather=None, time_of_day=None, difficulty=None, witch_hut=None, pillager_outpost=None, player_pos=None, player_mending_damage=None) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "biome": "Optional biome (`plains`, `swamp`, `desert`, `snowy_plains`, `mushroom_fields`, `deep_dark`, `jungle`, `badlands`, `savanna`).",
+            "moon_phase": "Optional moon phase `0..7` (0=full moon, 4=new moon).",
+            "weather": "Optional weather (`clear`, `rain`, `thunder`).",
+            "time_of_day": "Optional world tick `0..23999`.",
+            "difficulty": "Optional difficulty (`peaceful`, `easy`, `normal`, `hard`).",
+            "witch_hut": "Optional Swamp Witch Hut structure flag.",
+            "pillager_outpost": "Optional Pillager Outpost structure flag.",
+            "player_pos": "Optional `[x, y, z]` player position.",
+            "player_mending_damage": "Optional player Mending gear damage counter.",
+        },
+        "returns": "Dict with ok, biome, moon_phase, weather, time_of_day, state.",
+        "tags": ["environment", "biome", "moon_phase", "witch_hut", "pillager_outpost", "weather", "timeline"],
+        "example": "rs.timeline.set_environment(tid, biome='swamp', moon_phase=0, witch_hut=True)",
     },
     {
         "name": "timeline.parse_vcd",
@@ -3303,7 +3424,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "circuit_id": {"type": "string"},
                 "spec": {"type": "string", "description": "e.g. 'Y = A ^ B', 'S = A ^ B; C = A & B', 'Y = sub(A, B)'"},
-                "settle_ticks": {"type": "integer", "default": 24},
+                "settle_ticks": {"type": "integer", "description": "Optional settle ticks per vector (omit for dynamic engine default_settle_ticks)."},
                 "require_drc": {"type": "boolean", "default": True},
                 "version": {"type": "string"},
             },
@@ -3318,7 +3439,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "circuit_id": {"type": "string"},
                 "spec": {"type": "string"},
-                "settle_ticks": {"type": "integer", "default": 24},
+                "settle_ticks": {"type": "integer", "description": "Optional settle ticks (omit for dynamic engine default_settle_ticks)."},
                 "version": {"type": "string"},
             },
         },
@@ -3360,7 +3481,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
             "required": ["circuit_id"],
             "properties": {
                 "circuit_id": {"type": "string"},
-                "settle_ticks": {"type": "integer", "default": 24},
+                "settle_ticks": {"type": "integer", "description": "Optional settle ticks (omit for dynamic engine default_settle_ticks)."},
                 "all_pairs": {"type": "boolean", "default": False},
                 "version": {"type": "string"},
             },
@@ -3399,7 +3520,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "steps": {"type": "integer", "default": 1200},
                 "restarts": {"type": "integer", "default": 2},
                 "seed": {"type": "integer", "default": 42},
-                "settle_ticks": {"type": "integer", "default": 24},
+                "settle_ticks": {"type": "integer", "description": "Optional settle ticks per vector (omit for dynamic engine default_settle_ticks)."},
                 "tile_stride": {"type": "array", "items": {"type": "integer"}},
                 "editable_bounds": {"type": "object", "description": "Optional {'min': [x,y,z], 'max': [x,y,z]} or [[x0,y0,z0],[x1,y1,z1]]."},
                 "version": {"type": "string"},
@@ -3422,7 +3543,7 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "circuit_id": {"type": "string"},
                 "spec": {"type": "string"},
                 "versions": {"type": "array", "items": {"type": "string"}},
-                "settle_ticks": {"type": "integer", "default": 24},
+                "settle_ticks": {"type": "integer", "description": "Optional settle ticks per vector (omit for dynamic engine default_settle_ticks)."},
             },
         },
     },
@@ -3486,9 +3607,11 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
                 "target_health": {"type": "number", "default": 20.0},
                 "armor": {"type": "number", "default": 20.0},
                 "toughness": {"type": "number", "default": 12.0},
+                "armor_toughness": {"type": "number", "description": "Alias for toughness."},
                 "protection": {"type": "integer", "default": 16},
                 "max_height": {"type": "integer", "default": 64},
                 "critical": {"type": "boolean", "default": True},
+                "allow_crit": {"type": "boolean", "description": "Alias for critical."},
             },
         },
     },
@@ -8297,7 +8420,7 @@ class _RsOptimizeNs:
         tile_stride: Optional[Tuple[int, int, int]] = None,
         editable_bounds: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = None,
         vectors: Optional[List[Dict[str, Any]]] = None,
-        settle_ticks: Optional[int] = 24,
+        settle_ticks: Optional[int] = None,
     ) -> Dict[str, Any]:
         eff_ver = _validate_version_id(version)
         eff_vers = (
@@ -8367,14 +8490,19 @@ class _RsOptimizeNs:
         protection: int = 16,
         max_height: int = 64,
         critical: bool = True,
+        *,
+        armor_toughness: Optional[float] = None,
+        allow_crit: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        eff_toughness = float(armor_toughness) if armor_toughness is not None else float(toughness)
+        eff_crit = bool(allow_crit) if allow_crit is not None else bool(critical)
         return self._srv.engine.optimize_mace_loadout(
             target_health=float(target_health),
             armor=float(armor),
-            toughness=float(toughness),
+            toughness=eff_toughness,
             protection=int(protection),
             max_height=int(max_height),
-            critical=bool(critical),
+            critical=eff_crit,
         )
 
 
@@ -8713,8 +8841,16 @@ class _RsTimelineNs:
     def reel_fishing_bobber(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
         return self._srv.engine.timeline_reel_fishing_bobber(int(timeline_id), int(entity_id))
 
-    def damage_mob(self, timeline_id: int, entity_id: int, amount: float = 1.0) -> Dict[str, Any]:
-        return self._srv.engine.timeline_damage_mob(int(timeline_id), int(entity_id), amount=float(amount))
+    def damage_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        amount: float = 1.0,
+        is_axe: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_damage_mob(
+            int(timeline_id), int(entity_id), amount=float(amount), is_axe=is_axe
+        )
 
     def ignite_block(
         self,
@@ -8733,12 +8869,14 @@ class _RsTimelineNs:
         entity_id: int,
         item: str,
         frost_walker_level: Optional[int] = None,
+        shield_raised: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_equip_mob(
             int(timeline_id),
             int(entity_id),
             item=str(item),
             frost_walker_level=int(frost_walker_level) if frost_walker_level is not None else None,
+            shield_raised=bool(shield_raised) if shield_raised is not None else None,
         )
 
     def set_mob_immunity(
@@ -8996,6 +9134,95 @@ class _RsTimelineNs:
             target_pos=target_pos,
             spell=spell,
             deterministic_stun=deterministic_stun,
+        )
+
+    # --- Wave 20 Timeline RPCs ---
+
+    def feed_mob(self, timeline_id: int, entity_id: int, item: str) -> Dict[str, Any]:
+        return self._srv.engine.timeline_feed_mob(int(timeline_id), int(entity_id), str(item))
+
+    def bucket_mob(
+        self,
+        timeline_id: int,
+        action: str = "scoop",
+        entity_id: Optional[int] = None,
+        pos: Optional[Sequence[float]] = None,
+        mob_type: Optional[str] = None,
+        variant: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_bucket_mob(
+            int(timeline_id),
+            action=action,
+            entity_id=entity_id,
+            pos=pos,
+            mob_type=mob_type,
+            variant=variant,
+        )
+
+    def launch_trident(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        impaling: Optional[int] = None,
+        loyalty: Optional[int] = None,
+        channeling: Optional[bool] = None,
+        owner_pos: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_launch_trident(
+            int(timeline_id),
+            pos=pos,
+            vel=vel,
+            impaling=impaling,
+            loyalty=loyalty,
+            channeling=channeling,
+            owner_pos=owner_pos,
+        )
+
+    def shoot_crossbow(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        piercing: Optional[int] = None,
+        spectral: Optional[bool] = None,
+        arrow_effect: Optional[str] = None,
+        on_fire: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_shoot_crossbow(
+            int(timeline_id),
+            pos=pos,
+            vel=vel,
+            piercing=piercing,
+            spectral=spectral,
+            arrow_effect=arrow_effect,
+            on_fire=on_fire,
+        )
+
+    def set_environment(
+        self,
+        timeline_id: int,
+        biome: Optional[str] = None,
+        moon_phase: Optional[int] = None,
+        weather: Optional[str] = None,
+        time_of_day: Optional[int] = None,
+        difficulty: Optional[str] = None,
+        witch_hut: Optional[bool] = None,
+        pillager_outpost: Optional[bool] = None,
+        player_pos: Optional[Sequence[float]] = None,
+        player_mending_damage: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._srv.engine.timeline_set_environment(
+            int(timeline_id),
+            biome=biome,
+            moon_phase=moon_phase,
+            weather=weather,
+            time_of_day=time_of_day,
+            difficulty=difficulty,
+            witch_hut=witch_hut,
+            pillager_outpost=pillager_outpost,
+            player_pos=player_pos,
+            player_mending_damage=player_mending_damage,
         )
 
     def parse_vcd(self, text_or_path: str) -> Dict[str, Any]:
@@ -10752,7 +10979,7 @@ class RedstoneMcpServer:
             return self.engine.verify_truth_table(
                 self._get(args["circuit_id"]),
                 spec=args["spec"],
-                settle_ticks=int(args.get("settle_ticks", 24)),
+                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else None,
                 require_drc=bool(args.get("require_drc", True)),
                 version=args.get("version"),
             )
@@ -10761,7 +10988,7 @@ class RedstoneMcpServer:
             return self.engine.verify_symbolic_sat(
                 self._get(args["circuit_id"]),
                 spec=args["spec"],
-                settle_ticks=int(args.get("settle_ticks", 24)),
+                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else None,
                 version=args.get("version"),
             )
 
@@ -10785,7 +11012,7 @@ class RedstoneMcpServer:
         if name == "rs_verify_hazards":
             return self.engine.verify_hazards(
                 self._get(args["circuit_id"]),
-                settle_ticks=int(args.get("settle_ticks", 24)),
+                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else None,
                 all_pairs=bool(args.get("all_pairs", False)),
                 version=args.get("version"),
             )
@@ -10812,7 +11039,7 @@ class RedstoneMcpServer:
                 steps=int(args.get("steps", 1200)),
                 restarts=int(args.get("restarts", 2)),
                 seed=int(args.get("seed", 42)),
-                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else 24,
+                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else None,
                 editable_bounds=eb,
                 tile_stride=ts,
                 version=args.get("version"),
@@ -10841,7 +11068,7 @@ class RedstoneMcpServer:
                 self._get(args["circuit_id"]),
                 spec=args["spec"],
                 versions=args.get("versions"),
-                settle_ticks=int(args.get("settle_ticks", 24)),
+                settle_ticks=int(args["settle_ticks"]) if args.get("settle_ticks") is not None else None,
             )
 
         if name == "rs_verify_bedrock_determinism":
@@ -10897,13 +11124,15 @@ class RedstoneMcpServer:
             }
 
         if name == "rs_optimize_mace_loadout":
+            raw_tough = args.get("armor_toughness") if args.get("armor_toughness") is not None else args.get("toughness", 12.0)
+            raw_crit = args.get("allow_crit") if args.get("allow_crit") is not None else args.get("critical", True)
             return self.engine.optimize_mace_loadout(
                 target_health=float(args.get("target_health", 20.0)),
                 armor=float(args.get("armor", 20.0)),
-                toughness=float(args.get("toughness", 12.0)),
+                toughness=float(raw_tough),
                 protection=int(args.get("protection", 16)),
                 max_height=int(args.get("max_height", 64)),
-                critical=bool(args.get("critical", True)),
+                critical=bool(raw_crit),
             )
 
         if name == "rs_load_schematic":

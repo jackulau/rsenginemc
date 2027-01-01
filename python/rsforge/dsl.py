@@ -632,6 +632,13 @@ class CircuitBuilder:
         b._outputs = [copy.deepcopy(p) for p in data.get("outputs", [])]
         return b
 
+    @classmethod
+    def from_cannon_result(cls, res: Dict[str, Any]) -> "CircuitBuilder":
+        """Construct a CircuitBuilder from an `optimize_tnt_cannon` result dict (`res['best_circuit']`)."""
+        if not isinstance(res, dict) or not isinstance(res.get("best_circuit"), dict):
+            raise ValueError("from_cannon_result() expects an optimize_tnt_cannon result dict with 'best_circuit'.")
+        return cls.from_dict(res["best_circuit"])
+
     def set_environment(
         self,
         time_of_day: int = 6000,
@@ -647,8 +654,14 @@ class CircuitBuilder:
         movable_block_entities: Optional[bool] = None,
         world_seed: Optional[int] = None,
         snowy: Optional[bool] = None,
+        biome: Optional[str] = None,
+        moon_phase: Optional[int] = None,
+        witch_hut: Optional[bool] = None,
+        pillager_outpost: Optional[bool] = None,
+        difficulty: Optional[str] = None,
+        player_gold_armor: Optional[bool] = None,
     ) -> "CircuitBuilder":
-        """Configure world environment (time, weather, dimension, player sphere, biome/monument flags, randomTickSpeed, minecartMaxSpeed, movableBlockEntities, world_seed, snowy)."""
+        """Configure world environment (time, weather, dimension, biome, moon_phase 0..7, structure flags, player sphere, gamerules)."""
         tod = int(time_of_day) % 24000
         self.world_time = tod
         env: Dict[str, Any] = {
@@ -672,6 +685,56 @@ class CircuitBuilder:
             env["world_seed"] = int(world_seed)
         if snowy is not None:
             env["snowy"] = bool(snowy)
+        if biome is not None:
+            env["biome"] = str(biome).strip().lower()
+        if moon_phase is not None:
+            env["moon_phase"] = int(moon_phase) % 8
+        if witch_hut is not None:
+            env["witch_hut"] = bool(witch_hut)
+        if pillager_outpost is not None:
+            env["pillager_outpost"] = bool(pillager_outpost)
+        if difficulty is not None:
+            env["difficulty"] = str(difficulty).strip().lower()
+        if player_gold_armor is not None:
+            env["player_gold_armor"] = bool(player_gold_armor)
+        self._environment = env
+        return self
+
+    def set_biome(self, biome: str) -> "CircuitBuilder":
+        """Set Wave 20 WorldEnvironment `biome` (plains, swamp, desert, snowy_plains, mushroom_fields, deep_dark, jungle, badlands, savanna)."""
+        env = dict(self._environment or {"time_of_day": self.world_time, "weather": "clear", "dimension": "overworld"})
+        env["biome"] = str(biome).strip().lower()
+        self._environment = env
+        return self
+
+    def set_moon_phase(self, moon_phase: int) -> "CircuitBuilder":
+        """Set Wave 20 WorldEnvironment `moon_phase` (0 = full moon .. 4 = new moon .. 7)."""
+        env = dict(self._environment or {"time_of_day": self.world_time, "weather": "clear", "dimension": "overworld"})
+        env["moon_phase"] = int(moon_phase) % 8
+        self._environment = env
+        return self
+
+    def set_structures(
+        self,
+        *,
+        witch_hut: Optional[bool] = None,
+        pillager_outpost: Optional[bool] = None,
+        slime_chunk: Optional[bool] = None,
+        nether_fortress: Optional[bool] = None,
+        ocean_monument: Optional[bool] = None,
+    ) -> "CircuitBuilder":
+        """Toggle WorldEnvironment structure bounding-box flags (`witch_hut`, `pillager_outpost`, `slime_chunk`, `nether_fortress`, `ocean_monument`)."""
+        env = dict(self._environment or {"time_of_day": self.world_time, "weather": "clear", "dimension": "overworld"})
+        if witch_hut is not None:
+            env["witch_hut"] = bool(witch_hut)
+        if pillager_outpost is not None:
+            env["pillager_outpost"] = bool(pillager_outpost)
+        if slime_chunk is not None:
+            env["slime_chunk"] = bool(slime_chunk)
+        if nether_fortress is not None:
+            env["nether_fortress"] = bool(nether_fortress)
+        if ocean_monument is not None:
+            env["ocean_monument"] = bool(ocean_monument)
         self._environment = env
         return self
 
@@ -3150,6 +3213,15 @@ class CircuitBuilder:
     def axolotl(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("axolotl", pos, vel=vel, **props)
 
+    def parrot(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("parrot", pos, vel=vel, **props)
+
+    def husk(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("husk", pos, vel=vel, **props)
+
+    def rabbit(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
+        return self.mob("rabbit", pos, vel=vel, **props)
+
     def strider(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float] = (0.0, 0.0, 0.0), **props: Any) -> "CircuitBuilder":
         return self.mob("strider", pos, vel=vel, **props)
 
@@ -4273,6 +4345,7 @@ def diff_mcfunction_patch(
         _greedy_fill_boxes,
         _nbt_to_snbt,
         _split_fill_box,
+        blocks_by_pos,
         to_minecraft_blockstate,
     )
     from .schematics import (
@@ -4292,18 +4365,18 @@ def diff_mcfunction_patch(
         Dict[Pos, Dict[str, Any]],
         Dict[Pos, str],
     ]:
-        bmap: Dict[Pos, Dict[str, Any]] = {}
+        non_air = [
+            b
+            for b in (c.get("blocks") or [])
+            if isinstance(b, dict) and b.get("pos") and len(b["pos"]) >= 3 and str(b.get("type") or "air") != "air"
+        ]
+        bmap: Dict[Pos, Dict[str, Any]] = blocks_by_pos(non_air)
         wl: Set[Pos] = {
             (int(p[0]), int(p[1]), int(p[2]))
             for p in (c.get("waterlogged") or [])
             if p and len(p) >= 3
         }
-        for b in c.get("blocks") or []:
-            bp = b.get("pos")
-            if not bp or len(bp) < 3:
-                continue
-            pt = (int(bp[0]), int(bp[1]), int(bp[2]))
-            bmap[pt] = b
+        for pt, b in bmap.items():
             if b.get("waterlogged") is True or (
                 isinstance(b.get("props"), dict) and str(b["props"].get("waterlogged", "")).lower() == "true"
             ):
@@ -4339,6 +4412,8 @@ def diff_mcfunction_patch(
         if blk is None:
             return None
         eff_b = _sync_blockstate_for_export(blk, invs.get(pos))
+        if "pos" not in eff_b:
+            eff_b = {**eff_b, "pos": [pos[0], pos[1], pos[2]]}
         state = to_minecraft_blockstate(eff_b, waterlogged=(pos in wl), by_pos=bmap)
         snbt = snbts.get(pos, "") if include_nbt else ""
         return state, snbt
@@ -8055,3 +8130,84 @@ def vcd_to_actions(
 
     actions.sort(key=lambda a: (int(a["gt"]), ch_rank.get(str(a["port"]), 0)))
     return actions
+
+
+def sta_markdown(report: Dict[str, Any]) -> str:
+    """Format an `analyze_timing_paths(...)` Static Timing Analysis report into crisp GitHub-flavored Markdown (zero emojis)."""
+    cname = str(report.get("circuit") or "circuit")
+    crit_gt = int(report.get("critical_path_gt", 0))
+    crit_nodes = list(report.get("critical_path_nodes") or [])
+    min_arr = dict(report.get("min_arrival_gt") or {})
+    max_arr = dict(report.get("max_arrival_gt") or {})
+    target_gt = report.get("target_gt")
+    meets = report.get("meets_timing")
+    worst_slack = report.get("worst_slack_gt")
+    paths = list(report.get("paths") or [])
+    skews = list(report.get("reconvergent_skew_warnings") or [])
+    broken = list(report.get("broken_back_edges") or [])
+
+    lines: List[str] = [f"### Static Timing Analysis: `{cname}`", ""]
+    status_bits = [f"**Critical Path:** `{crit_gt} GT` ({len(crit_nodes)} nodes)"]
+    if target_gt is not None:
+        st_txt = "PASS" if meets else "FAIL"
+        sl_txt = f"{int(worst_slack):+d} GT" if worst_slack is not None else "--"
+        status_bits.append(f"**Target:** `{int(target_gt)} GT` (slack `{sl_txt}`, **{st_txt}**)")
+    status_bits.append(f"**Skew Warnings:** `{len(skews)}`")
+    if broken:
+        status_bits.append(f"**Loop Back-Edges Broken:** `{len(broken)}`")
+    lines.append(" | ".join(status_bits))
+    lines.append("")
+
+    if crit_nodes:
+        chain = " -> ".join(
+            f"{(str(n['port']) + ':' if n.get('port') else '')}{n.get('type', '?')}@{tuple(n.get('pos', []))} (+{int(n.get('arrival_gt', 0))} GT)"
+            for n in crit_nodes
+        )
+        lines.append(f"**Critical Path Chain:** `{chain}`")
+        lines.append("")
+
+    if max_arr:
+        lines.append("#### Output Arrival Window")
+        lines.append("")
+        lines.append("| Output | Min Arrival (GT) | Max Arrival (GT) | Skew (GT) |")
+        lines.append("| --- | ---: | ---: | ---: |")
+        for oname in sorted(max_arr.keys()):
+            mn = int(min_arr.get(oname, max_arr[oname]))
+            mx = int(max_arr[oname])
+            lines.append(f"| `{oname}` | {mn} | {mx} | {mx - mn} |")
+        lines.append("")
+
+    if paths:
+        lines.append("#### Input-to-Output Timing Paths")
+        lines.append("")
+        if target_gt is not None:
+            lines.append("| Path | Min (GT) | Max (GT) | Skew (GT) | Slack (GT) | Status |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
+            for p in paths:
+                sl = p.get("slack_gt")
+                sl_s = f"{int(sl):+d}" if sl is not None else "--"
+                st_s = "PASS" if (sl is None or int(sl) >= 0) else "FAIL"
+                lines.append(
+                    f"| `{p.get('path', '')}` | {int(p.get('min_gt', 0))} | {int(p.get('max_gt', 0))} | "
+                    f"{int(p.get('skew_gt', 0))} | {sl_s} | {st_s} |"
+                )
+        else:
+            lines.append("| Path | Min (GT) | Max (GT) | Skew (GT) |")
+            lines.append("| --- | ---: | ---: | ---: |")
+            for p in paths:
+                lines.append(
+                    f"| `{p.get('path', '')}` | {int(p.get('min_gt', 0))} | {int(p.get('max_gt', 0))} | {int(p.get('skew_gt', 0))} |"
+                )
+        lines.append("")
+
+    if skews:
+        lines.append("#### Reconvergent Skew Warnings")
+        lines.append("")
+        for sw in skews:
+            lines.append(f"- **[SKEW +{int(sw.get('skew_gt', 0))} GT]** {sw.get('message', '')}")
+        lines.append("")
+    else:
+        lines.append("Reconvergent skew warnings: `0` (balanced).")
+        lines.append("")
+
+    return "\n".join(lines)

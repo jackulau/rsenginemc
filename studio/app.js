@@ -546,6 +546,12 @@ const state = {
   optimizedCircuit: null,
   showingBefore: false,
   beforeAfterSource: null,
+  beforeAfterObjective: null,
+  lastWorldLogicOpt: null,
+  lastCannonReport: null,
+  cannonPreviewActive: false,
+  lastMaceReport: null,
+  _maceDebounceTimer: 0,
   version: 'java_1_21_4',
   timelineId: null,
   tlState: null,
@@ -1023,9 +1029,22 @@ function syncWorldEnvInputs(env) {
     else if (env?.movable_block_entities === false) mbeSel.value = 'off';
     else mbeSel.value = 'auto';
   }
+  const biomeSel = $('envBiome');
+  if (biomeSel) {
+    const b = String(env?.biome || 'plains').toLowerCase();
+    const validBiomes = ['plains', 'swamp', 'desert', 'snowy_plains', 'mushroom_fields', 'deep_dark', 'jungle', 'badlands', 'savanna'];
+    biomeSel.value = validBiomes.includes(b) ? b : 'plains';
+  }
+  const moonSel = $('envMoonPhase');
+  if (moonSel) {
+    const mp = Number(env?.moon_phase ?? 0);
+    moonSel.value = String((Number.isFinite(mp) ? mp : 0) & 7);
+  }
   if ($('envSlimeChunk')) $('envSlimeChunk').checked = !!env?.slime_chunk;
   if ($('envNetherFortress')) $('envNetherFortress').checked = !!env?.nether_fortress;
   if ($('envOceanMonument')) $('envOceanMonument').checked = !!env?.ocean_monument;
+  if ($('envWitchHut')) $('envWitchHut').checked = !!env?.witch_hut;
+  if ($('envPillagerOutpost')) $('envPillagerOutpost').checked = !!env?.pillager_outpost;
   setWorldSeedInputs(env?.world_seed ?? 0);
 }
 
@@ -1034,6 +1053,8 @@ function getSelectedWorldEnvironment() {
   const timeSel = $('envTimeOfDay');
   const weatherSel = $('envWeather');
   const dimSel = $('envDimension');
+  const biomeSel = $('envBiome');
+  const moonSel = $('envMoonPhase');
   const rtsSel = $('envRandomTickSpeed');
   const mbeSel = $('envMovableBE');
   const parsedSeed = getSelectedWorldSeedParsed();
@@ -1042,11 +1063,15 @@ function getSelectedWorldEnvironment() {
     time_of_day: timeSel ? Number(timeSel.value || 6000) : (base.time_of_day ?? 6000),
     weather: weatherSel ? (weatherSel.value || 'clear') : (base.weather || 'clear'),
     dimension: dimSel ? (dimSel.value || 'overworld') : (base.dimension || 'overworld'),
+    biome: biomeSel ? (biomeSel.value || 'plains') : (base.biome || 'plains'),
+    moon_phase: moonSel ? ((Number(moonSel.value || 0) | 0) & 7) : ((Number(base.moon_phase ?? 0) | 0) & 7),
     random_tick_speed: rtsSel ? Number(rtsSel.value || 3) : (base.random_tick_speed ?? 3),
     world_seed: parsedSeed.numSeed,
     slime_chunk: $('envSlimeChunk') ? $('envSlimeChunk').checked : !!base.slime_chunk,
     nether_fortress: $('envNetherFortress') ? $('envNetherFortress').checked : !!base.nether_fortress,
     ocean_monument: $('envOceanMonument') ? $('envOceanMonument').checked : !!base.ocean_monument,
+    witch_hut: $('envWitchHut') ? $('envWitchHut').checked : !!base.witch_hut,
+    pillager_outpost: $('envPillagerOutpost') ? $('envPillagerOutpost').checked : !!base.pillager_outpost,
   };
   if (mbeSel) {
     if (mbeSel.value === 'on') out.movable_block_entities = true;
@@ -1445,9 +1470,24 @@ function openFresh(circuit, { templateId = null, bookmarks = null, viewpoints = 
   if (DEFAULT_SPECS[circuit.name]) $('specInput').value = DEFAULT_SPECS[circuit.name];
   generatePresetTrials();
   state.beforeAfterSource = null;
+  state.beforeAfterObjective = null;
   $('btnToggleBeforeAfter').hidden = true;
   if ($('btnToggleSpawnProofBefore')) $('btnToggleSpawnProofBefore').hidden = true;
   $('climbSummary').replaceChildren();
+  const isTntCannon = templateId === 'tnt_cannon' || circuit?.name === 'tnt_cannon';
+  if ($('cannonFirePort')) {
+    const defPort = circuit?.inputs?.[0]?.name || 'FIRE';
+    $('cannonFirePort').value = defPort;
+  }
+  const cannonCard = $('tntCannonCard');
+  if (cannonCard) {
+    if (isTntCannon) {
+      cannonCard.open = true;
+      if ($('cannonAimX')) $('cannonAimX').value = '36';
+      if ($('cannonAimY')) $('cannonAimY').value = '2';
+      if ($('cannonAimZ')) $('cannonAimZ').value = '2';
+    }
+  }
 }
 
 function clearResults() {
@@ -1466,6 +1506,7 @@ function clearResults() {
   $('trialStats').textContent = '';
   $('trialResultsList').replaceChildren(hint(TRIALS_IDLE));
   state.worldLogicReport = null;
+  state.lastWorldLogicOpt = null;
   if ($('worldLogicSummary')) $('worldLogicSummary').replaceChildren(hint(WORLD_LOGIC_IDLE));
   const bcCard = $('worldBeaconConduitCard');
   if (bcCard) {
@@ -1473,6 +1514,31 @@ function clearResults() {
     bcCard.classList.add('hidden');
     bcCard.replaceChildren();
   }
+  state.lastCannonReport = null;
+  state.cannonPreviewActive = false;
+  state.renderer?.setCannonTrajectory?.(null);
+  if ($('cannonStatusBadge')) $('cannonStatusBadge').textContent = 'Idle';
+  if ($('cannonOutOfReachBanner')) {
+    $('cannonOutOfReachBanner').hidden = true;
+    $('cannonOutOfReachBanner').textContent = '';
+  }
+  if ($('cannonSummary')) {
+    $('cannonSummary').replaceChildren(hint('Set target coordinates and click Optimize cannon to tune charge TNT count and payload repeater timing.'));
+  }
+  if ($('cannonChangesWrap')) {
+    $('cannonChangesWrap').hidden = true;
+    $('cannonChangesWrap').replaceChildren();
+  }
+  if ($('cannonShotsWrap')) {
+    $('cannonShotsWrap').hidden = true;
+    $('cannonShotsWrap').replaceChildren();
+  }
+  if ($('btnPreviewCannon3d')) {
+    $('btnPreviewCannon3d').disabled = true;
+    $('btnPreviewCannon3d').setAttribute('aria-pressed', 'false');
+    $('btnPreviewCannon3d').textContent = 'Preview in 3D';
+  }
+  if ($('btnApplyCannon')) $('btnApplyCannon').disabled = true;
   const qt = $('btnQuickTest');
   if (qt) {
     qt.dataset.tone = '';
@@ -5187,7 +5253,66 @@ function renderEntitiesList(entities, force = false) {
           title: 'Deal 4 damage to this mob (triggers Creaking resin, Warden anger, Slime split, or mob drops)',
           onclick: guard(() => callTimelineTriggerRpc('timeline_damage_mob', { entity_id: e.id, amount: 4, damage: 4 }, `Dealt 4 damage to ${label} #${e.id}`)),
         }, 'Damage'),
+        h('button', {
+          type: 'button',
+          class: 'sm',
+          title: 'Deal 6 axe damage (disables raised shields for 100 GT via is_axe=true)',
+          onclick: guard(() => callTimelineTriggerRpc('timeline_damage_mob', { entity_id: e.id, amount: 6, damage: 6, is_axe: true }, `Axe hit (6 dmg) on ${label} #${e.id}`)),
+        }, 'Axe Hit'),
       );
+      const FEED_ITEMS = {
+        cow: 'wheat', sheep: 'wheat', mooshroom: 'wheat',
+        pig: 'carrot', rabbit: 'carrot',
+        chicken: 'wheat_seeds', parrot: 'wheat_seeds',
+        wolf: 'bone', cat: 'cod', fox: 'sweet_berries',
+        axolotl: 'tropical_fish_bucket', turtle: 'seagrass',
+        bee: 'poppy', frog: 'slime_ball', armadillo: 'spider_eye',
+        strider: 'warped_fungus', sniffer: 'torchflower_seeds',
+        dolphin: 'cod', hoglin: 'crimson_fungus',
+      };
+      if (FEED_ITEMS[mobName]) {
+        const foodItem = FEED_ITEMS[mobName];
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: `Feed ${foodItem} to ${label} #${e.id} (breeding, taming, or healing via timeline_feed_mob)`,
+          onclick: guard(() => callTimelineTriggerRpc('timeline_feed_mob', {
+            entity_id: e.id,
+            item: foodItem,
+            food: foodItem,
+          }, `Fed ${foodItem} to ${label} #${e.id}`)),
+        }, `Feed (${foodItem.replace(/_bucket$/, '')})`));
+      }
+      if (['axolotl', 'tadpole', 'cod', 'salmon', 'pufferfish', 'tropical_fish'].includes(mobName)) {
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: `Scoop ${label} #${e.id} into a water bucket via timeline_bucket_mob`,
+          onclick: guard(() => callTimelineTriggerRpc('timeline_bucket_mob', {
+            action: 'scoop',
+            entity_id: e.id,
+          }, `Bucketed ${label} #${e.id}`)),
+        }, 'Bucket'));
+      }
+      if (TOTEM_MOBS.has(mobName) || HELMET_MOBS.has(mobName) || mobName === 'villager') {
+        const hasShield = e.offhand_item === 'shield';
+        const isRaised = hasShield && Number(e.shield_raised_ticks || 0) >= 5;
+        actBtns.push(h('button', {
+          type: 'button',
+          class: 'sm',
+          title: !hasShield
+            ? `Equip and raise Shield in ${label} #${e.id} offhand (blocks melee & projectiles until Axe Hit)`
+            : (isRaised ? `Lower Shield on ${label} #${e.id}` : `Raise Shield on ${label} #${e.id}`),
+          onclick: guard(() => callTimelineTriggerRpc('timeline_equip_mob', {
+            entity_id: e.id,
+            slot: 'offhand',
+            item: 'shield',
+            shield_raised: !isRaised,
+          }, !hasShield
+            ? `Equipped raised Shield on ${label} #${e.id}`
+            : (isRaised ? `Lowered Shield on ${label} #${e.id}` : `Raised Shield on ${label} #${e.id}`))),
+        }, !hasShield ? 'Equip Shield' : (isRaised ? 'Lower Shield' : 'Raise Shield')));
+      }
       if (TOTEM_MOBS.has(mobName)) {
         actBtns.push(h('button', {
           type: 'button',
@@ -8559,19 +8684,23 @@ async function runFormalCheck(kind) {
         `Crosstalk      ${r.crosstalk_count}`);
     } else if (kind === 'cross') {
       await withBusy('btnCrossVersion', 'Comparing...', async () => {
-        const r = await state.engine.callAsync('verify_cross_version', { circuit, spec });
+        const requireDrc = $('chkCrossVersionStrictDrc') ? $('chkCrossVersionStrictDrc').checked : true;
+        const r = await state.engine.callAsync('verify_cross_version', { circuit, spec, require_drc: requireDrc });
         const entries = r.entries || [];
-        showVerdict(r.all_verified, `Versions: ${entries.filter((e) => e.verified).length}/${entries.length} PASS`,
+        showVerdict(r.all_verified, `Versions: ${entries.filter((e) => e.verified).length}/${entries.length} PASS${requireDrc ? ' (Strict DRC)' : ''}`,
           ...entries.map((e) => {
-            // "java_beta_1_7" reads as "Java Beta 1.7", and a pass says only what was checked
-            const name = e.version.replace(/_(?=[a-z])/g, ' ').replace(/(\d)_(?=\d)/g, '$1.').replace(/_/g, ' ')
-              .replace(/\b[a-z]/g, (c) => c.toUpperCase());
+            const name = VERSION_LABELS[e.version] || e.version;
             const why = String(e.reason).replace(/^PASS \((.*)\)$/, '$1').replace(/^VERSION_UNSUPPORTED: /, '').replace(/ \(target=[^)]*\)$/, '');
-            return `${e.verified ? 'PASS' : 'FAIL'}  ${name.padEnd(13)} ${why}`;
+            return `${e.verified ? 'PASS' : 'FAIL'}  ${name.padEnd(16)} ${why}`;
           }));
         // Outline the block types whose behaviour differs between versions if any version diverges
+        const VERSION_SENSITIVE_TYPES = new Set([
+          'piston', 'sticky_piston', 'glass', 'honey', 'copper_bulb', 'comparator', 'observer', 'container',
+          'crafter', 'sculk_sensor', 'calibrated_sculk_sensor', 'rail', 'powered_rail', 'detector_rail',
+          'activator_rail', 'tnt', 'dispenser', 'dropper',
+        ]);
         const sensitive = r.all_verified ? [] : (circuit.blocks || [])
-          .filter((b) => ['piston', 'sticky_piston', 'glass', 'honey', 'copper_bulb', 'comparator', 'observer', 'container'].includes(b.type))
+          .filter((b) => VERSION_SENSITIVE_TYPES.has(b.type))
           .map((b) => b.pos);
         state.renderer.setDiffHighlights(sensitive);
         if (sensitive.length) toast(`Outlined ${plural(sensitive.length, 'version-sensitive block')}`);
@@ -8823,7 +8952,42 @@ const BEACON_TINT_HEX = {
   brown: '#835432', green: '#5e7c16', red: '#b02e26', black: '#1d1d21',
 };
 
-function renderWorldLogicSummary(rep, optMeta = null) {
+const WORLD_LOGIC_OBJECTIVE_META = {
+  spawn_proof: {
+    steps: 200,
+    diffLabel: 'Spawn-proof',
+    helper: 'Places minimal light or spawn-proof blocks over dark cells without altering existing structure.',
+  },
+  min_lights: {
+    steps: 15000,
+    diffLabel: 'Fewest lanterns',
+    helper: 'Simulated annealing search for the minimum lantern count that eliminates every spawnable dark cell.',
+  },
+  mob_farm: {
+    steps: 8000,
+    diffLabel: 'Mob farm',
+    helper: 'Searches roof/platform layouts to maximize creeper-only dark cells and spawns/hr while minimizing block cost.',
+  },
+  mob_farm_patch: {
+    steps: 200,
+    diffLabel: 'Mob farm patch',
+    helper: 'Patches exterior light/roof spawn leaks around an existing mob farm while keeping interior pads dark.',
+  },
+  crop_layout: {
+    steps: 1500,
+    diffLabel: 'Crop layout',
+    helper: 'Optimizes alternating wheat/carrot rows and water hydration slots for peak ripe crops/hr (Minecraft growth rules).',
+  },
+};
+
+function syncWorldLogicObjectiveUi() {
+  const obj = $('worldLogicObjective')?.value || 'spawn_proof';
+  const meta = WORLD_LOGIC_OBJECTIVE_META[obj] || WORLD_LOGIC_OBJECTIVE_META.spawn_proof;
+  if ($('worldLogicSteps')) $('worldLogicSteps').value = String(meta.steps);
+  if ($('worldLogicHelper')) $('worldLogicHelper').textContent = meta.helper;
+}
+
+function renderWorldLogicSummary(rep, optMeta = null, optRes = null) {
   const box = $('worldLogicSummary');
   if (!box) return;
   const bcCard = $('worldBeaconConduitCard');
@@ -8856,6 +9020,23 @@ function renderWorldLogicSummary(rep, optMeta = null) {
   if (enchTables.length) {
     const maxEnch = enchTables.reduce((m, t) => Math.max(m, Number(t.max_level ?? t.level ?? 0)), 0);
     rows.push(kvRow('Enchanting', `${enchTables.length} (peak Lv ${maxEnch})`));
+  }
+  const activeOpt = optRes || state.lastWorldLogicOpt?.res || null;
+  if (activeOpt?.objective === 'crop_layout' && activeOpt.best_crop_layout) {
+    const ic = activeOpt.initial_crop_layout || {};
+    const bc = activeOpt.best_crop_layout;
+    rows.unshift(
+      kvRow('Yield', `${Number(ic.ripe_crops_per_hour ?? 0).toFixed(1)} -> ${Number(bc.ripe_crops_per_hour ?? 0).toFixed(1)} ripe/h`),
+      kvRow('Crops', `${bc.planted_crops ?? 0} (${bc.wheat_count ?? 0} wheat, ${bc.carrot_count ?? 0} carrot)`),
+      kvRow('Hydration', `${bc.hydrated_crops ?? 0} hydrated, ${bc.water_count ?? 0} water, ${bc.penalized_crops ?? 0} penalized`),
+    );
+  } else if (activeOpt?.objective === 'min_lights' && activeOpt.best_min_lights) {
+    const im = activeOpt.initial_min_lights || {};
+    const bm = activeOpt.best_min_lights;
+    rows.unshift(
+      kvRow('Lanterns', `${bm.lanterns_placed ?? 0} placed (${bm.total_light_sources ?? 0} total lights)`),
+      kvRow('Dark cells', `${im.spawnable_dark_cells ?? 0} -> ${bm.spawnable_dark_cells ?? 0} (${bm.is_spawn_proof ? 'SPAWN-PROOF' : 'UNPROOFED'})`),
+    );
   }
   if (optMeta) {
     rows.unshift(kvRow('Result', optMeta));
@@ -9025,11 +9206,41 @@ async function toggleLightOverlayUI() {
   await refreshWorldLogic({ updateOverlay: true, silent: false });
 }
 
-function applyWorldEnvironmentChange() {
+function applyWorldEnvironmentChange(sourceId = null) {
   const environment = getSelectedWorldEnvironment();
   if (state.circuit) state.circuit.environment = environment;
-  if (state.timelineId !== null) {
-    applyTimelineAction({ type: 'set_environment', environment });
+  const liveOnlyFields = new Set(['envBiome', 'envMoonPhase', 'envWeather', 'envTimeOfDay', 'envWitchHut', 'envPillagerOutpost']);
+  if (state.timelineId !== null && state.engine) {
+    let appliedDirect = false;
+    if (sourceId && liveOnlyFields.has(sourceId)) {
+      try {
+        const res = state.engine.call('timeline_set_environment', {
+          timeline_id: state.timelineId,
+          biome: environment.biome,
+          moon_phase: environment.moon_phase,
+          weather: environment.weather,
+          time_of_day: environment.time_of_day,
+          witch_hut: environment.witch_hut,
+          pillager_outpost: environment.pillager_outpost,
+        });
+        const nextState = res?.state || (res && Array.isArray(res.blocks) ? res : null);
+        if (nextState) {
+          state.tlState = nextState;
+          rebuildBlockIndex(state.tlState.blocks);
+          renderTimelineState(false);
+          appliedDirect = true;
+        } else if (res?.ok) {
+          appliedDirect = true;
+        }
+      } catch {
+        appliedDirect = false;
+      }
+    }
+    if (!appliedDirect) {
+      applyTimelineAction({ type: 'set_environment', environment });
+    } else if (state.lightOverlayActive || state.worldLogicReport) {
+      refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: true }).catch(() => {});
+    }
   } else if (state.lightOverlayActive || state.worldLogicReport) {
     refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: true }).catch(() => {});
   }
@@ -9039,9 +9250,10 @@ async function runSpawnProofUI() {
   const liveCircuit = getCurrentLiveCircuit();
   if (!liveCircuit) return;
   const objective = $('worldLogicObjective')?.value || 'spawn_proof';
-  const defaultSteps = objective === 'spawn_proof' || objective === 'mob_farm_patch' ? 200
-    : objective === 'crop_layout' ? 1500
-    : objective === 'mob_farm' ? 8000 : 15000;
+  const objMeta = WORLD_LOGIC_OBJECTIVE_META[objective] || WORLD_LOGIC_OBJECTIVE_META.spawn_proof;
+  const rawSteps = Number($('worldLogicSteps')?.value);
+  const steps = Number.isFinite(rawSteps) && rawSteps >= 10 ? Math.min(50000, Math.round(rawSteps)) : objMeta.steps;
+  const allowReplace = !!$('worldLogicAllowReplace')?.checked;
   await withBusy('btnSpawnProof', 'Optimizing...', async () => {
     try {
       const original = structuredClone(liveCircuit);
@@ -9052,13 +9264,16 @@ async function runSpawnProofUI() {
         version: state.version,
         environment,
         objective,
-        steps: defaultSteps,
+        steps,
         seed: 42,
+        allow_replace_blocks: allowReplace,
       });
       const dt = performance.now() - t0;
       state.originalCircuit = original;
       state.optimizedCircuit = res.best_circuit;
       state.beforeAfterSource = 'spawn_proof';
+      state.beforeAfterObjective = objective;
+      state.lastWorldLogicOpt = { objective, res, elapsedMs: dt, steps, allowReplace };
       showBeforeAfter(false);
       const rep = await refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: true });
       let optNote = '';
@@ -9066,36 +9281,348 @@ async function runSpawnProofUI() {
       if (objective === 'crop_layout') {
         const bRate = res.initial_crop_layout?.ripe_crops_per_hour ?? 0;
         const aRate = res.best_crop_layout?.ripe_crops_per_hour ?? 0;
-        optNote = `Crops ${bRate.toFixed(1)} → ${aRate.toFixed(1)}/h (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
-        toastMsg = `Crop layout: ${bRate.toFixed(1)} → ${aRate.toFixed(1)} ripe/h (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`;
+        optNote = `Crops ${bRate.toFixed(1)} -> ${aRate.toFixed(1)}/h (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
+        toastMsg = `Crop layout: ${bRate.toFixed(1)} -> ${aRate.toFixed(1)} ripe/h (${plural(res.blocks_changed, 'block')} changed) -- click Show before to compare`;
       } else if (objective === 'min_lights') {
         const bDark = res.initial_min_lights?.spawnable_dark_cells ?? res.initial_spawn_proof?.spawnable_dark_cells ?? 0;
         const aDark = res.best_min_lights?.spawnable_dark_cells ?? res.best_spawn_proof?.spawnable_dark_cells ?? 0;
         const lanterns = res.best_min_lights?.lanterns_placed ?? res.blocks_changed;
-        optNote = `${lanterns} lanterns, ${bDark} → ${aDark} dark (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
-        toastMsg = `Fewest lights: ${lanterns} lanterns (${bDark} → ${aDark} dark cells) — click Show before to compare`;
+        optNote = `${lanterns} lanterns, ${bDark} -> ${aDark} dark (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
+        toastMsg = `Fewest lights: ${lanterns} lanterns (${bDark} -> ${aDark} dark cells) -- click Show before to compare`;
       } else if (objective === 'mob_farm' || objective === 'mob_farm_patch') {
         const bRate = res.initial_mob_farm?.creeper_spawns_per_hour ?? 0;
         const aRate = res.best_mob_farm?.creeper_spawns_per_hour ?? 0;
         const bBlk = res.initial_mob_farm?.block_count ?? 0;
         const aBlk = res.best_mob_farm?.block_count ?? 0;
-        optNote = `Farm ${bRate.toFixed(0)} → ${aRate.toFixed(0)}/h, ${bBlk} → ${aBlk} blk (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
-        toastMsg = `Mob farm: ${bRate.toFixed(0)} → ${aRate.toFixed(0)}/h, ${bBlk} → ${aBlk} blocks — click Show before to compare`;
+        optNote = `Farm ${bRate.toFixed(0)} -> ${aRate.toFixed(0)}/h, ${bBlk} -> ${aBlk} blk (${res.evaluations} evals, ${dt.toFixed(0)} ms)`;
+        toastMsg = `Mob farm: ${bRate.toFixed(0)} -> ${aRate.toFixed(0)}/h, ${bBlk} -> ${aBlk} blocks -- click Show before to compare`;
       } else {
         const beforeDark = res.initial_spawn_proof?.spawnable_dark_cells ?? 0;
         const afterDark = res.best_spawn_proof?.spawnable_dark_cells ?? 0;
         const proofed = !!res.best_spawn_proof?.is_spawn_proof;
-        optNote = `${beforeDark} → ${afterDark} dark (${res.blocks_changed} blk, ${dt.toFixed(0)} ms${proofed ? ', proof' : ''})`;
+        optNote = `${beforeDark} -> ${afterDark} dark (${res.blocks_changed} blk, ${dt.toFixed(0)} ms${proofed ? ', proof' : ''})`;
         toastMsg = proofed
-          ? `Spawn-proofed: ${beforeDark} → 0 dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`
-          : `Spawn-proof pass: ${beforeDark} → ${afterDark} dark cells (${plural(res.blocks_changed, 'block')} changed) — click Show before to compare`;
+          ? `Spawn-proofed: ${beforeDark} -> 0 dark cells (${plural(res.blocks_changed, 'block')} changed) -- click Show before to compare`
+          : `Spawn-proof pass: ${beforeDark} -> ${afterDark} dark cells (${plural(res.blocks_changed, 'block')} changed) -- click Show before to compare`;
       }
-      if (rep) renderWorldLogicSummary(rep, optNote);
+      if (rep) renderWorldLogicSummary(rep, optNote, res);
       toast(toastMsg, 3800);
     } catch (err) {
       $('worldLogicSummary').replaceChildren(hint(`Error: ${err.message}`));
     }
   });
+}
+
+// --- Wave 20 W20-UX2: TNT Cannon Ballistic Optimizer UI ---
+function fmtVec3Short(v) {
+  if (!Array.isArray(v) || v.length < 3) return '--';
+  return `${Number(v[0]).toFixed(1)}, ${Number(v[1]).toFixed(1)}, ${Number(v[2]).toFixed(1)}`;
+}
+
+function renderTntCannonUi(rep) {
+  const badge = $('cannonStatusBadge');
+  const oorBanner = $('cannonOutOfReachBanner');
+  const sumEl = $('cannonSummary');
+  const changesWrap = $('cannonChangesWrap');
+  const shotsWrap = $('cannonShotsWrap');
+  const prevBtn = $('btnPreviewCannon3d');
+  const applyBtn = $('btnApplyCannon');
+  if (!rep || !sumEl) return;
+
+  const initDist = Number(rep.initial_dist ?? 0);
+  const bestDist = Number(rep.best_dist ?? 0);
+  const changes = Array.isArray(rep.changes) ? rep.changes : [];
+  const shots = Array.isArray(rep.shots) ? rep.shots : [];
+
+  if (badge) {
+    badge.textContent = rep.out_of_reach
+      ? `Out of reach (${bestDist.toFixed(1)}m)`
+      : `Miss ${bestDist.toFixed(2)}m`;
+  }
+  if (oorBanner) {
+    if (rep.out_of_reach) {
+      const reason = rep.out_of_reach_reason || 'Target lies beyond cannon maximum ballistic range.';
+      const farTxt = rep.furthest_impact_pos
+        ? ` Furthest impact: (${fmtVec3Short(rep.furthest_impact_pos)}), max range ${Number(rep.furthest_range ?? 0).toFixed(1)}m.`
+        : '';
+      oorBanner.textContent = `Out of reach: ${reason}${farTxt}`;
+      oorBanner.hidden = false;
+    } else {
+      oorBanner.hidden = true;
+      oorBanner.textContent = '';
+    }
+  }
+
+  sumEl.replaceChildren(h('dl', { class: 'kv' },
+    kvRow('Target', `(${fmtVec3Short(rep.target)})`),
+    kvRow('Miss dist', `${initDist.toFixed(2)}m -> ${bestDist.toFixed(2)}m`),
+    kvRow('Best impact', `(${fmtVec3Short(rep.best_impact_pos)})`),
+    kvRow('Self damage', `${Number(rep.self_damage ?? 0)} blk`),
+    kvRow('Search', `${rep.evaluations ?? 0} evals${rep.exhaustive_used ? ' (exhaustive)' : ''} · ${Number(rep.elapsed_ms ?? 0).toFixed(0)} ms`),
+    kvRow('Changes', `${changes.length} block${changes.length === 1 ? '' : 's'}`),
+  ));
+
+  if (changesWrap) {
+    if (changes.length) {
+      const thead = h('thead', {}, h('tr', {},
+        h('th', {}, 'Coord'),
+        h('th', {}, 'Before'),
+        h('th', {}, 'After'),
+      ));
+      const tbody = h('tbody', {}, ...changes.map((ch) => h('tr', {
+        class: 'is-clickable',
+        title: `Focus block at (${fmtPos(ch.pos)})`,
+        onclick: () => {
+          if (Array.isArray(ch.pos)) {
+            state.renderer?.focusBlock(ch.pos);
+            updateInspector(ch.pos, true);
+          }
+        },
+      },
+      h('td', { class: 'mono' }, fmtPos(ch.pos)),
+      h('td', { class: 'mono' }, String(ch.before || 'air')),
+      h('td', { class: 'mono' }, String(ch.after || 'air')),
+      )));
+      changesWrap.replaceChildren(h('table', { class: 'compact-table' }, thead, tbody));
+      changesWrap.hidden = false;
+    } else {
+      changesWrap.hidden = true;
+      changesWrap.replaceChildren();
+    }
+  }
+
+  if (shotsWrap) {
+    if (shots.length) {
+      const shown = shots.slice(-14);
+      shotsWrap.replaceChildren(
+        h('div', { class: 'cannon-shots-head' }, `Shot convergence (${shots.length} logged)`),
+        ...shown.map((s) => h('div', { class: `cannon-shot-row mono ${s.accepted ? 'accepted' : ''}` },
+          h('span', {}, `#${s.evaluation} -> (${fmtVec3Short(s.impact_pos)})`),
+          h('span', {}, `miss ${Number(s.miss ?? 0).toFixed(2)}m${s.self_damage ? ` · dmg ${s.self_damage}` : ''}`),
+          h('span', { class: 'cannon-shot-tag' }, s.accepted ? 'best' : 'trial'),
+        )),
+      );
+      shotsWrap.hidden = false;
+    } else {
+      shotsWrap.hidden = true;
+      shotsWrap.replaceChildren();
+    }
+  }
+
+  if (prevBtn) {
+    prevBtn.disabled = false;
+    prevBtn.setAttribute('aria-pressed', String(!!state.cannonPreviewActive));
+    prevBtn.textContent = state.cannonPreviewActive ? 'Hide 3D arc' : 'Preview in 3D';
+  }
+  if (applyBtn) {
+    applyBtn.disabled = !rep.best_circuit;
+  }
+}
+
+async function runTntCannonOptUI() {
+  const liveCircuit = getCurrentLiveCircuit();
+  if (!liveCircuit || !state.engine) {
+    toast('Load a circuit first.');
+    return;
+  }
+  const target = [
+    Number($('cannonAimX')?.value ?? 36),
+    Number($('cannonAimY')?.value ?? 2),
+    Number($('cannonAimZ')?.value ?? 2),
+  ];
+  const fire_port = String($('cannonFirePort')?.value || 'FIRE').trim() || 'FIRE';
+  const min_charge_tnt = Math.max(1, Math.round(Number($('cannonMinTnt')?.value ?? 1)));
+  const max_charge_tnt = Math.max(min_charge_tnt, Math.round(Number($('cannonMaxTnt')?.value ?? 6)));
+  const steps = Math.max(5, Math.min(2000, Math.round(Number($('cannonSteps')?.value ?? 40))));
+  const reach_tolerance = Math.max(0.5, Number($('cannonReachTol')?.value ?? 3.0));
+  const exhaustive = !!$('cannonExhaustive')?.checked;
+
+  await withBusy('btnOptimizeCannon', 'Simulating...', async () => {
+    try {
+      const res = await state.engine.callAsync('optimize_tnt_cannon', {
+        circuit: liveCircuit,
+        fire_port,
+        target,
+        steps,
+        seed: 42,
+        min_charge_tnt,
+        max_charge_tnt,
+        reach_tolerance,
+        exhaustive,
+        max_shots_logged: 32,
+      });
+      const report = { ...res, target, fire_port };
+      state.lastCannonReport = report;
+      state.cannonPreviewActive = true;
+      state.renderer?.setCannonTrajectory?.(report);
+      renderTntCannonUi(report);
+      if (report.out_of_reach) {
+        toast(`TNT Cannon: target out of reach (best miss ${Number(report.best_dist ?? 0).toFixed(1)}m)`, 3600);
+      } else {
+        toast(`TNT Cannon optimized: miss ${Number(report.initial_dist ?? 0).toFixed(2)}m -> ${Number(report.best_dist ?? 0).toFixed(2)}m (${(report.changes || []).length} changes)`, 3600);
+      }
+    } catch (err) {
+      if ($('cannonSummary')) $('cannonSummary').replaceChildren(hint(`Error: ${err.message}`));
+      toast(`TNT Cannon optimizer error: ${err.message}`, 3600);
+    }
+  });
+}
+
+function toggleCannonPreview3dUI() {
+  if (!state.lastCannonReport) return;
+  state.cannonPreviewActive = !state.cannonPreviewActive;
+  state.renderer?.setCannonTrajectory?.(state.cannonPreviewActive ? state.lastCannonReport : null);
+  renderTntCannonUi(state.lastCannonReport);
+  toast(state.cannonPreviewActive ? '3D ballistic arc shown' : '3D ballistic arc hidden', 1800);
+}
+
+function applyCannonChangesUI() {
+  const rep = state.lastCannonReport;
+  if (!rep?.best_circuit) return;
+  const original = structuredClone(getCurrentLiveCircuit() || state.circuit);
+  state.originalCircuit = original;
+  state.optimizedCircuit = structuredClone(rep.best_circuit);
+  state.beforeAfterSource = 'tnt_cannon';
+  state.beforeAfterObjective = 'tnt_cannon';
+  showBeforeAfter(false);
+  if (state.cannonPreviewActive) state.renderer?.setCannonTrajectory?.(rep);
+  toast(`Applied ${(rep.changes || []).length} TNT cannon change(s) -- click Show before to compare`, 3200);
+}
+
+// --- Wave 20 W20-UX3: Mace Loadout Calculator UI ---
+const MACE_PRESETS = {
+  player: { label: 'Player 20 HP', target_health: 20, armor: 0, toughness: 0, protection: 0, max_height: 40, allow_crit: true },
+  netherite: { label: 'Netherite Prot IV', target_health: 20, armor: 20, toughness: 12, protection: 16, max_height: 40, allow_crit: true },
+  golem: { label: 'Iron Golem 100 HP', target_health: 100, armor: 0, toughness: 0, protection: 0, max_height: 60, allow_crit: true },
+  warden: { label: 'Warden 500 HP', target_health: 500, armor: 0, toughness: 0, protection: 0, max_height: 150, allow_crit: true },
+};
+
+function renderMaceSvgCurve(res) {
+  const curve = Array.isArray(res?.damage_curve) ? res.damage_curve : [];
+  if (!curve.length) return hint('No curve data.');
+  const W = 280;
+  const H = 128;
+  const padL = 34;
+  const padR = 10;
+  const padT = 10;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const targetHp = Math.max(1, Number(res.target_health ?? 20));
+  const maxH = Math.max(2, Number(res.max_height ?? curve[curve.length - 1].height ?? 40));
+  let maxDmg = targetHp * 1.25;
+  for (const pt of curve) {
+    const v = Math.max(Number(pt.best_damage ?? 0), Number(pt.density_5 ?? 0), Number(pt.breach_4 ?? 0), Number(pt.none ?? 0));
+    if (v > maxDmg) maxDmg = v;
+  }
+  maxDmg = Math.max(10, Math.ceil(maxDmg / 10) * 10);
+  const xOf = (ht) => padL + (Math.max(0, Math.min(maxH, ht)) / maxH) * plotW;
+  const yOf = (dmg) => padT + plotH - (Math.max(0, Math.min(maxDmg, dmg)) / maxDmg) * plotH;
+  const mkPts = (key) => curve.map((pt) => `${xOf(pt.height).toFixed(1)},${yOf(Number(pt[key] ?? 0)).toFixed(1)}`).join(' ');
+
+  const threshY = yOf(targetHp);
+  const bestH = res.best_min_one_shot_height;
+  const bestDot = (bestH !== null && bestH !== undefined && Number.isFinite(Number(bestH)))
+    ? `<circle cx="${xOf(Number(bestH)).toFixed(1)}" cy="${threshY.toFixed(1)}" r="3.4" fill="#38bdf8" stroke="#0b0e14" stroke-width="1.2" />`
+    : '';
+  const midH = Math.round(maxH / 2);
+  const svgStr = `<svg class="mace-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Mace damage versus height">
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#334155" stroke-width="1" />
+    <line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="#334155" stroke-width="1" />
+    <line x1="${padL}" y1="${threshY.toFixed(1)}" x2="${padL + plotW}" y2="${threshY.toFixed(1)}" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="4 3" />
+    <polyline fill="none" stroke="#64748b" stroke-width="1.4" points="${mkPts('none')}" />
+    <polyline fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="3 2" points="${mkPts('breach_4')}" />
+    <polyline fill="none" stroke="#38bdf8" stroke-width="1.6" points="${mkPts('density_5')}" />
+    ${bestDot}
+    <text x="${padL - 4}" y="${(padT + 4).toFixed(1)}" fill="#94a3b8" font-size="8.5" font-family="monospace" text-anchor="end">${Math.round(maxDmg)}</text>
+    <text x="${padL - 4}" y="${(threshY + 3).toFixed(1)}" fill="#f59e0b" font-size="8.5" font-family="monospace" text-anchor="end">${Math.round(targetHp)}</text>
+    <text x="${padL - 4}" y="${(padT + plotH).toFixed(1)}" fill="#64748b" font-size="8.5" font-family="monospace" text-anchor="end">0</text>
+    <text x="${padL}" y="${H - 6}" fill="#64748b" font-size="8.5" font-family="monospace" text-anchor="start">0m</text>
+    <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 6}" fill="#64748b" font-size="8.5" font-family="monospace" text-anchor="middle">${midH}m</text>
+    <text x="${padL + plotW}" y="${H - 6}" fill="#94a3b8" font-size="8.5" font-family="monospace" text-anchor="end">${maxH}m</text>
+  </svg>`;
+
+  const wrap = document.createElement('div');
+  wrap.innerHTML = svgStr;
+  const legend = h('div', { class: 'mace-legend mono' },
+    h('span', { class: 'mace-leg-item' }, h('span', { class: 'mace-leg-swatch', style: 'background:#38bdf8' }), 'Density V'),
+    h('span', { class: 'mace-leg-item' }, h('span', { class: 'mace-leg-swatch', style: 'background:#94a3b8' }), 'Breach IV'),
+    h('span', { class: 'mace-leg-item' }, h('span', { class: 'mace-leg-swatch', style: 'background:#64748b' }), 'Base'),
+    h('span', { class: 'mace-leg-item' }, h('span', { class: 'mace-leg-swatch', style: 'background:#f59e0b' }), `1-shot (${Math.round(targetHp)} HP)`),
+  );
+  wrap.appendChild(legend);
+  return wrap;
+}
+
+function renderMaceUi(res) {
+  const badge = $('maceBestBadge');
+  const curveWrap = $('maceCurveWrap');
+  const tableWrap = $('maceLoadoutTableWrap');
+  if (!res || !curveWrap || !tableWrap) return;
+
+  if (badge) {
+    const hMin = res.best_min_one_shot_height;
+    badge.textContent = (hMin !== null && hMin !== undefined)
+      ? `${res.best_choice} @ ${hMin}m`
+      : `${res.best_choice || 'None'} (>${res.max_height}m)`;
+  }
+
+  curveWrap.replaceChildren(renderMaceSvgCurve(res));
+
+  const loadouts = Array.isArray(res.loadouts) ? res.loadouts : [];
+  if (!loadouts.length) {
+    tableWrap.replaceChildren(hint('No loadouts returned.'));
+    return;
+  }
+  const thead = h('thead', {}, h('tr', {},
+    h('th', {}, 'Loadout'),
+    h('th', { class: 'num' }, '1-Shot'),
+    h('th', { class: 'num' }, 'Dmg @Min'),
+    h('th', { class: 'num' }, 'Dmg @Max'),
+  ));
+  const tbody = h('tbody', {}, ...loadouts.map((lo) => {
+    const isBest = lo.name === res.best_choice;
+    const minH = lo.min_one_shot_height;
+    return h('tr', { class: isBest ? 'is-best' : '' },
+      h('td', { class: 'mono' }, String(lo.name || '')),
+      h('td', { class: 'num mono' }, (minH !== null && minH !== undefined) ? `${minH}m` : `--`),
+      h('td', { class: 'num mono' }, lo.damage_at_min_height != null ? Number(lo.damage_at_min_height).toFixed(1) : '--'),
+      h('td', { class: 'num mono' }, Number(lo.damage_at_max_height ?? 0).toFixed(1)),
+    );
+  }));
+  tableWrap.replaceChildren(h('table', { class: 'compact-table' }, thead, tbody));
+}
+
+async function runMaceCalcUI() {
+  if (!state.engine) return;
+  const target_health = Math.max(1, Number($('maceTargetHealth')?.value ?? 20));
+  const armor = Math.max(0, Math.min(30, Number($('maceArmor')?.value ?? 0)));
+  const toughness = Math.max(0, Math.min(20, Number($('maceToughness')?.value ?? 0)));
+  const protection = Math.max(0, Math.min(20, Math.round(Number($('maceProtection')?.value ?? 0))));
+  const max_height = Math.max(2, Math.min(320, Math.round(Number($('maceMaxHeight')?.value ?? 40))));
+  const critical = $('maceAllowCrit') ? $('maceAllowCrit').checked : true;
+  try {
+    const res = await state.engine.callAsync('optimize_mace_loadout', {
+      target_health,
+      armor,
+      toughness,
+      protection,
+      max_height,
+      critical,
+    });
+    state.lastMaceReport = res;
+    renderMaceUi(res);
+  } catch (err) {
+    if ($('maceCurveWrap')) $('maceCurveWrap').replaceChildren(hint(`Error: ${err.message}`));
+  }
+}
+
+function scheduleMaceCalcUI() {
+  if (state._maceDebounceTimer) clearTimeout(state._maceDebounceTimer);
+  state._maceDebounceTimer = setTimeout(() => {
+    state._maceDebounceTimer = 0;
+    runMaceCalcUI();
+  }, 120);
 }
 
 async function runHillClimbUI() {
@@ -9444,7 +9971,14 @@ function showBeforeAfter(before) {
   });
   const baseC = before ? state.optimizedCircuit : state.originalCircuit;
   const curC = before ? state.originalCircuit : state.optimizedCircuit;
-  applySchematicDiff(baseC, curC, state.beforeAfterSource === 'spawn_proof' ? 'Spawn-proof' : 'Compactor');
+  let diffLabel = 'Compactor';
+  if (state.beforeAfterSource === 'spawn_proof') {
+    const objKey = state.beforeAfterObjective || $('worldLogicObjective')?.value || 'spawn_proof';
+    diffLabel = WORLD_LOGIC_OBJECTIVE_META[objKey]?.diffLabel || 'Spawn-proof';
+  } else if (state.beforeAfterSource === 'tnt_cannon') {
+    diffLabel = 'TNT Cannon';
+  }
+  applySchematicDiff(baseC, curC, diffLabel);
   if (state.beforeAfterSource === 'spawn_proof' && !state.lightOverlayActive && state.worldLogicReport) {
     refreshWorldLogic({ updateOverlay: false, silent: true }).catch(() => {});
   }
@@ -11390,7 +11924,7 @@ function wireInspector() {
   const AGEABLE_MOBS = new Set([
     'sheep', 'chicken', 'zombie', 'zombie_villager', 'cow', 'pig', 'villager', 'bee',
     'cat', 'wolf', 'fox', 'turtle', 'axolotl', 'strider', 'mooshroom', 'hoglin',
-    'piglin', 'zombified_piglin', 'drowned', 'husk', 'armadillo',
+    'piglin', 'zombified_piglin', 'drowned', 'husk', 'armadillo', 'rabbit',
   ]);
   const COLOR_MOBS = {
     sheep: { label: 'Wool Color', opts: WOOL_COLORS },
@@ -11399,6 +11933,8 @@ function wireInspector() {
     frog: { label: 'Frog Variant', opts: ['temperate', 'warm', 'cold'] },
     fox: { label: 'Fox Variant', opts: ['red', 'snow'] },
     axolotl: { label: 'Axolotl Variant', opts: ['lucy', 'wild', 'gold', 'cyan', 'blue'] },
+    parrot: { label: 'Parrot Variant', opts: ['red_blue', 'blue', 'green', 'yellow_blue', 'grey'] },
+    rabbit: { label: 'Rabbit Coat', opts: ['brown', 'white', 'black', 'black_splotched', 'gold', 'salt', 'evil'] },
     cat: { label: 'Cat Variant', opts: ['tabby', 'black', 'red', 'siamese', 'british_shorthair', 'calico', 'persian', 'ragdoll', 'white', 'jellie', 'all_black'] },
   };
   const syncSpawnMetaUi = () => {
@@ -11495,7 +12031,21 @@ function wireInspector() {
         const cv = $('spawnMetaColor').value;
         if (cv && cv !== 'none' && cv !== 'default') {
           if (et === 'sheep' || et === 'shulker') entObj.color = cv;
-          else entObj.variant = cv;
+          else if (et === 'axolotl') {
+            const axIdx = ['lucy', 'wild', 'gold', 'cyan', 'blue'].indexOf(cv);
+            entObj.variant = cv;
+            if (axIdx >= 0) entObj.axolotl_variant = axIdx;
+          } else if (et === 'parrot') {
+            const pIdx = ['red_blue', 'blue', 'green', 'yellow_blue', 'grey'].indexOf(cv);
+            entObj.variant = cv;
+            if (pIdx >= 0) entObj.parrot_variant = pIdx;
+          } else if (et === 'rabbit') {
+            const rMap = { brown: 0, white: 1, black: 2, black_splotched: 3, gold: 4, salt: 5, evil: 99 };
+            entObj.variant = cv;
+            if (cv in rMap) entObj.rabbit_variant = rMap[cv];
+          } else {
+            entObj.variant = cv;
+          }
         }
       }
       if ((et === 'splash_potion' || et === 'lingering_potion' || et === 'arrow') && $('spawnMetaPotion')) {
@@ -11606,9 +12156,86 @@ function wireInspector() {
     $('btnAnalyzeWorldLogic').onclick = guard(() => withBusy('btnAnalyzeWorldLogic', 'Analyzing...', () => refreshWorldLogic({ updateOverlay: state.lightOverlayActive, silent: false })));
   }
   if ($('btnSpawnProof')) $('btnSpawnProof').onclick = guard(runSpawnProofUI);
-  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envRandomTickSpeed', 'envMovableBE', 'envSlimeChunk', 'envNetherFortress', 'envOceanMonument']) {
+  if ($('worldLogicObjective')) {
+    $('worldLogicObjective').onchange = () => syncWorldLogicObjectiveUi();
+    syncWorldLogicObjectiveUi();
+  }
+  if ($('btnOptimizeCannon')) $('btnOptimizeCannon').onclick = guard(runTntCannonOptUI);
+  if ($('btnPreviewCannon3d')) $('btnPreviewCannon3d').onclick = guard(toggleCannonPreview3dUI);
+  if ($('btnApplyCannon')) $('btnApplyCannon').onclick = guard(applyCannonChangesUI);
+
+  if ($('macePresetGroup')) {
+    const presetBtns = $('macePresetGroup').querySelectorAll('button[data-mace-preset]');
+    for (const btn of presetBtns) {
+      btn.onclick = guard(() => {
+        const p = MACE_PRESETS[btn.dataset.macePreset];
+        if (!p) return;
+        if ($('maceTargetHealth')) $('maceTargetHealth').value = String(p.target_health);
+        if ($('maceArmor')) $('maceArmor').value = String(p.armor);
+        if ($('maceToughness')) $('maceToughness').value = String(p.toughness);
+        if ($('maceProtection')) $('maceProtection').value = String(p.protection);
+        if ($('maceMaxHeight')) $('maceMaxHeight').value = String(p.max_height);
+        if ($('maceAllowCrit')) $('maceAllowCrit').checked = !!p.allow_crit;
+        setPressed(presetBtns, (b) => b === btn);
+        runMaceCalcUI();
+      });
+    }
+  }
+  for (const id of ['maceTargetHealth', 'maceArmor', 'maceToughness', 'maceProtection', 'maceMaxHeight', 'maceAllowCrit']) {
+    const el = $(id);
+    if (!el) continue;
+    const onChange = () => {
+      if ($('macePresetGroup')) setPressed($('macePresetGroup').querySelectorAll('button'), () => false);
+      scheduleMaceCalcUI();
+    };
+    el.addEventListener('input', onChange);
+    el.addEventListener('change', onChange);
+  }
+  if ($('maceCalcCard')) {
+    $('maceCalcCard').addEventListener('toggle', () => {
+      if ($('maceCalcCard').open && !state.lastMaceReport) {
+        runMaceCalcUI();
+      }
+    });
+  }
+
+  const getLaunchBasis = () => {
+    const blocks = getBlocksArray();
+    const targetPos = state.selectedPos || blocks[0]?.pos || [1, 1, 1];
+    const look = state.renderer?.getHorizontalLookFacing() || 'east';
+    const dir = { east: [1, 0, 0], west: [-1, 0, 0], south: [0, 0, 1], north: [0, 0, -1] }[look] || [1, 0, 0];
+    const pos = [targetPos[0] + 0.5, targetPos[1] + 1.5, targetPos[2] + 0.5];
+    return { pos, dir, look };
+  };
+  if ($('btnLaunchTrident')) {
+    $('btnLaunchTrident').onclick = guard(() => {
+      const { pos, dir, look } = getLaunchBasis();
+      callTimelineTriggerRpc('timeline_launch_trident', {
+        pos,
+        vel: [dir[0] * 1.4, 0.12, dir[2] * 1.4],
+        impaling: 5,
+        loyalty: 3,
+        channeling: true,
+        owner_pos: pos,
+      }, `Launched Loyalty III Trident facing ${look}`);
+    });
+  }
+  if ($('btnShootCrossbow')) {
+    $('btnShootCrossbow').onclick = guard(() => {
+      const { pos, dir, look } = getLaunchBasis();
+      callTimelineTriggerRpc('timeline_shoot_crossbow', {
+        pos,
+        vel: [dir[0] * 1.6, 0.08, dir[2] * 1.6],
+        piercing: 4,
+        spectral: true,
+        on_fire: false,
+      }, `Shot Spectral Crossbow facing ${look}`);
+    });
+  }
+
+  for (const id of ['envTimeOfDay', 'envWeather', 'envDimension', 'envBiome', 'envMoonPhase', 'envRandomTickSpeed', 'envMovableBE', 'envSlimeChunk', 'envNetherFortress', 'envOceanMonument', 'envWitchHut', 'envPillagerOutpost']) {
     if ($(id)) $(id).onchange = guard(() => {
-      applyWorldEnvironmentChange();
+      applyWorldEnvironmentChange(id);
       updateSlimeChunkOracleUI();
     });
   }
@@ -12094,6 +12721,7 @@ async function boot() {
         if (state.tool === 'place' && !state.manualFacing) updateBuildBanner();
       },
     });
+    window.addEventListener('pagehide', () => state.renderer?.dispose());
     window.__rsStudio = {
       state,
       getBlocksArray,
@@ -14364,6 +14992,75 @@ async function buildOfflineHtmlReport(opts = {}) {
   const spawnLeaks = wlRep?.leak_spawn_cells ?? 0;
   const wlWarnings = Array.isArray(wlRep?.warnings) ? wlRep.warnings : [];
   const generatedAt = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const wlOpt = state.lastWorldLogicOpt;
+  const wlOptHtml = (() => {
+    if (!wlOpt?.res) return '';
+    const r = wlOpt.res;
+    const objName = WORLD_LOGIC_OBJECTIVE_META[wlOpt.objective]?.diffLabel || wlOpt.objective;
+    let extra = '';
+    if (wlOpt.objective === 'crop_layout' && r.best_crop_layout) {
+      const ic = r.initial_crop_layout || {};
+      const bc = r.best_crop_layout;
+      extra = `<div class="grid-4" style="margin-top:10px;">
+        <div class="kpi"><div class="kpi-k">Ripe Crops / Hr</div><div class="kpi-v mono">${Number(ic.ripe_crops_per_hour ?? 0).toFixed(1)} &rarr; ${Number(bc.ripe_crops_per_hour ?? 0).toFixed(1)}</div></div>
+        <div class="kpi"><div class="kpi-k">Planted (W / C)</div><div class="kpi-v mono">${bc.planted_crops ?? 0} (${bc.wheat_count ?? 0}/${bc.carrot_count ?? 0})</div></div>
+        <div class="kpi"><div class="kpi-k">Hydrated / Water</div><div class="kpi-v mono">${bc.hydrated_crops ?? 0} / ${bc.water_count ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Penalized Crops</div><div class="kpi-v mono">${bc.penalized_crops ?? 0}</div></div>
+      </div>`;
+    } else if (wlOpt.objective === 'min_lights' && r.best_min_lights) {
+      const im = r.initial_min_lights || {};
+      const bm = r.best_min_lights;
+      extra = `<div class="grid-4" style="margin-top:10px;">
+        <div class="kpi"><div class="kpi-k">Lanterns Placed</div><div class="kpi-v mono">${bm.lanterns_placed ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Total Lights</div><div class="kpi-v mono">${bm.total_light_sources ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Dark Cells</div><div class="kpi-v mono">${im.spawnable_dark_cells ?? 0} &rarr; ${bm.spawnable_dark_cells ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Spawn-Proof</div><div class="kpi-v mono">${bm.is_spawn_proof ? 'YES' : 'NO'}</div></div>
+      </div>`;
+    }
+    return `<section class="card">
+      <h2>World-Logic Optimization (${escHtml(objName)})</h2>
+      <div class="grid-4">
+        <div class="kpi"><div class="kpi-k">Objective</div><div class="kpi-v mono">${escHtml(wlOpt.objective)}</div></div>
+        <div class="kpi"><div class="kpi-k">Evaluations</div><div class="kpi-v mono">${r.evaluations ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Blocks Changed</div><div class="kpi-v mono">${r.blocks_changed ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Elapsed</div><div class="kpi-v mono">${Number(wlOpt.elapsedMs ?? 0).toFixed(0)} ms</div></div>
+      </div>
+      ${extra}
+    </section>`;
+  })();
+
+  const cannonRep = state.lastCannonReport;
+  const cannonHtml = (() => {
+    if (!cannonRep) return '';
+    const chRows = (cannonRep.changes || []).map((c) => `<tr><td class="mono">${escHtml(fmtPos(c.pos))}</td><td class="mono">${escHtml(c.before || 'air')}</td><td class="mono">${escHtml(c.after || 'air')}</td></tr>`).join('');
+    return `<section class="card">
+      <h2>TNT Cannon Ballistic Optimization${cannonRep.out_of_reach ? ' (Out of Reach)' : ''}</h2>
+      <div class="grid-4">
+        <div class="kpi"><div class="kpi-k">Target</div><div class="kpi-v mono">(${escHtml(fmtVec3Short(cannonRep.target))})</div></div>
+        <div class="kpi"><div class="kpi-k">Miss Distance</div><div class="kpi-v mono">${Number(cannonRep.initial_dist ?? 0).toFixed(2)} &rarr; ${Number(cannonRep.best_dist ?? 0).toFixed(2)}m</div></div>
+        <div class="kpi"><div class="kpi-k">Best Impact</div><div class="kpi-v mono">(${escHtml(fmtVec3Short(cannonRep.best_impact_pos))})</div></div>
+        <div class="kpi"><div class="kpi-k">Self Damage</div><div class="kpi-v mono">${cannonRep.self_damage ?? 0} blk</div></div>
+      </div>
+      ${cannonRep.out_of_reach ? `<p class="sub" style="margin:10px 0 0;">Out of reach: ${escHtml(cannonRep.out_of_reach_reason || 'Target exceeds maximum range.')}</p>` : ''}
+      ${chRows ? `<table style="margin-top:10px;"><thead><tr><th>Coord</th><th>Before</th><th>After</th></tr></thead><tbody>${chRows}</tbody></table>` : ''}
+    </section>`;
+  })();
+
+  const maceRep = state.lastMaceReport;
+  const maceHtml = (() => {
+    if (!maceRep) return '';
+    const loRows = (maceRep.loadouts || []).slice(0, 10).map((lo) => `<tr><td class="mono">${escHtml(lo.name)}</td><td class="num">${lo.min_one_shot_height != null ? `${lo.min_one_shot_height}m` : '--'}</td><td class="num">${lo.damage_at_min_height != null ? Number(lo.damage_at_min_height).toFixed(1) : '--'}</td><td class="num">${Number(lo.damage_at_max_height ?? 0).toFixed(1)}</td></tr>`).join('');
+    return `<section class="card">
+      <h2>Mace Loadout Optimization</h2>
+      <div class="grid-4">
+        <div class="kpi"><div class="kpi-k">Target Stats</div><div class="kpi-v mono">${maceRep.target_health} HP · A${maceRep.armor}/T${maceRep.toughness}/P${maceRep.protection_points ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-k">Best Loadout</div><div class="kpi-v mono">${escHtml(maceRep.best_choice || '--')}</div></div>
+        <div class="kpi"><div class="kpi-k">Min 1-Shot Height</div><div class="kpi-v mono">${maceRep.best_min_one_shot_height != null ? `${maceRep.best_min_one_shot_height}m` : '--'}</div></div>
+        <div class="kpi"><div class="kpi-k">Critical Hit</div><div class="kpi-v mono">${maceRep.critical ? 'Enabled' : 'Disabled'}</div></div>
+      </div>
+      ${loRows ? `<table style="margin-top:10px;"><thead><tr><th>Loadout</th><th class="num">1-Shot H</th><th class="num">Dmg @ Min</th><th class="num">Dmg @ Max</th></tr></thead><tbody>${loRows}</tbody></table>` : ''}
+    </section>`;
+  })();
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -14435,6 +15132,12 @@ async function buildOfflineHtmlReport(opts = {}) {
     </div>
     ${wlWarnings.length ? `<ul class="sub" style="margin:10px 0 0 18px;">${wlWarnings.slice(0, 12).map((w) => `<li>${escHtml(typeof w === 'string' ? w : (w.message || JSON.stringify(w)))}</li>`).join('')}</ul>` : '<p class="sub" style="margin:10px 0 0;">No critical world-logic warnings reported.</p>'}
   </section>
+
+  ${wlOptHtml}
+
+  ${cannonHtml}
+
+  ${maceHtml}
 
   ${(inputs.length || outputs.length) ? `<section class="card">
     <h2>Input &amp; Output Ports (${inputs.length} Inputs, ${outputs.length} Outputs)</h2>
@@ -14586,6 +15289,42 @@ function buildCommandPaletteCatalog() {
     if (btn) selectTab(btn);
     runDelayMatrix();
   });
+  add('verify:crossVersion', 'Verify', 'Verify Cross-Version', 'Verify circuit against spec across all 12 Minecraft versions', '', () => {
+    setPanelVisible(true);
+    const btn = $('tabbtn-ai');
+    if (btn) selectTab(btn);
+    $('verifyOutput')?.closest('.card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    runFormalCheck('cross');
+  });
+  add('wl:optimize', 'World', 'Optimize World Logic', 'Run selected world-logic optimizer (spawn-proof, lanterns, farm, crops)', '', () => {
+    setPanelVisible(true);
+    const btn = $('tabbtn-ai');
+    if (btn) selectTab(btn);
+    $('worldLogicObjective')?.closest('.card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    runSpawnProofUI();
+  });
+  add('cannon:optimize', 'World', 'Optimize TNT Cannon', 'Tune TNT cannon charge count and payload repeater timing for aim target', '', () => {
+    setPanelVisible(true);
+    const btn = $('tabbtn-ai');
+    if (btn) selectTab(btn);
+    const card = $('tntCannonCard');
+    if (card) {
+      card.open = true;
+      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    runTntCannonOptUI();
+  });
+  add('mace:calc', 'Inspect', 'Mace Loadout Calculator', 'Compare Density vs Breach 1-shot fall height and damage curve', '', () => {
+    setPanelVisible(true);
+    const btn = $('tabbtn-inspector');
+    if (btn) selectTab(btn);
+    const card = $('maceCalcCard');
+    if (card) {
+      card.open = true;
+      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    runMaceCalcUI();
+  });
   add('edit:replaceBlock', 'Edit', 'Replace Block in Region / Circuit...', 'Palette block-swap preserving properties (Undo-tracked)', '', () => openBlockSwapModal({ regionOnly: null }));
   add('edit:cropBounds', 'Edit', 'Crop to Non-Air Bounds', 'Trim air and shift build origin to (0,0,0)', '', () => cropCircuitToNonAirBounds());
   add('edit:rotCircuit90', 'Edit', 'Rotate 90 CW', 'Rotate entire circuit 90 deg clockwise around Y', '', () => rotateCircuit90CW());
@@ -14634,7 +15373,7 @@ function buildCommandPaletteCatalog() {
 
   // Exports
   for (const [fmt, lbl, sub] of [
-    ['html_report', 'Export Offline HTML Engineering Report', 'Self-contained printable .html report'],
+    ['html_report', 'Export Offline HTML Report', 'Self-contained printable .html engineering report'],
     ['litematic', 'Export Litematica (.litematic)', 'Java schematic with TileEntities'],
     ['schem', 'Export Sponge v2 (.schem)', 'WorldEdit compatible schematic'],
     ['schem3', 'Export Sponge v3 (.schem)', 'Modern Sponge v3 format'],

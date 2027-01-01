@@ -4125,6 +4125,13 @@ fn optimize_crop_layout(
         }
     }
 
+    // Wave 20 Perf P2.2: Exact 81-entry LUT over `eighth_f = round(f * 8)` (all exact Minecraft crop growth points `f = q * 0.25` and `f/2 = q * 0.125`, 0 float division/floor in SA inner loop!)
+    let mut chance_lut = [0.0f64; 81];
+    for e8 in 1..81usize {
+        let fv = (e8 as f64) * 0.125;
+        chance_lut[e8] = factor / ((25.0f64 / fv).floor() + 1.0f64);
+    }
+
     let mut hyd_buf = vec![false; n];
     let eval_flat = |state: &[u8], hyd: &mut [bool]| -> f64 {
         hyd.copy_from_slice(&ext_hydrated);
@@ -4141,7 +4148,8 @@ fn optimize_crop_layout(
             if st >= 2 || !light_ok[i] {
                 continue;
             }
-            let mut f = 1.0 + if hyd[i] { 3.0 } else { 1.0 };
+            // Quarter-units (`f * 4`): base `1.0 + (3.0 | 1.0)` = `16 | 8`, each neighbor `+3 | +1` (max `16 + 24 = 40`).
+            let mut fq: usize = if hyd[i] { 16 } else { 8 };
             let mut same_ew = false;
             let mut same_ns = false;
             let mut same_diag = false;
@@ -4157,7 +4165,7 @@ fn optimize_crop_layout(
                     (e.is_farmland, e.hydrated, e.crop_code == st as i8)
                 };
                 if is_fm {
-                    f += if n_hyd { 0.75 } else { 0.25 };
+                    fq += if n_hyd { 3 } else { 1 };
                 }
                 if same {
                     if k < 2 {
@@ -4169,11 +4177,8 @@ fn optimize_crop_layout(
                     }
                 }
             }
-            if (same_ew && same_ns) || same_diag {
-                f *= 0.5;
-            }
-            let chance = 1.0f64 / ((25.0f64 / f).floor() + 1.0f64);
-            total += chance * factor;
+            let e8 = if (same_ew && same_ns) || same_diag { fq } else { fq << 1 };
+            total += chance_lut[e8];
         }
         total
     };
@@ -4213,11 +4218,13 @@ fn optimize_crop_layout(
             });
         }
 
+        let mut cand = vec![0u8; n];
+        let mut water_cells: Vec<usize> = Vec::with_capacity(n);
         for step in 1..=steps_per_restart {
             if evals >= steps + 1 {
                 break;
             }
-            let mut cand = cur.clone();
+            cand.copy_from_slice(&cur);
             let roll = rng.gen_f64();
             if roll < 0.25 && (!rows.is_empty() || !cols.is_empty()) {
                 // Stripe move (row or column paint, matching wheat.rs)
@@ -4248,11 +4255,12 @@ fn optimize_crop_layout(
                 }
             } else if roll < 0.48 {
                 // Water relocation or toggle
-                let water_cells: Vec<usize> = cand
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &s)| (s == 3).then_some(i))
-                    .collect();
+                water_cells.clear();
+                for (i, &s) in cand.iter().enumerate() {
+                    if s == 3 {
+                        water_cells.push(i);
+                    }
+                }
                 if !water_cells.is_empty() && rng.chance(0.7) {
                     let wi = water_cells[rng.gen_range(water_cells.len())];
                     let target = rng.gen_range(n);
@@ -4281,11 +4289,11 @@ fn optimize_crop_layout(
             let frac = step as f64 / steps_per_restart as f64;
             let temp = 6.0 * (1.0 - frac).powi(2) + 0.001;
             if val >= cur_val || rng.gen_f64() < ((val - cur_val) / temp).exp() {
-                cur = cand;
+                std::mem::swap(&mut cur, &mut cand);
                 cur_val = val;
                 if val > global_best_val + 1e-9 {
                     global_best_val = val;
-                    global_best = cur.clone();
+                    global_best.copy_from_slice(&cur);
                     history.push(WorldLogicHistoryPoint {
                         evaluation: evals,
                         score: global_best_val,
@@ -5598,7 +5606,7 @@ fn optimize_min_lights(
             while !uncovered_cells.is_empty() && stall < max_stall && evals < steps + 1 {
                 let mut best_move: Option<(usize, usize, i64, i64)> = None; // (slot_idx, new_spot, delta_w, delta_raw)
 
-                // Inline exact incremental delta helper (mutates cover_count briefly and restores — O(|old|+|new|), 0 allocs!)
+                // Wave 20 Perf P2.3: Read-only disjoint fast path when lanterns are > 28 Manhattan blocks apart (0 writes, 0 restore loop!)
                 let test_move = |slot_i: usize, new_si: usize, cc: &mut [u16]| -> (i64, i64) {
                     let old_si = cur[slot_i];
                     if old_si == new_si {
@@ -5606,6 +5614,25 @@ fn optimize_min_lights(
                     }
                     let mut dw: i64 = 0;
                     let mut dr: i64 = 0;
+                    let p_old = spots[old_si].0;
+                    let p_new = spots[new_si].0;
+                    if (p_old.x - p_new.x).abs() + (p_old.y - p_new.y).abs() + (p_old.z - p_new.z).abs() > 28 {
+                        for &d in &spot_cov[old_si] {
+                            let di = d as usize;
+                            if cc[di] == 1 {
+                                dw += weights[di] as i64;
+                                dr += 1;
+                            }
+                        }
+                        for &d in &spot_cov[new_si] {
+                            let di = d as usize;
+                            if cc[di] == 0 {
+                                dw -= weights[di] as i64;
+                                dr -= 1;
+                            }
+                        }
+                        return (dw, dr);
+                    }
                     for &d in &spot_cov[old_si] {
                         let di = d as usize;
                         cc[di] -= 1;

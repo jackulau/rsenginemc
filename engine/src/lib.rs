@@ -2044,15 +2044,12 @@ mod tests {
 
         // 1. All 85 built-in templates instantiate cleanly!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 103, "Expected 103 verified templates, got {}", tpls.len());
+        assert_eq!(tpls.len(), 106, "Expected 106 verified templates, got {}", tpls.len());
         for (name, _) in &tpls {
             let c = get_template(name).unwrap_or_else(|e| panic!("Template {} failed: {}", name, e));
             assert!(!c.blocks.is_empty(), "Template {} has no blocks", name);
             // Dust, diodes and rails need a block with a top under them, or the build cannot be placed in the game.
-            // These three older layouts still hold one diode in the air; they need a redesign of their own.
-            if matches!(*name, "qc_tree_farm_utf" | "shulker_box_unloader_1wide" | "slime_chunk_farm_lcg") {
-                continue;
-            }
+            // Zero skip list: all templates must have grounded redstone placement!
             for (pos, b) in c.blocks.iter() {
                 if !matches!(b, Block::Dust { .. } | Block::Repeater { .. } | Block::Comparator { .. } | Block::Rail { .. }) {
                     continue;
@@ -3439,7 +3436,7 @@ mod tests {
         // 1. ALL 85 templates: O(K) `Timeline::step_delta` matches full BTreeMap snapshot diff BIT-FOR-BIT
         //    across strides (1, 3, 7) + input toggles, AND `assert_fast_grid_in_sync()` passes after every stride!
         let all_templates = list_templates();
-        assert_eq!(all_templates.len(), 103, "Expected 103 built-in templates");
+        assert_eq!(all_templates.len(), 106, "Expected 106 built-in templates");
         for (name, _) in &all_templates {
             let c = get_template(name).unwrap();
             let mut tl = Timeline::new(c.clone(), c.version, 8);
@@ -6064,7 +6061,7 @@ mod tests {
 
         // 0. Total template count == 94!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 103, "Expected 103 templates in Wave 19, got {}", tpls.len());
+        assert_eq!(tpls.len(), 106, "Expected 106 templates in Wave 20, got {}", tpls.len());
 
         // 1. Template #86 (`pale_garden_warden_chorus_lab`):
         //    Pale Garden Creaking Heart + Eyeblossom Night Clock + Resin Farm + 3D DDA Wool Corner-Baffle +
@@ -6270,7 +6267,7 @@ mod tests {
         use crate::world_logic::{analyze_world_logic, Dimension, WorldEnvironment};
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 103, "Expected 103 templates in Wave 19");
+        assert_eq!(list_templates().len(), 106, "Expected 106 templates in Wave 20");
 
         // 1. Template #89 (`nether_portal_fire_anvil_lab`):
         //    Portal Fire-Charge Ignition + 1-Tile Water Cascade Extinguish + Soul Fire & Piglin Immunity/End Zombification +
@@ -6548,7 +6545,7 @@ mod tests {
         use crate::versions::MinecraftVersion;
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 103, "Expected 103 templates in Wave 19");
+        assert_eq!(list_templates().len(), 106, "Expected 106 templates in Wave 20");
 
         // 1. Template #92 (`auto_melon_moss_campfire_farm`):
         //    Melon stem fruiting -> Observer+Piston harvest -> stem detach back to age=7 -> HopperMinecart->Barrel +
@@ -6776,7 +6773,7 @@ mod tests {
         use crate::world_logic::{Dimension, WorldEnvironment};
 
         // 0. Total template count == 100!
-        assert_eq!(list_templates().len(), 103, "Expected 103 templates in Wave 19");
+        assert_eq!(list_templates().len(), 106, "Expected 106 templates in Wave 20");
 
         // 1. Template #95 (`spawner_disc_silverfish_arena`):
         //    Mid-Air Spawner (ignores 6 Chickens same-type cap, light-disable switch, Spawn Egg RPC),
@@ -7029,7 +7026,7 @@ mod tests {
 
         // 0. 100-TEMPLATE MILESTONE!
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 103, "Expected 103 templates in Wave 19, got {}", tpls.len());
+        assert_eq!(tpls.len(), 106, "Expected 106 templates in Wave 20, got {}", tpls.len());
 
         // 1. Template #98 (`witch_shulker_spider_combat_lab`):
         //    Witch 85% magic resistance + 32-GT fire_resistance drinking + mid-drink held potion drop,
@@ -7314,7 +7311,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let tpls = list_templates();
-        assert_eq!(tpls.len(), 103, "Expected 103 templates in Wave 19, got {}", tpls.len());
+        assert_eq!(tpls.len(), 106, "Expected 106 templates in Wave 20, got {}", tpls.len());
 
         // 1. Template #101 (`lingering_creeper_evoker_arena`):
         //    Lingering AreaEffectCloud + DragonFireball + Bottle Harvest, Creeper Proximity Fuse + Status Cloud + Ocelot Flee,
@@ -7564,5 +7561,211 @@ mod tests {
         let b = Bounds::new(Pos::new(20, 1, 20), Pos::new(21, 2, 21));
         let rep = optimize_circuit(&big, &vectors, &OptimizeConfig { steps: 1, run_final_prune: false, editable_bounds: Some(b), ..cfg });
         assert!(rep.best_circuit.blocks.len() > 150);
+    }
+
+    #[test]
+    fn test_wave20_10_mechanics_4_mobs_and_3_templates() {
+        use crate::library::*;
+        use crate::versions::MinecraftVersion;
+        use crate::world_logic::{
+            analyze_world_logic, compute_light_grid, spawn_classes_at, Biome, WorldEnvironment,
+        };
+
+        // 1. Template #104: Jukebox fast-path idle torch fix + Allay dancing & duplication + Parrot mimicry & Java/Bedrock cookie + Rabbit raid + Coral dry!
+        {
+            let c104 = build_jukebox_allay_parrot_duplicator();
+            let mut sj = Simulator::from_circuit_version(&c104, MinecraftVersion::Java1_21_4);
+            assert_eq!(sj.read_output("JUKEBOX_IDLE_TORCH"), Some(1), "Idle jukebox torch starts ON");
+            sj.set_input("PLAY_DISC", 1).unwrap();
+            sj.step_ticks(6);
+            assert_eq!(sj.read_output("JUKEBOX_IDLE_TORCH"), Some(0), "Playing jukebox must turn attached torch OFF!");
+            let allay_id = sj.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Allay, .. })).unwrap().id;
+            let parrot_id = sj.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Parrot, .. })).unwrap().id;
+            assert!(sj.entity_meta.get(&allay_id).map(|m| m.allay_dancing).unwrap_or(false), "Allay within 3 blk of playing jukebox must dance!");
+            assert!(sj.entity_meta.get(&parrot_id).map(|m| m.parrot_dancing).unwrap_or(false), "Parrot within 3 blk of playing jukebox must dance!");
+            assert_eq!(sj.entity_meta.get(&parrot_id).and_then(|m| m.parrot_mimic_kind), Some(MobKind::Creeper), "Parrot within 20 blk of Creeper must mimic creeper!");
+
+            // Allay amethyst duplication + 6000-GT cooldown
+            let (act, dup_id, _, _, _) = sj.feed_mob(allay_id, "amethyst_shard").unwrap();
+            assert_eq!(act, "duplicated");
+            assert!(dup_id.is_some());
+            assert_eq!(sj.entity_meta.get(&allay_id).map(|m| m.allay_duplication_cooldown), Some(6000));
+            let (act2, dup2, _, _, _) = sj.feed_mob(allay_id, "amethyst_shard").unwrap();
+            assert_eq!(act2, "noop");
+            assert!(dup2.is_none());
+
+            // Java Parrot cookie instant kill vs Bedrock Fatal Poison V!
+            let (pact_j, _, _, _, palive_j) = sj.feed_mob(parrot_id, "cookie").unwrap();
+            assert_eq!(pact_j, "killed_by_cookie");
+            assert!(!palive_j, "Java Parrot fed cookie must die immediately!");
+
+            let mut sb = Simulator::from_circuit_version(&c104, MinecraftVersion::Bedrock1_21);
+            let pb_id = sb.entities.iter().find(|e| matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Parrot, .. })).unwrap().id;
+            let (pact_b, _, _, fp_b, palive_b) = sb.feed_mob(pb_id, "cookie").unwrap();
+            assert_eq!(pact_b, "fatal_poison");
+            assert!(palive_b && fp_b >= 19000, "Bedrock Parrot fed cookie must receive Fatal Poison V!");
+            sb.step_ticks(120);
+            assert!(!sb.entities.iter().any(|e| e.id == pb_id && e.alive), "Bedrock Fatal Poison must kill Parrot past 1 HP!");
+
+            // Wait for 20-GT jukebox song to finish (still has_record=true, playing=false -> torch MUST turn back ON!), Rabbit raid, and Coral dry!
+            sj.step_ticks(110);
+            assert_eq!(sj.read_output("JUKEBOX_IDLE_TORCH"), Some(1), "Finished jukebox (has_record=true, playing=false) MUST re-light attached torch!");
+            assert_eq!(sj.read_output("RABBIT_RAID_DETECTED"), Some(1), "Rabbit must raid mature carrots and trip Observer -> CopperBulb!");
+            assert_eq!(sj.read_output("CORAL_DRIED"), Some(1), "Dry tube_coral_block must die in 60..=99 GT and trip Observer -> CopperBulb!");
+            assert!(
+                matches!(sj.blocks.get(&Pos::new(13, 1, 3)), Some(Block::Custom { id, .. }) if id == "dead_tube_coral_block"),
+                "Expected dead_tube_coral_block at (13,1,3)"
+            );
+            assert!(
+                matches!(sj.blocks.get(&Pos::new(13, 1, 6)), Some(Block::Custom { id, .. }) if id == "brain_coral_block"),
+                "Hydrated brain_coral_block must stay alive!"
+            );
+            sj.assert_fast_grid_in_sync();
+        }
+
+        // 2. Template #105: Axolotl bucket dispenser + Guardian assist Regen/Mining-Fatigue clear + Play Dead + Crossbow Piercing/Spectral (Java vs Bedrock) + Shield + Impaling/Loyalty Trident!
+        {
+            let c105 = build_axolotl_guardian_trident_arena();
+            let mut sj = Simulator::from_circuit_version(&c105, MinecraftVersion::Java1_21_4);
+            sj.environment.player_pos = Some([3.5, 1.0, 3.5]);
+            sj.player_mining_fatigue_ticks = 600;
+            sj.set_input("DISPENSE_AXOLOTL", 1).unwrap();
+            sj.step_ticks(10);
+            assert!(
+                sj.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Axolotl, .. })).count() >= 2,
+                "Dispenser axolotl_bucket must spawn a live Axolotl!"
+            );
+            // Hurt the Guardian to 1 HP so Axolotl finishes it -> Assist Regen + Mining Fatigue cleared!
+            let guard_id = sj.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Guardian, .. })).unwrap().id;
+            let _ = sj.damage_mob_ex(guard_id, 29.0);
+            sj.step_ticks(30);
+            assert!(sj.player_regeneration_ticks >= 100, "Axolotl assisting Guardian kill must grant Regeneration!");
+            assert_eq!(sj.player_mining_fatigue_ticks, 0, "Axolotl assisting Guardian kill must clear Mining Fatigue!");
+
+            // Axolotl Play Dead when hurt underwater below 50% HP (14 -> 6 HP)
+            let ax_id = sj.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Axolotl, .. })).unwrap().id;
+            let _ = sj.damage_mob_ex(ax_id, 8.0);
+            sj.step_ticks(2);
+            assert!(sj.entity_meta.get(&ax_id).map(|m| m.play_dead_ticks > 0).unwrap_or(false), "Damaged underwater Axolotl must enter Play Dead!");
+
+            // Shield block + Axe 100-GT disable + Piercing bypass + Spectral Glowing (Java) vs no Glowing (Bedrock)
+            let z_id = sj.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })).unwrap().id;
+            let h_id = sj.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Husk, .. })).unwrap().id;
+            let _ = sj.equip_mob_w20(z_id, "shield", None, Some(true)).unwrap();
+            let (d_blk, _, _, blocked, _) = sj.damage_mob_with_weapon(z_id, 8.0, false);
+            assert!(blocked && d_blk == 0.0, "Raised Shield must block non-axe melee hit!");
+            let (_, _, _, blk_axe, dis_gt) = sj.damage_mob_with_weapon(z_id, 8.0, true);
+            assert!(blk_axe && dis_gt == 100, "Axe hit must disable raised Shield for 100 GT!");
+            let (d_after, _, _, blk_after, _) = sj.damage_mob_with_weapon(z_id, 4.0, false);
+            assert!(!blk_after && d_after > 0.0, "Subsequent hit during 100-GT Shield disable must land!");
+
+            // Let 10-GT hurt invulnerability expire, then re-raise shield on Zombie and shoot Piercing IV + Spectral arrow through BOTH Zombie & Husk!
+            sj.step_ticks(12);
+            sj.entity_meta.entry(z_id).or_default().shield_disabled_ticks = 0;
+            let _ = sj.equip_mob_w20(z_id, "shield", None, Some(true)).unwrap();
+            let _ = sj.shoot_crossbow([9.5, 1.5, 3.5], [1.0, 0.0, 0.0], 4, true, None, false);
+            sj.step_ticks(8);
+            assert!(sj.entity_meta.get(&z_id).map(|m| m.glowing_ticks > 0).unwrap_or(false), "Java Spectral+Piercing arrow must pierce Shield & apply Glowing to Zombie!");
+            assert!(sj.entity_meta.get(&h_id).map(|m| m.glowing_ticks > 0).unwrap_or(false), "Java Piercing IV arrow must continue through Zombie to hit Husk!");
+
+            // Bedrock: Spectral arrow must NOT apply Glowing, while Impaling V hits wet non-aquatic Husk!
+            let mut sb = Simulator::from_circuit_version(&c105, MinecraftVersion::Bedrock1_21);
+            sb.environment.weather = crate::world_logic::Weather::Rain;
+            let zb_id = sb.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Zombie, .. })).unwrap().id;
+            let _ = sb.shoot_crossbow([9.5, 1.5, 3.5], [1.0, 0.0, 0.0], 0, true, None, false);
+            sb.step_ticks(4);
+            assert_eq!(sb.entity_meta.get(&zb_id).map(|m| m.glowing_ticks).unwrap_or(0), 0, "Bedrock must NOT apply Spectral Arrow Glowing!");
+
+            let hb_id = sb.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Husk, .. })).unwrap().id;
+            let hp_before_b = match sb.entities.iter().find(|e| e.id == hb_id).unwrap().kind { EntityKind::Mob { health, .. } => health, _ => 0.0 };
+            let tid_b = sb.launch_trident([11.5, 1.5, 3.5], [1.0, 0.0, 0.0], 5, 3, false, Some([7.0, 1.5, 3.5]));
+            sb.step_ticks(3);
+            let hp_after_b = sb.entities.iter().find(|e| e.id == hb_id && e.alive).map(|e| match e.kind { EntityKind::Mob { health, .. } => health, _ => 0.0 }).unwrap_or(0.0);
+            assert!(hp_before_b - hp_after_b >= 18.0, "Bedrock Impaling V in rain must deal 8 + 12.5 = 20.5 dmg to wet Husk! dealt={}", hp_before_b - hp_after_b);
+            assert!(
+                sb.entity_meta.get(&tid_b).map(|m| m.trident_returning).unwrap_or(false),
+                "Loyalty III Trident must enter returning state after striking Husk!"
+            );
+            sb.step_ticks(30);
+            assert!(
+                !sb.entities.iter().any(|e| e.id == tid_b && e.alive),
+                "Loyalty III Trident must fly back and be collected at owner_pos!"
+            );
+        }
+
+        // 3. Template #106: Cocoa 3x harvest into Barrel + Husk 2-stage drown + Snow Golem snow trail vs Desert melt + XP Orb Mending + Biome Spawn Matrix!
+        {
+            let c106 = build_swamp_husk_snowgolem_biome_lab();
+            let mut sim = Simulator::from_circuit_version(&c106, MinecraftVersion::Java1_21_4);
+            sim.player_mending_damage = 10;
+            sim.environment.player_pos = Some([12.6, 1.0, 6.0]);
+            sim.set_input("HARVEST_COCOA", 1).unwrap();
+            sim.step_ticks(36);
+            let barrel_beans: u32 = sim.inventories.get(&Pos::new(4, 1, 3)).map(|inv| {
+                inv.slots.iter().flatten().filter(|s| s.item == "cocoa_beans").map(|s| s.count as u32).sum()
+            }).unwrap_or(0);
+            assert_eq!(barrel_beans, 3, "Harvesting mature age=2 cocoa pod must deliver 3x cocoa_beans into Barrel!");
+            assert_eq!(sim.player_mending_damage, 0, "7 XP collected (3+4) must repair 10 Mending damage (using 5 XP)!");
+            assert_eq!(sim.player_xp_collected, 2, "Remaining 2 XP after Mending repair must go to player XP!");
+            assert!(
+                matches!(sim.blocks.get(&Pos::new(13, 1, 3)), Some(Block::Custom { id, .. }) if id == "snow"),
+                "Snow Golem in Swamp (temp 0.8 <= 0.8) must leave snow trail!"
+            );
+
+            // Switch to Desert -> Snow Golem takes heat damage and dies!
+            sim.set_environment_fields(Some("desert"), None, None, None, None, None, None, None, None).unwrap();
+            sim.step_ticks(90);
+            let sg_alive = sim.entities.iter().any(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::SnowGolem, .. }));
+            assert!(!sg_alive, "Snow Golem in Desert (temp 2.0 > 1.0) without Fire Resistance must melt!");
+
+            // Husk 2-stage drown: 600 GT air + 300 GT convert -> Zombie (900 GT), then +900 GT -> Drowned!
+            let husk_id = sim.entities.iter().find(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Husk, .. })).unwrap().id;
+            sim.step_ticks(850);
+            let stage1 = sim.entities.iter().find(|e| e.id == husk_id).map(|e| match e.kind { EntityKind::Mob { mob_type, .. } => mob_type, _ => MobKind::Husk });
+            assert_eq!(stage1, Some(MobKind::Zombie), "Submerged Husk must convert to Zombie at ~900 GT (stage 1)!");
+            sim.step_ticks(920);
+            let stage2 = sim.entities.iter().find(|e| e.id == husk_id).map(|e| match e.kind { EntityKind::Mob { mob_type, .. } => mob_type, _ => MobKind::Husk });
+            assert_eq!(stage2, Some(MobKind::Drowned), "Converted Zombie must drown into Drowned after second 900 GT (stage 2)!");
+
+            // Biome & Structure Spawn Matrix (Mechanic #6)
+            let mut pad = Circuit::new("biome_pad");
+            for x in 0..=4 {
+                for z in 0..=4 {
+                    pad.set(Pos::new(x, 60, z), Block::solid());
+                }
+            }
+            let sp = Pos::new(2, 61, 2);
+            let mut env_swamp_full = WorldEnvironment { biome: Biome::Swamp, moon_phase: 0, time_of_day: 18_000, ..WorldEnvironment::default() };
+            let lg = compute_light_grid(&pad.blocks, &env_swamp_full);
+
+            let (m_sf, _, _) = spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_swamp_full);
+            assert!(m_sf.contains(&"slime"), "Swamp Y=61 Full Moon must allow Slimes! got {:?}", m_sf);
+            env_swamp_full.moon_phase = 4; // New Moon
+            let (m_sn, _, _) = spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_swamp_full);
+            assert!(!m_sn.contains(&"slime"), "Swamp Y=61 New Moon (brightness 0.0) must forbid Slimes! got {:?}", m_sn);
+
+            let env_mush = WorldEnvironment { biome: Biome::MushroomFields, time_of_day: 18_000, ..WorldEnvironment::default() };
+            assert!(spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_mush).0.is_empty(), "MushroomFields must have 0 hostile spawns!");
+
+            let env_dd = WorldEnvironment { biome: Biome::DeepDark, time_of_day: 18_000, ..WorldEnvironment::default() };
+            assert!(spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_dd).0.is_empty(), "DeepDark must have 0 natural hostile spawns!");
+
+            let env_hut = WorldEnvironment { biome: Biome::Swamp, witch_hut: true, time_of_day: 18_000, ..WorldEnvironment::default() };
+            assert_eq!(spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_hut).0, vec!["witch"], "WitchHut must spawn ONLY Witches!");
+
+            let env_outpost = WorldEnvironment { biome: Biome::Plains, pillager_outpost: true, time_of_day: 18_000, ..WorldEnvironment::default() };
+            assert_eq!(spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_outpost).0, vec!["pillager"], "PillagerOutpost must spawn ONLY Pillagers!");
+
+            let env_des = WorldEnvironment { biome: Biome::Desert, time_of_day: 18_000, ..WorldEnvironment::default() };
+            let (m_des, _, _) = spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_des);
+            assert!(m_des.contains(&"husk") && m_des.contains(&"creeper"), "Open-sky Desert must spawn Husks + standard hostiles! got {:?}", m_des);
+
+            let env_snow = WorldEnvironment { biome: Biome::SnowyPlains, time_of_day: 18_000, ..WorldEnvironment::default() };
+            let (m_snow, _, _) = spawn_classes_at(&pad.blocks, sp, &lg, MinecraftVersion::Java1_21_4, &env_snow);
+            assert!(m_snow.contains(&"stray"), "Open-sky SnowyPlains must spawn Strays! got {:?}", m_snow);
+
+            let rep = analyze_world_logic(&pad, MinecraftVersion::Java1_21_4, &env_mush);
+            assert_eq!(rep.total_spawnable_cells, 0, "analyze_world_logic in MushroomFields must report 0 spawnable cells!");
+        }
     }
 }

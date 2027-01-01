@@ -417,8 +417,13 @@ class TimelineSession:
     def reel_fishing_bobber(self, entity_id: int) -> Dict[str, Any]:
         return self._engine.timeline_reel_fishing_bobber(self._tid(), entity_id)
 
-    def damage_mob(self, entity_id: int, amount: float = 1.0) -> Dict[str, Any]:
-        return self._engine.timeline_damage_mob(self._tid(), entity_id, amount=amount)
+    def damage_mob(
+        self,
+        entity_id: int,
+        amount: float = 1.0,
+        is_axe: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_damage_mob(self._tid(), entity_id, amount=amount, is_axe=is_axe)
 
     def ignite_block(self, pos: Sequence[int], item: str = "flint_and_steel") -> Dict[str, Any]:
         return self._engine.timeline_ignite_block(self._tid(), pos, item=item)
@@ -431,9 +436,14 @@ class TimelineSession:
         entity_id: int,
         item: str,
         frost_walker_level: Optional[int] = None,
+        shield_raised: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self._engine.timeline_equip_mob(
-            self._tid(), entity_id, item, frost_walker_level=frost_walker_level
+            self._tid(),
+            entity_id,
+            item,
+            frost_walker_level=frost_walker_level,
+            shield_raised=shield_raised,
         )
 
     def set_mob_immunity(self, entity_id: int, immune_to_zombification: bool = True) -> Dict[str, Any]:
@@ -575,6 +585,91 @@ class TimelineSession:
             target_pos=target_pos,
             spell=spell,
             deterministic_stun=deterministic_stun,
+        )
+
+    # --- Wave 20 TimelineSession RPC helpers ---
+
+    def feed_mob(self, entity_id: int, item: str) -> Dict[str, Any]:
+        return self._engine.timeline_feed_mob(self._tid(), entity_id=entity_id, item=item)
+
+    def bucket_mob(
+        self,
+        action: str = "scoop",
+        entity_id: Optional[int] = None,
+        pos: Optional[Sequence[float]] = None,
+        mob_type: Optional[str] = None,
+        variant: Optional[Union[int, str]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_bucket_mob(
+            self._tid(),
+            action=action,
+            entity_id=entity_id,
+            pos=pos,
+            mob_type=mob_type,
+            variant=variant,
+        )
+
+    def launch_trident(
+        self,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        impaling: Optional[int] = None,
+        loyalty: Optional[int] = None,
+        channeling: Optional[bool] = None,
+        owner_pos: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_launch_trident(
+            self._tid(),
+            pos=pos,
+            vel=vel,
+            impaling=impaling,
+            loyalty=loyalty,
+            channeling=channeling,
+            owner_pos=owner_pos,
+        )
+
+    def shoot_crossbow(
+        self,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        piercing: Optional[int] = None,
+        spectral: Optional[bool] = None,
+        arrow_effect: Optional[str] = None,
+        on_fire: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_shoot_crossbow(
+            self._tid(),
+            pos=pos,
+            vel=vel,
+            piercing=piercing,
+            spectral=spectral,
+            arrow_effect=arrow_effect,
+            on_fire=on_fire,
+        )
+
+    def set_environment(
+        self,
+        biome: Optional[str] = None,
+        moon_phase: Optional[int] = None,
+        weather: Optional[str] = None,
+        time_of_day: Optional[int] = None,
+        difficulty: Optional[str] = None,
+        witch_hut: Optional[bool] = None,
+        pillager_outpost: Optional[bool] = None,
+        player_pos: Optional[Sequence[float]] = None,
+        player_mending_damage: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._engine.timeline_set_environment(
+            self._tid(),
+            biome=biome,
+            moon_phase=moon_phase,
+            weather=weather,
+            time_of_day=time_of_day,
+            difficulty=difficulty,
+            witch_hut=witch_hut,
+            pillager_outpost=pillager_outpost,
+            player_pos=player_pos,
+            player_mending_damage=player_mending_damage,
         )
 
     def run_until(
@@ -1268,17 +1363,22 @@ class RedstoneEngine:
         protection: int = 16,
         max_height: int = 64,
         critical: bool = True,
+        *,
+        armor_toughness: Optional[float] = None,
+        allow_crit: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Compute smallest one-shot drop heights and damage curves for Mace loadouts (none, Breach I-IV, Density I-V)."""
+        eff_toughness = float(armor_toughness) if armor_toughness is not None else float(toughness)
+        eff_crit = bool(allow_crit) if allow_crit is not None else bool(critical)
         return self.call(
             "optimize_mace_loadout",
             {
                 "target_health": float(target_health),
                 "armor": float(armor),
-                "toughness": float(toughness),
+                "toughness": eff_toughness,
                 "protection": int(protection),
                 "max_height": int(max_height),
-                "critical": bool(critical),
+                "critical": eff_crit,
             },
         )
 
@@ -1405,7 +1505,7 @@ class RedstoneEngine:
         steps: int = 1500,
         restarts: int = 2,
         seed: int = 42,
-        settle_ticks: Optional[int] = 24,
+        settle_ticks: Optional[int] = None,
         editable_bounds: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]] = None,
         enforce_drc: bool = True,
         allow_analog: bool = True,
@@ -1737,16 +1837,17 @@ class RedstoneEngine:
         timeline_id: int,
         entity_id: int,
         amount: float = 1.0,
+        is_axe: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Deal `amount` damage to a living mob entity on an open timeline (triggers drops, Infested/Oozing/Weaving/Wind Charged effects, Creaking resin)."""
-        return self.call(
-            "timeline_damage_mob",
-            {
-                "timeline_id": int(timeline_id),
-                "entity_id": int(entity_id),
-                "amount": float(amount),
-            },
-        )
+        """Deal `amount` damage to a living mob entity on an open timeline (optional `is_axe=True` disables raised shields for 100 GT)."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "entity_id": int(entity_id),
+            "amount": float(amount),
+        }
+        if is_axe is not None:
+            params["is_axe"] = bool(is_axe)
+        return self.call("timeline_damage_mob", params)
 
     def timeline_ignite_block(
         self,
@@ -1784,8 +1885,9 @@ class RedstoneEngine:
         entity_id: int,
         item: str,
         frost_walker_level: Optional[int] = None,
+        shield_raised: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Equip an item/armor (e.g. `iron_helmet`, `carved_pumpkin`, `diamond_boots` with optional `frost_walker_level`) onto a living mob on an open timeline."""
+        """Equip an item/armor/shield (e.g. `iron_helmet`, `carved_pumpkin`, `diamond_boots`, `shield`) onto a living mob on an open timeline."""
         params: Dict[str, Any] = {
             "timeline_id": int(timeline_id),
             "entity_id": int(entity_id),
@@ -1793,6 +1895,8 @@ class RedstoneEngine:
         }
         if frost_walker_level is not None:
             params["frost_walker_level"] = int(frost_walker_level)
+        if shield_raised is not None:
+            params["shield_raised"] = bool(shield_raised)
         return self.call("timeline_equip_mob", params)
 
     def timeline_set_mob_immunity(
@@ -2183,6 +2287,145 @@ class RedstoneEngine:
         if deterministic_stun is not None:
             params["deterministic_stun"] = bool(deterministic_stun)
         return self.call("timeline_trigger_mob_combat", params)
+
+    # --- Wave 20 Timeline RPCs ---
+
+    def timeline_feed_mob(
+        self,
+        timeline_id: int,
+        entity_id: int,
+        item: str,
+    ) -> Dict[str, Any]:
+        """Feed `item` to a mob on an open timeline (Allay amethyst shard duplication, Parrot seeds tame / cookie fatal poison)."""
+        return self.call(
+            "timeline_feed_mob",
+            {
+                "timeline_id": int(timeline_id),
+                "entity_id": int(entity_id),
+                "item": str(item),
+            },
+        )
+
+    def timeline_bucket_mob(
+        self,
+        timeline_id: int,
+        action: str = "scoop",
+        entity_id: Optional[int] = None,
+        pos: Optional[Sequence[float]] = None,
+        mob_type: Optional[str] = None,
+        variant: Optional[Union[int, str]] = None,
+    ) -> Dict[str, Any]:
+        """Scoop an aquatic mob (Axolotl, Pufferfish, etc.) into a bucket or release it at `pos` on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "action": str(action),
+        }
+        if entity_id is not None:
+            params["entity_id"] = int(entity_id)
+        if pos is not None:
+            params["pos"] = [float(pos[0]), float(pos[1]), float(pos[2])]
+        if mob_type is not None:
+            params["mob_type"] = str(mob_type)
+        if variant is not None:
+            if isinstance(variant, int) and not isinstance(variant, bool):
+                params["variant"] = int(variant)
+            else:
+                _ax_map = {"lucy": 0, "wild": 1, "gold": 2, "cyan": 3, "blue": 4}
+                v_s = str(variant).strip().lower()
+                if v_s in _ax_map:
+                    params["variant"] = _ax_map[v_s]
+                elif v_s.isdigit():
+                    params["variant"] = int(v_s)
+                else:
+                    params["variant"] = v_s
+        return self.call("timeline_bucket_mob", params)
+
+    def timeline_launch_trident(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        impaling: Optional[int] = None,
+        loyalty: Optional[int] = None,
+        channeling: Optional[bool] = None,
+        owner_pos: Optional[Sequence[float]] = None,
+    ) -> Dict[str, Any]:
+        """Launch a thrown Trident projectile with optional Impaling, Loyalty, Channeling, and `owner_pos` on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
+            "vel": [float(vel[0]), float(vel[1]), float(vel[2])],
+        }
+        if impaling is not None:
+            params["impaling"] = int(impaling)
+        if loyalty is not None:
+            params["loyalty"] = int(loyalty)
+        if channeling is not None:
+            params["channeling"] = bool(channeling)
+        if owner_pos is not None:
+            params["owner_pos"] = [float(owner_pos[0]), float(owner_pos[1]), float(owner_pos[2])]
+        return self.call("timeline_launch_trident", params)
+
+    def timeline_shoot_crossbow(
+        self,
+        timeline_id: int,
+        pos: Sequence[float],
+        vel: Sequence[float],
+        piercing: Optional[int] = None,
+        spectral: Optional[bool] = None,
+        arrow_effect: Optional[str] = None,
+        on_fire: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Shoot a Crossbow bolt/arrow with optional Piercing I-IV, Spectral glowing, tipped `arrow_effect`, or `on_fire` on an open timeline."""
+        params: Dict[str, Any] = {
+            "timeline_id": int(timeline_id),
+            "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
+            "vel": [float(vel[0]), float(vel[1]), float(vel[2])],
+        }
+        if piercing is not None:
+            params["piercing"] = int(piercing)
+        if spectral is not None:
+            params["spectral"] = bool(spectral)
+        if arrow_effect is not None:
+            params["arrow_effect"] = str(arrow_effect)
+        if on_fire is not None:
+            params["on_fire"] = bool(on_fire)
+        return self.call("timeline_shoot_crossbow", params)
+
+    def timeline_set_environment(
+        self,
+        timeline_id: int,
+        biome: Optional[str] = None,
+        moon_phase: Optional[int] = None,
+        weather: Optional[str] = None,
+        time_of_day: Optional[int] = None,
+        difficulty: Optional[str] = None,
+        witch_hut: Optional[bool] = None,
+        pillager_outpost: Optional[bool] = None,
+        player_pos: Optional[Sequence[float]] = None,
+        player_mending_damage: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Mutate live WorldEnvironment (biome, moon_phase 0..7, weather, time_of_day, difficulty, witch_hut, pillager_outpost, player_pos, player_mending_damage) on an open timeline."""
+        params: Dict[str, Any] = {"timeline_id": int(timeline_id)}
+        if biome is not None:
+            params["biome"] = str(biome)
+        if moon_phase is not None:
+            params["moon_phase"] = int(moon_phase)
+        if weather is not None:
+            params["weather"] = str(weather)
+        if time_of_day is not None:
+            params["time_of_day"] = int(time_of_day)
+        if difficulty is not None:
+            params["difficulty"] = str(difficulty)
+        if witch_hut is not None:
+            params["witch_hut"] = bool(witch_hut)
+        if pillager_outpost is not None:
+            params["pillager_outpost"] = bool(pillager_outpost)
+        if player_pos is not None:
+            params["player_pos"] = [float(player_pos[0]), float(player_pos[1]), float(player_pos[2])]
+        if player_mending_damage is not None:
+            params["player_mending_damage"] = int(player_mending_damage)
+        return self.call("timeline_set_environment", params)
 
     def open_timeline(
         self,

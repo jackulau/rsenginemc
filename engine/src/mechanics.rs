@@ -2706,10 +2706,8 @@ pub fn torch_support_powered_cached(
         Block::Piston { facing, .. } if rules.soft_inversion_piston_torch => {
             component_power_cached(blocks, support_pos, Some(*facing), rules, dust_masks) > 0
         }
-        // Wave 19 Bug #3: Match `torch_support_powered_v` — playing Jukebox powers attached Redstone Torches OFF!
-        Block::Custom { id, props, .. }
-            if id == "jukebox" && props.get("has_record").map(String::as_str) == Some("true") =>
-        {
+        // Wave 20 Bug Fix: Match `torch_support_powered_v` — ONLY actively playing Jukebox powers attached Redstone Torches OFF!
+        Block::Custom { id, props, .. } if id == "jukebox" && jukebox_is_playing(props) => {
             true
         }
         b if b.is_conductor_in(rules) => weak_power_of_block_cached(blocks, support_pos, rules, dust_masks) > 0,

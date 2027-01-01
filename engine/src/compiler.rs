@@ -5648,6 +5648,58 @@ impl DirectFlat16Program {
             let worst = if lat2_m != 0 { 2 } else { 0 };
             return (act2, match2, lat_sum, worst);
         }
+        // Wave 20 Perf P1.5: Zero-loop 2-reactive-node `{2, 4}` DAG fast path (e.g. 2-stage comparator/repeater cascade)!
+        if self.timed_reactive_n == 2 && has_t4 {
+            let v0 = (self.timed_order[0] as usize) & 3;
+            let v1 = (self.timed_order[1] as usize) & 3;
+            if (self.node_times[v0] & (1u64 << 2)) != 0
+                && (self.node_times[v0] & (1u64 << 4)) == 0
+                && (self.node_times[v1] & (1u64 << 2)) == 0
+                && (self.node_times[v1] & (1u64 << 4)) != 0
+            {
+                let d0 = match self.kind[v0] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v0], self.rear_len[v0]);
+                        simd16::select_gt0(rear, 15, 0)
+                    }
+                    BK_COMPARATOR => self.compute_comparator_desired_x16_n4(&out_val, v0),
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v0], self.rear_len[v0]);
+                        simd16::select_gt0(rear, 0, 15)
+                    }
+                    _ => out_val[v0],
+                };
+                out_val[v0] = d0;
+                let act2 = self.read_output_nolamp_x16_n4(&out_val, 0);
+                let match2 = lane_mask & !simd16::ne_mask(act2, exp_val);
+                let d1 = match self.kind[v1] {
+                    BK_REPEATER => {
+                        let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v1], self.rear_len[v1]);
+                        simd16::select_gt0(rear, 15, 0)
+                    }
+                    BK_COMPARATOR => self.compute_comparator_desired_x16_n4(&out_val, v1),
+                    BK_TORCH => {
+                        let rear = self.eval_span_x16_n4(&out_val, self.rear_start[v1], self.rear_len[v1]);
+                        simd16::select_gt0(rear, 0, 15)
+                    }
+                    _ => out_val[v1],
+                };
+                out_val[v1] = d1;
+                let act4 = self.read_output_nolamp_x16_n4(&out_val, 0);
+                let match4 = lane_mask & !simd16::ne_mask(act4, exp_val);
+                let lat4_m = (!match2) & match4;
+                let lat2_m = (!match0) & match2 & match4;
+                let lat_sum = 2 * (lat2_m.count_ones() as u64) + 4 * (lat4_m.count_ones() as u64);
+                let worst = if lat4_m != 0 {
+                    4
+                } else if lat2_m != 0 {
+                    2
+                } else {
+                    0
+                };
+                return (act4, match4, lat_sum, worst);
+            }
+        }
 
         let mut due2 = [0u16; 4];
         let mut first_des = [0u8; 16];

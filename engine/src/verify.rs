@@ -1333,45 +1333,90 @@ fn try_verify_direct_flat16_prog(
                     }
                 }
                 prog.eval_dag_steady_x16(&base_out, &base_state, &in_lanes, &mut out_x16, &mut state_x16);
-                let mut lane_match_mask: u16 = if blen == 16 { u16::MAX } else { (1u16 << blen) - 1 };
-                let mut lane_lat = [0u64; 16];
-                for oi in 0..n_out {
-                    let act = prog.read_output_x16(&out_x16, &state_x16, oi);
-                    let exp = &exp_lanes[oi];
-                    let bp = base_port[oi];
-                    let d = prog.out_port_delay[oi] as u64;
-                    let is_lamp = prog.out_port_is_lamp[oi];
-                    let mut omask = val_masks[oi];
+                if n_out == 1 {
+                    // Wave 20 Perf P1.5: Compact single-output bitmask latency & accuracy pass (eliminates 128 B `lane_lat` array!)
+                    let act = prog.read_output_x16(&out_x16, &state_x16, 0);
+                    let exp = &exp_lanes[0];
+                    let bp = base_port[0];
+                    let d = prog.out_port_delay[0] as u64;
+                    let is_lamp = prog.out_port_is_lamp[0];
+                    let mut omask = val_masks[0];
+                    let mut changed_match = 0u32;
+                    let mut lamp_off_match = 0u32;
                     for l in 0..blen {
                         let a = act[l];
                         let e = exp[l];
                         omask |= 1u16 << a.min(15);
-                        if a != bp {
-                            let eff_d = if is_lamp && a == 0 { d + 4 } else { d };
-                            if eff_d > lane_lat[l] {
-                                lane_lat[l] = eff_d;
-                            }
-                        }
                         if a == e {
                             bit_matches += 1;
+                            passed += 1;
+                            if a != bp {
+                                if is_lamp && a == 0 {
+                                    lamp_off_match += 1;
+                                } else {
+                                    changed_match += 1;
+                                }
+                            }
                         } else {
-                            lane_match_mask &= !(1u16 << l);
+                            total_abs_err_u32 += a.abs_diff(e) as u32;
                         }
-                        total_abs_err_u32 += a.abs_diff(e) as u32;
                     }
-                    val_masks[oi] = omask;
+                    val_masks[0] = omask;
                     total_outputs += blen;
-                }
-                let mut m = lane_match_mask;
-                passed += m.count_ones() as usize;
-                while m != 0 {
-                    let l = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let lat = lane_lat[l];
-                    if lat > worst_latency_gt {
-                        worst_latency_gt = lat;
+                    if lamp_off_match > 0 {
+                        let eff_d = d + 4;
+                        if eff_d > worst_latency_gt {
+                            worst_latency_gt = eff_d;
+                        }
+                        latency_sum += (lamp_off_match as u64) * eff_d;
                     }
-                    latency_sum += lat;
+                    if changed_match > 0 {
+                        if d > worst_latency_gt {
+                            worst_latency_gt = d;
+                        }
+                        latency_sum += (changed_match as u64) * d;
+                    }
+                } else {
+                    let mut lane_match_mask: u16 = if blen == 16 { u16::MAX } else { (1u16 << blen) - 1 };
+                    let mut lane_lat = [0u64; 16];
+                    for oi in 0..n_out {
+                        let act = prog.read_output_x16(&out_x16, &state_x16, oi);
+                        let exp = &exp_lanes[oi];
+                        let bp = base_port[oi];
+                        let d = prog.out_port_delay[oi] as u64;
+                        let is_lamp = prog.out_port_is_lamp[oi];
+                        let mut omask = val_masks[oi];
+                        for l in 0..blen {
+                            let a = act[l];
+                            let e = exp[l];
+                            omask |= 1u16 << a.min(15);
+                            if a != bp {
+                                let eff_d = if is_lamp && a == 0 { d + 4 } else { d };
+                                if eff_d > lane_lat[l] {
+                                    lane_lat[l] = eff_d;
+                                }
+                            }
+                            if a == e {
+                                bit_matches += 1;
+                            } else {
+                                lane_match_mask &= !(1u16 << l);
+                            }
+                            total_abs_err_u32 += a.abs_diff(e) as u32;
+                        }
+                        val_masks[oi] = omask;
+                        total_outputs += blen;
+                    }
+                    let mut m = lane_match_mask;
+                    passed += m.count_ones() as usize;
+                    while m != 0 {
+                        let l = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let lat = lane_lat[l];
+                        if lat > worst_latency_gt {
+                            worst_latency_gt = lat;
+                        }
+                        latency_sum += lat;
+                    }
                 }
                 base_slot += blen;
             }
@@ -4224,11 +4269,43 @@ fn count_hazards_flat16_with_base(
             let mut u_state16 = [[0u8; 16]; 16];
             prog.eval_dag_steady_x16(&base_out, &base_state, &from_in16, &mut u_out16, &mut u_state16);
 
+            let has_lamps = prog.dag_has_lamps;
+            if prog.n <= 8 && prog.output_count == 1 && n_in <= 4 {
+                // Wave 20 Perf P1.6: Direct-populate compact `init_out8`/`to_in4` (saves 640 B stack traffic!)
+                let mut init_out8 = [[0u8; 16]; 8];
+                let mut init_state8 = [[0u8; 16]; 8];
+                let mut to_in4 = [[0u8; 16]; 4];
+                let mut lane = 0usize;
+                for u in 0..count {
+                    for bit in 0..n_in {
+                        let v = u ^ (1usize << bit);
+                        if has_lamps {
+                            for ni in 0..prog.n {
+                                init_out8[ni][lane] = u_out16[ni][u];
+                                init_state8[ni][lane] = u_state16[ni][u];
+                            }
+                        } else {
+                            for ni in 0..prog.n {
+                                init_out8[ni][lane] = u_out16[ni][u];
+                            }
+                        }
+                        for ii in 0..n_in {
+                            to_in4[ii][lane] = ((v >> ii) & 1) as u8;
+                        }
+                        lane += 1;
+                    }
+                }
+                let hz = if lane > 0 {
+                    prog.eval_dag_timed_hazards_x16_n8_1out(&init_out8, &init_state8, lane, &to_in4, settle_ticks)
+                } else {
+                    0
+                };
+                return Some(hz);
+            }
             let mut init_out = [[0u8; 16]; 16];
             let mut init_state = [[0u8; 16]; 16];
             let mut to_in = [[0u8; 16]; 8];
             let mut lane = 0usize;
-            let has_lamps = prog.dag_has_lamps;
             for u in 0..count {
                 for bit in 0..n_in {
                     let v = u ^ (1usize << bit);
@@ -4249,23 +4326,7 @@ fn count_hazards_flat16_with_base(
                 }
             }
             let hz = if lane > 0 {
-                if prog.n <= 8 && prog.output_count == 1 && n_in <= 4 {
-                    let mut init_out8 = [[0u8; 16]; 8];
-                    let mut init_state8 = [[0u8; 16]; 8];
-                    let mut to_in4 = [[0u8; 16]; 4];
-                    for ni in 0..prog.n {
-                        init_out8[ni] = init_out[ni];
-                        if has_lamps {
-                            init_state8[ni] = init_state[ni];
-                        }
-                    }
-                    for ii in 0..n_in {
-                        to_in4[ii] = to_in[ii];
-                    }
-                    prog.eval_dag_timed_hazards_x16_n8_1out(&init_out8, &init_state8, lane, &to_in4, settle_ticks)
-                } else {
-                    prog.eval_dag_timed_hazards_x16(&init_out, &init_state, lane, &to_in, settle_ticks)
-                }
+                prog.eval_dag_timed_hazards_x16(&init_out, &init_state, lane, &to_in, settle_ticks)
             } else {
                 0
             };

@@ -422,13 +422,17 @@ impl RpcState {
                 let tid = params.get("timeline_id").and_then(Json::as_u64).ok_or("missing timeline_id")?;
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let amount = params.get("amount").and_then(Json::as_f64).unwrap_or(5.0) as f32;
+                let is_axe = params.get("is_axe").and_then(Json::as_bool).unwrap_or(false);
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
-                let (dealt, died, thorns_recoil) = tl.sim.damage_mob_ex(eid, amount);
+                let (dealt, died, thorns_recoil, shield_blocked, shield_disabled_ticks) =
+                    tl.sim.damage_mob_with_weapon(eid, amount, is_axe);
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert("damage_dealt", Json::Num(dealt as f64));
                 o.insert("died", Json::Bool(died));
                 o.insert("thorns_recoil", Json::Num(thorns_recoil as f64));
+                o.insert("shield_blocked", Json::Bool(shield_blocked));
+                o.insert("shield_disabled_ticks", Json::Num(shield_disabled_ticks as f64));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -470,9 +474,16 @@ impl RpcState {
                 let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
                 let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
                 let fw_lvl = params.get("frost_walker_level").and_then(Json::as_u64).map(|v| v.min(2) as u8);
+                let shield_raised = params.get("shield_raised").and_then(Json::as_bool);
                 let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
                 let (helmet, helmet_durability, armor, boots, leather_armor_pieces, gold_armor_pieces, frost_walker_level) =
-                    tl.sim.equip_mob_ex(eid, item, fw_lvl)?;
+                    tl.sim.equip_mob_w20(eid, item, fw_lvl, shield_raised)?;
+                let (offhand_item, shield_raised_ticks) = tl
+                    .sim
+                    .entity_meta
+                    .get(&eid)
+                    .map(|m| (m.offhand_item.clone(), m.shield_raised_ticks))
+                    .unwrap_or((None, 0));
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert(
@@ -494,6 +505,14 @@ impl RpcState {
                 o.insert("leather_armor_pieces", Json::Num(leather_armor_pieces as f64));
                 o.insert("gold_armor_pieces", Json::Num(gold_armor_pieces as f64));
                 o.insert("frost_walker_level", Json::Num(frost_walker_level as f64));
+                o.insert(
+                    "offhand_item",
+                    match offhand_item {
+                        Some(s) => Json::Str(s),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("shield_raised_ticks", Json::Num(shield_raised_ticks as f64));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -983,6 +1002,176 @@ impl RpcState {
                 let mut o = Json::obj();
                 o.insert("ok", Json::Bool(true));
                 o.insert("entity_id", Json::Num(entity_id as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_feed_mob" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let item = params.get("item").and_then(Json::as_str).ok_or("missing 'item'")?;
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (action, spawned_id, tamed, fatal_poison_ticks, alive) = tl.sim.feed_mob(eid, item)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("item", Json::Str(item.into()));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("duplicated", Json::Bool(spawned_id.is_some()));
+                o.insert(
+                    "spawned_entity_id",
+                    match spawned_id {
+                        Some(id) => Json::Num(id as f64),
+                        None => Json::Null,
+                    },
+                );
+                o.insert("tamed", Json::Bool(tamed));
+                o.insert("fatal_poison_ticks", Json::Num(fatal_poison_ticks as f64));
+                o.insert("alive", Json::Bool(alive));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_bucket_mob" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let action = params.get("action").and_then(Json::as_str).unwrap_or("scoop");
+                let eid = params.get("entity_id").and_then(Json::as_u64).map(|v| v as u32);
+                let pos = match params.get("pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(vec3_from_json(v)?),
+                    _ => None,
+                };
+                let mob_type = params.get("mob_type").and_then(Json::as_str);
+                let variant: Option<u8> = params.get("variant").and_then(|v| match v {
+                    Json::Num(n) => Some((*n as i64).clamp(0, 255) as u8),
+                    Json::Str(s) => match s.to_ascii_lowercase().as_str() {
+                        "lucy" | "pink" => Some(0),
+                        "wild" | "brown" => Some(1),
+                        "gold" | "yellow" => Some(2),
+                        "cyan" | "white" => Some(3),
+                        "blue" => Some(4),
+                        other => other.parse::<u8>().ok(),
+                    },
+                    _ => None,
+                });
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let (out_eid, out_mob, bucket_item, out_variant) =
+                    tl.sim.bucket_mob(action, eid, pos, mob_type, variant)?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("action", Json::Str(action.into()));
+                o.insert("entity_id", Json::Num(out_eid as f64));
+                o.insert("mob_type", Json::Str(out_mob));
+                o.insert("bucket_item", Json::Str(bucket_item));
+                o.insert("variant", Json::Num(out_variant as f64));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_launch_trident" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = vec3_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let vel = params
+                    .get("vel")
+                    .map(vec3_from_json)
+                    .transpose()?
+                    .unwrap_or([1.0, 0.0, 0.0]);
+                let impaling = params.get("impaling").and_then(Json::as_u64).unwrap_or(0).min(5) as u8;
+                let loyalty = params.get("loyalty").and_then(Json::as_u64).unwrap_or(0).min(3) as u8;
+                let channeling = params.get("channeling").and_then(Json::as_bool).unwrap_or(false);
+                let owner_pos = match params.get("owner_pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(vec3_from_json(v)?),
+                    _ => None,
+                };
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let eid = tl.sim.launch_trident(pos, vel, impaling, loyalty, channeling, owner_pos);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("impaling", Json::Num(impaling as f64));
+                o.insert("loyalty", Json::Num(loyalty as f64));
+                o.insert("channeling", Json::Bool(channeling));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_shoot_crossbow" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let pos = vec3_from_json(params.get("pos").ok_or("missing 'pos'")?)?;
+                let vel = params
+                    .get("vel")
+                    .map(vec3_from_json)
+                    .transpose()?
+                    .unwrap_or([1.5, 0.0, 0.0]);
+                let piercing = params.get("piercing").and_then(Json::as_u64).unwrap_or(0).min(4) as u8;
+                let spectral = params.get("spectral").and_then(Json::as_bool).unwrap_or(false);
+                let arrow_effect = params.get("arrow_effect").and_then(Json::as_str);
+                let on_fire = params.get("on_fire").and_then(Json::as_bool).unwrap_or(false);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                let eid = tl.sim.shoot_crossbow(pos, vel, piercing, spectral, arrow_effect, on_fire);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("piercing", Json::Num(piercing as f64));
+                o.insert("spectral", Json::Bool(spectral));
+                o.insert("spectral_supported", Json::Bool(tl.sim.rules.has_spectral_arrows));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_set_environment" => (|| -> Result<Json, String> {
+                let tid = params
+                    .get("timeline_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Json::as_u64)
+                    .ok_or("missing timeline_id")?;
+                let biome = params.get("biome").and_then(Json::as_str);
+                let moon_phase = params.get("moon_phase").and_then(Json::as_u64).map(|v| (v % 8) as u8);
+                let weather = params.get("weather").and_then(Json::as_str);
+                let time_of_day = params.get("time_of_day").and_then(Json::as_u64);
+                let difficulty = params.get("difficulty").and_then(Json::as_str);
+                let witch_hut = params.get("witch_hut").and_then(Json::as_bool);
+                let pillager_outpost = params.get("pillager_outpost").and_then(Json::as_bool);
+                let player_pos = match params.get("player_pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(vec3_from_json(v)?),
+                    _ => None,
+                };
+                let player_mending_damage = params
+                    .get("player_mending_damage")
+                    .and_then(Json::as_u64)
+                    .map(|v| v.min(u16::MAX as u64) as u16);
+                let tl = self.timelines.get_mut(&tid).ok_or("unknown timeline_id")?;
+                tl.sim.set_environment_fields(
+                    biome,
+                    moon_phase,
+                    weather,
+                    time_of_day,
+                    difficulty,
+                    witch_hut,
+                    pillager_outpost,
+                    player_pos,
+                    player_mending_damage,
+                )?;
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(true));
+                o.insert("biome", Json::Str(tl.sim.environment.biome.as_str().into()));
+                o.insert("moon_phase", Json::Num(tl.sim.environment.moon_phase as f64));
+                o.insert("weather", Json::Str(tl.sim.environment.weather.as_str().into()));
+                o.insert("time_of_day", Json::Num(tl.sim.environment.time_of_day as f64));
+                o.insert("difficulty", Json::Str(tl.sim.environment.difficulty.as_ref().into()));
+                o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
+                o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
+                o.insert("player_mending_damage", Json::Num(tl.sim.player_mending_damage as f64));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -2254,6 +2443,14 @@ fn timeline_delta_to_json(
     o.insert("bedrock_seed", Json::Num(tl.bedrock_seed as f64));
     o.insert("world_seed", Json::Num(tl.world_seed.unwrap_or(0) as f64));
     o.insert("dragon_respawns", Json::Num(tl.sim.dragon_respawns as f64));
+    o.insert("player_mending_damage", Json::Num(tl.sim.player_mending_damage as f64));
+    o.insert("player_xp_collected", Json::Num(tl.sim.player_xp_collected as f64));
+    o.insert("player_regeneration_ticks", Json::Num(tl.sim.player_regeneration_ticks as f64));
+    o.insert("player_mining_fatigue_ticks", Json::Num(tl.sim.player_mining_fatigue_ticks as f64));
+    o.insert("biome", Json::Str(tl.sim.environment.biome.as_str().into()));
+    o.insert("moon_phase", Json::Num(tl.sim.environment.moon_phase as f64));
+    o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
+    o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
     o.insert(
         "end_portal_transfers",
         Json::Arr(
@@ -2780,6 +2977,14 @@ fn timeline_state_to_json(tl: &Timeline) -> Json {
     o.insert("bedrock_seed", Json::Num(tl.bedrock_seed as f64));
     o.insert("world_seed", Json::Num(tl.world_seed.unwrap_or(0) as f64));
     o.insert("dragon_respawns", Json::Num(tl.sim.dragon_respawns as f64));
+    o.insert("player_mending_damage", Json::Num(tl.sim.player_mending_damage as f64));
+    o.insert("player_xp_collected", Json::Num(tl.sim.player_xp_collected as f64));
+    o.insert("player_regeneration_ticks", Json::Num(tl.sim.player_regeneration_ticks as f64));
+    o.insert("player_mining_fatigue_ticks", Json::Num(tl.sim.player_mining_fatigue_ticks as f64));
+    o.insert("biome", Json::Str(tl.sim.environment.biome.as_str().into()));
+    o.insert("moon_phase", Json::Num(tl.sim.environment.moon_phase as f64));
+    o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
+    o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
     o.insert(
         "end_portal_transfers",
         Json::Arr(

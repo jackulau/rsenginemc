@@ -1486,11 +1486,44 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pufferfish, .. }) || m.puffer_state > 0 {
             o.insert("puffer_state", Json::Num(m.puffer_state as f64));
         }
+        // Wave 20 EntityMeta serialization
+        if m.allay_dancing { o.insert("allay_dancing", Json::Bool(true)); }
+        if m.allay_duplication_cooldown > 0 { o.insert("allay_duplication_cooldown", Json::Num(m.allay_duplication_cooldown as f64)); }
+        if m.parrot_dancing { o.insert("parrot_dancing", Json::Bool(true)); }
+        if m.parrot_tamed { o.insert("parrot_tamed", Json::Bool(true)); }
+        if let Some(mk) = m.parrot_mimic_kind { o.insert("parrot_mimic_kind", Json::Str(mk.as_str().into())); }
+        if m.fatal_poison_ticks > 0 { o.insert("fatal_poison_ticks", Json::Num(m.fatal_poison_ticks as f64)); }
+        if m.hunger_ticks > 0 { o.insert("hunger_ticks", Json::Num(m.hunger_ticks as f64)); }
+        if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Axolotl, .. }) || m.axolotl_variant > 0 {
+            o.insert("axolotl_variant", Json::Num(m.axolotl_variant as f64));
+        }
+        if m.axolotl_dry_ticks > 0 { o.insert("axolotl_dry_ticks", Json::Num(m.axolotl_dry_ticks as f64)); }
+        if m.play_dead_ticks > 0 { o.insert("play_dead_ticks", Json::Num(m.play_dead_ticks as f64)); }
+        if m.mining_fatigue_ticks > 0 { o.insert("mining_fatigue_ticks", Json::Num(m.mining_fatigue_ticks as f64)); }
+        if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Rabbit, .. }) || m.rabbit_variant > 0 {
+            o.insert("rabbit_variant", Json::Num(m.rabbit_variant as f64));
+        }
+        if m.rabbit_more_carrot_ticks > 0 { o.insert("rabbit_more_carrot_ticks", Json::Num(m.rabbit_more_carrot_ticks as f64)); }
+        if m.arrow_piercing > 0 { o.insert("arrow_piercing", Json::Num(m.arrow_piercing as f64)); }
+        if m.arrow_is_spectral { o.insert("arrow_is_spectral", Json::Bool(true)); }
+        if m.shield_raised_ticks > 0 { o.insert("shield_raised_ticks", Json::Num(m.shield_raised_ticks as f64)); }
+        if m.shield_disabled_ticks > 0 { o.insert("shield_disabled_ticks", Json::Num(m.shield_disabled_ticks as f64)); }
+        if m.trident_impaling > 0 { o.insert("trident_impaling", Json::Num(m.trident_impaling as f64)); }
+        if m.trident_loyalty > 0 { o.insert("trident_loyalty", Json::Num(m.trident_loyalty as f64)); }
+        if let Some(op) = m.trident_owner_pos {
+            o.insert("trident_owner_pos", Json::Arr(vec![Json::Num(op[0]), Json::Num(op[1]), Json::Num(op[2])]));
+        }
+        if m.trident_returning { o.insert("trident_returning", Json::Bool(true)); }
+        if m.trident_returned { o.insert("trident_returned", Json::Bool(true)); }
     } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Goat, .. }) {
         o.insert("goat_left_horn", Json::Bool(true));
         o.insert("goat_right_horn", Json::Bool(true));
     } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Pufferfish, .. }) {
         o.insert("puffer_state", Json::Num(0.0));
+    } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Axolotl, .. }) {
+        o.insert("axolotl_variant", Json::Num(0.0));
+    } else if matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Rabbit, .. }) {
+        o.insert("rabbit_variant", Json::Num(0.0));
     }
     o
 }
@@ -1894,6 +1927,61 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
     if let Some(v) = j.get("puffer_state").and_then(Json::as_u64) {
         if v > 0 { m.puffer_state = v.min(2) as u8; any = true; }
     }
+    // Wave 20 EntityMeta deserialization
+    if j.get("allay_dancing").and_then(Json::as_bool) == Some(true) { m.allay_dancing = true; any = true; }
+    if let Some(v) = j.get("allay_duplication_cooldown").and_then(Json::as_u64) {
+        if v > 0 { m.allay_duplication_cooldown = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if j.get("parrot_dancing").and_then(Json::as_bool) == Some(true) { m.parrot_dancing = true; any = true; }
+    if j.get("parrot_tamed").and_then(Json::as_bool) == Some(true) { m.parrot_tamed = true; any = true; }
+    if let Some(s) = j.get("parrot_mimic_kind").and_then(Json::as_str) {
+        if let Some(mk) = MobKind::from_str(s) { m.parrot_mimic_kind = Some(mk); any = true; }
+    }
+    if let Some(v) = j.get("fatal_poison_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.fatal_poison_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("hunger_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.hunger_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("axolotl_variant").and_then(Json::as_u64) {
+        if v > 0 { m.axolotl_variant = v.min(4) as u8; any = true; }
+    }
+    if let Some(v) = j.get("axolotl_dry_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.axolotl_dry_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("play_dead_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.play_dead_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("mining_fatigue_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.mining_fatigue_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("rabbit_variant").and_then(Json::as_u64) {
+        if v > 0 { m.rabbit_variant = if v == 99 { 99 } else { v.min(5) as u8 }; any = true; }
+    }
+    if let Some(v) = j.get("rabbit_more_carrot_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.rabbit_more_carrot_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("arrow_piercing").and_then(Json::as_u64) {
+        if v > 0 { m.arrow_piercing = v.min(4) as u8; any = true; }
+    }
+    if j.get("arrow_is_spectral").and_then(Json::as_bool) == Some(true) { m.arrow_is_spectral = true; any = true; }
+    if let Some(v) = j.get("shield_raised_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.shield_raised_ticks = v.min(255) as u8; any = true; }
+    }
+    if let Some(v) = j.get("shield_disabled_ticks").and_then(Json::as_u64) {
+        if v > 0 { m.shield_disabled_ticks = v.min(u16::MAX as u64) as u16; any = true; }
+    }
+    if let Some(v) = j.get("trident_impaling").and_then(Json::as_u64) {
+        if v > 0 { m.trident_impaling = v.min(5) as u8; any = true; }
+    }
+    if let Some(v) = j.get("trident_loyalty").and_then(Json::as_u64) {
+        if v > 0 { m.trident_loyalty = v.min(3) as u8; any = true; }
+    }
+    if let Some(op) = j.get("trident_owner_pos").and_then(|v| vec3_from_json(v).ok()) {
+        m.trident_owner_pos = Some(op); any = true;
+    }
+    if j.get("trident_returning").and_then(Json::as_bool) == Some(true) { m.trident_returning = true; any = true; }
+    if j.get("trident_returned").and_then(Json::as_bool) == Some(true) { m.trident_returned = true; any = true; }
     if any { Some(m) } else { None }
 }
 

@@ -867,6 +867,33 @@
         </div>
       </details>
 
+      <details class="card bp-card mace-card" id="maceCalcCard">
+        <summary class="card-title bp-summary">
+          <h2>Mace Loadout Calculator</h2>
+          <span id="maceBestBadge" class="meta mono">--</span>
+        </summary>
+        <div class="mace-body">
+          <div class="mace-presets" id="macePresetGroup" role="group" aria-label="Target presets">
+            <button type="button" class="sm" data-mace-preset="player">Player 20 HP</button>
+            <button type="button" class="sm" data-mace-preset="netherite">Netherite Prot IV</button>
+            <button type="button" class="sm" data-mace-preset="golem">Iron Golem 100 HP</button>
+            <button type="button" class="sm" data-mace-preset="warden">Warden 500 HP</button>
+          </div>
+          <div class="mace-grid">
+            <label class="field-col"><span>Target HP</span><input type="number" id="maceTargetHealth" class="mono" value="20" min="1" max="1024" step="1" /></label>
+            <label class="field-col"><span>Armor</span><input type="number" id="maceArmor" class="mono" value="0" min="0" max="30" step="1" /></label>
+            <label class="field-col"><span>Toughness</span><input type="number" id="maceToughness" class="mono" value="0" min="0" max="20" step="1" /></label>
+            <label class="field-col"><span>Protection</span><input type="number" id="maceProtection" class="mono" value="0" min="0" max="20" step="1" /></label>
+            <label class="field-col"><span>Max Height</span><input type="number" id="maceMaxHeight" class="mono" value="40" min="2" max="320" step="1" /></label>
+            <label class="check mace-crit-check"><input type="checkbox" id="maceAllowCrit" checked /><span>Allow crit</span></label>
+          </div>
+          <div id="maceCurveWrap" class="mace-curve-wrap" aria-label="Mace damage versus fall height chart">
+            <p class="hint">Adjust target stats or pick a preset to compute Density vs Breach 1-shot height.</p>
+          </div>
+          <div id="maceLoadoutTableWrap" class="compact-table-wrap"></div>
+        </div>
+      </details>
+
       <section class="card">
         <div class="card-title"><h2>Spawn entity / item</h2></div>
         <div class="row">
@@ -949,6 +976,8 @@
               <option value="entity:sniffer">Sniffer</option>
               <option value="entity:squid">Squid</option>
               <option value="entity:glow_squid">Glow Squid</option>
+              <option value="entity:parrot">Parrot</option>
+              <option value="entity:rabbit">Rabbit</option>
             </optgroup>
             <optgroup label="Projectiles &amp; Technical">
               <option value="entity:end_crystal">End Crystal</option>
@@ -1035,6 +1064,10 @@
             </div>
           </div>
         </details>
+        <div class="row compact wave20-proj-row">
+          <button type="button" id="btnLaunchTrident" class="sm grow" title="Launch a Loyalty III Trident along camera look vector via timeline_launch_trident">Launch Trident</button>
+          <button type="button" id="btnShootCrossbow" class="sm grow" title="Shoot a Spectral Crossbow bolt along camera look vector via timeline_shoot_crossbow">Shoot Crossbow</button>
+        </div>
         <p class="hint">Spawns an item, mob, projectile, minecart, or armor stand above the selected block (or rail/hopper if nothing is selected).</p>
       </section>
 
@@ -1185,6 +1218,7 @@
             </div>
           </div>
           <button id="btnCrossVersion" class="wide">Compare 12 versions (spec)</button>
+          <label class="check wide cross-drc-check"><input type="checkbox" id="chkCrossVersionStrictDrc" checked /><span>Strict DRC (require valid build)</span></label>
         </div>
         <div id="versionDiffBox" hidden></div>
         <div id="delayMatrixBox" class="delay-matrix-box" hidden></div>
@@ -1211,6 +1245,29 @@
             <option value="overworld" selected>Overworld</option>
             <option value="nether">Nether</option>
             <option value="end">End</option>
+          </select>
+        </div>
+        <div class="row env-select-row">
+          <select id="envBiome" class="grow" aria-label="Biome" title="Active biome for mob spawning and climate rules">
+            <option value="plains" selected>Plains</option>
+            <option value="swamp">Swamp</option>
+            <option value="desert">Desert</option>
+            <option value="snowy_plains">Snowy Plains</option>
+            <option value="mushroom_fields">Mushroom Fields</option>
+            <option value="deep_dark">Deep Dark</option>
+            <option value="jungle">Jungle</option>
+            <option value="badlands">Badlands</option>
+            <option value="savanna">Savanna</option>
+          </select>
+          <select id="envMoonPhase" class="grow" aria-label="Moon phase" title="Lunar phase 0..7 (0 = Full Moon, 4 = New Moon disabling Swamp Slimes)">
+            <option value="0" selected>Moon 0 (Full)</option>
+            <option value="1">Moon 1 (Waning Gibbous)</option>
+            <option value="2">Moon 2 (Last Quarter)</option>
+            <option value="3">Moon 3 (Waning Crescent)</option>
+            <option value="4">Moon 4 (New)</option>
+            <option value="5">Moon 5 (Waxing Crescent)</option>
+            <option value="6">Moon 6 (First Quarter)</option>
+            <option value="7">Moon 7 (Waxing Gibbous)</option>
           </select>
         </div>
         <div class="row">
@@ -1244,6 +1301,8 @@
           <label class="check"><input type="checkbox" id="envSlimeChunk" /><span>Slime Chunk</span></label>
           <label class="check"><input type="checkbox" id="envNetherFortress" /><span>Nether Fortress</span></label>
           <label class="check"><input type="checkbox" id="envOceanMonument" /><span>Ocean Monument</span></label>
+          <label class="check"><input type="checkbox" id="envWitchHut" /><span>Witch Hut</span></label>
+          <label class="check"><input type="checkbox" id="envPillagerOutpost" /><span>Pillager Outpost</span></label>
         </div>
         <label class="check"><input type="checkbox" id="chkChunkBorders" /><span>Show 16×16 chunk borders</span></label>
         <div id="chunkFootprintHud" class="chunk-fp-box">
@@ -1262,7 +1321,7 @@
             <button type="button" class="sm mono" data-chunk-nudge="0,16" title="Nudge entire build +16 Z (+1 chunk)">+16Z</button>
           </div>
         </div>
-        <div class="row">
+        <div class="row wl-opt-row">
           <select id="worldLogicObjective" class="grow" aria-label="World-logic objective" title="World-logic optimization objective">
             <option value="spawn_proof" selected>Spawn-proof (patch)</option>
             <option value="min_lights">Fewest lanterns</option>
@@ -1270,7 +1329,12 @@
             <option value="mob_farm_patch">Mob farm (patch leaks)</option>
             <option value="crop_layout">Crop layout</option>
           </select>
+          <label class="field wl-steps-field" title="Optimizer search steps"><span>Steps</span><input type="number" id="worldLogicSteps" class="num mono" value="200" min="10" max="50000" step="50" aria-label="World-logic optimizer steps" /></label>
         </div>
+        <div class="row compact wl-opt-flags">
+          <label class="check"><input type="checkbox" id="worldLogicAllowReplace" /><span>Allow replacing blocks</span></label>
+        </div>
+        <p id="worldLogicHelper" class="hint wl-helper">Places minimal light/spawn-proof blocks over dark cells without altering existing structure.</p>
         <div class="row">
           <button id="btnAnalyzeWorldLogic">Analyze light &amp; spawns</button>
           <button id="btnSpawnProof" class="primary grow">Optimize world</button>
@@ -1279,6 +1343,37 @@
         <div id="worldLogicSummary"><p class="hint">Analyze light levels, mob-spawning cells, daylight sensors, and fluid generators, or auto spawn-proof dark areas.</p></div>
         <div id="worldBeaconConduitCard" class="wl-bc-card hidden" hidden></div>
       </section>
+
+      <details class="card bp-card cannon-card" id="tntCannonCard">
+        <summary class="card-title bp-summary">
+          <h2>TNT Cannon Optimizer</h2>
+          <span id="cannonStatusBadge" class="meta mono">Idle</span>
+        </summary>
+        <div class="cannon-body">
+          <div class="cannon-grid-3">
+            <label class="field-col"><span>Aim X</span><input type="number" id="cannonAimX" class="mono" value="36" step="1" /></label>
+            <label class="field-col"><span>Aim Y</span><input type="number" id="cannonAimY" class="mono" value="2" step="1" /></label>
+            <label class="field-col"><span>Aim Z</span><input type="number" id="cannonAimZ" class="mono" value="2" step="1" /></label>
+          </div>
+          <div class="cannon-grid-2">
+            <label class="field-col"><span>Fire port</span><input type="text" id="cannonFirePort" class="mono" value="FIRE" spellcheck="false" /></label>
+            <label class="field-col"><span>Steps</span><input type="number" id="cannonSteps" class="mono" value="40" min="5" max="2000" step="5" /></label>
+            <label class="field-col"><span>Charge TNT min</span><input type="number" id="cannonMinTnt" class="mono" value="1" min="1" max="32" step="1" /></label>
+            <label class="field-col"><span>Charge TNT max</span><input type="number" id="cannonMaxTnt" class="mono" value="6" min="1" max="32" step="1" /></label>
+            <label class="field-col"><span>Reach tolerance</span><input type="number" id="cannonReachTol" class="mono" value="3.0" min="0.5" max="25" step="0.5" /></label>
+            <label class="check cannon-exh-check"><input type="checkbox" id="cannonExhaustive" /><span>Exhaustive</span></label>
+          </div>
+          <div class="row compact cannon-actions">
+            <button type="button" id="btnOptimizeCannon" class="sm primary grow">Optimize cannon</button>
+            <button type="button" id="btnPreviewCannon3d" class="sm" aria-pressed="false" disabled title="Toggle 3D ballistic arc overlay">Preview in 3D</button>
+            <button type="button" id="btnApplyCannon" class="sm" disabled title="Apply optimized TNT charge &amp; repeater timing to circuit">Apply changes</button>
+          </div>
+          <div id="cannonOutOfReachBanner" class="cannon-oor-banner" hidden role="status"></div>
+          <div id="cannonSummary" class="cannon-summary"><p class="hint">Set target coordinates and click Optimize cannon to tune charge TNT count and payload repeater timing.</p></div>
+          <div id="cannonChangesWrap" class="compact-table-wrap" hidden></div>
+          <div id="cannonShotsWrap" class="cannon-shots-wrap" hidden></div>
+        </div>
+      </details>
 
       <section class="card" id="abCompareCard">
         <div class="card-title">

@@ -819,7 +819,7 @@ async function main() {
   // 18. Wave 7-18: 100 Templates (#65-#100),
   //     Sculk Frequency JSON, Stateful `sim_bench_active` & Native `bench_timeline_delta` in WASM!
   const allTpls = eng.call('list_templates');
-  assert.equal(allTpls.length, 103, `Expected 103 templates in WASM, got ${allTpls.length}`);
+  assert.equal(allTpls.length, 106, `Expected 106 templates in WASM, got ${allTpls.length}`);
 
   const spiralDoor = eng.call('get_template', { name: '3x3_spiral_piston_door' });
   const spiralJava = eng.call('simulate', { circuit: spiralDoor, version: 'java_1_21_4', ticks: 30, schedule: [{ gt: 0, port: 'CLOSE', value: 1 }] });
@@ -1123,7 +1123,7 @@ async function main() {
   // 25. Wave 14: 88 Templates (#86 Pale Garden / Warden / Chorus / Bobber Lab, #87 Wither / 100%-Drop TNT / Dispenser Parity Lab,
   //     #88 Villager Curing / Raid Bell / Scaling Trial Spawner / Vault Lab) + 6 Wave 14 RPCs in WASM!
   {
-    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #86 Pale Garden, 3D DDA Wool Corner-Baffle, Warden Sonic Boom, Chorus Harvester & Fishing Bobber
     const pg = eng.call('get_template', { name: 'pale_garden_warden_chorus_lab' });
@@ -1324,7 +1324,7 @@ async function main() {
 
   // 28. Wave 17: 97 Templates (#95 Spawner/Disc/Silverfish, #96 Frost Walker/Dripstone/Copper/Jukebox, #97 Nether/Piglin/Armadillo/Ghast/Phantom) + 5 Wave 17 RPCs in WASM!
   {
-    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #95 Spawner Cage, Skeleton Music Disc Drop, Charged Creeper Head Parity & Silverfish Swarm
     const spLab = eng.call('get_template', { name: 'spawner_disc_silverfish_arena' });
@@ -1403,7 +1403,7 @@ async function main() {
 
   // 29. Wave 18: 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 Nether ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT) + 5 Wave 18 RPCs in WASM!
   {
-    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
+    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
 
     // #98 Witch 85% Magic Res + Fire-Res Drink, Shulker Deflection/Peek/Levitation Bullet, Spider Cobweb/Climb & Candle-Cake RPC
     const lab98 = eng.call('get_template', { name: 'witch_shulker_spider_combat_lab' });
@@ -1465,9 +1465,9 @@ async function main() {
     console.log('[PASS] Suite 29: Wave 18 100-TEMPLATE MILESTONE (#98 Witch/Shulker/Spider/Cake, #99 ZombifiedPiglin/Blaze/Strider, #100 Aquatic/Sniffer/Composter/Enderman/Underwater TNT + 5 RPCs) verified in WASM!');
   }
 
-  // 30. Wave 19: 103 Templates (#101 Lingering/Creeper/Evoker/Totem, #102 Bee/Goat/Ravager/Village, #103 Bedrock Cauldron/Bookshelf/Lectern/Pufferfish) + 5 Wave 19 RPCs in WASM!
+  // 30. Wave 19: 103+ Templates (#101 Lingering/Creeper/Evoker/Totem, #102 Bee/Goat/Ravager/Village, #103 Bedrock Cauldron/Bookshelf/Lectern/Pufferfish) + 5 Wave 19 RPCs in WASM!
   {
-    assert.equal(tpls.length, 103, `Expected 103 templates in Wave 19 WASM, got ${tpls.length}`);
+    assert.ok(tpls.length >= 103, `Expected >= 103 templates in Wave 19 WASM, got ${tpls.length}`);
 
     // #101 Lingering / DragonFireball / Bottle Breath / Evoker / Totem
     const lab101 = eng.call('get_template', { name: 'lingering_creeper_evoker_arena' });
@@ -1529,6 +1529,76 @@ async function main() {
     assert.equal(lecTurn.pulsed_2gt, true);
     eng.call('timeline_close', { timeline_id: tl103j.timeline_id });
     console.log('[PASS] Suite 30: Wave 19 (103 Templates, Lingering/DragonBreath/Creeper/Evoker/Totem, Bee/Goat/Ravager/Village, Bedrock Cauldron/Bookshelf/Lectern/Pufferfish + 5 RPCs) verified in WASM!');
+  }
+
+  // 31. Wave 20: 106 Templates (#104 Jukebox/Allay/Parrot/Rabbit/Coral, #105 Axolotl/Guardian/Crossbow/Shield/Trident, #106 Swamp/Cocoa/Husk/SnowGolem/Mending) + 5 Wave 20 RPCs in WASM!
+  {
+    assert.equal(tpls.length, 106, `Expected 106 templates in Wave 20 WASM, got ${tpls.length}`);
+
+    // #104 Jukebox Idle-Torch Fix + Allay Amethyst Duplication + Parrot Mimicry & Cookie (Java vs Bedrock) + Rabbit Raid + Coral Dry
+    const lab104 = eng.call('get_template', { name: 'jukebox_allay_parrot_duplicator' });
+    const tl104 = eng.call('timeline_open', { circuit: lab104, version: 'java_1_21_4' });
+    eng.call('timeline_edit_at', { timeline_id: tl104.timeline_id, gt: 0, action: { type: 'set_input', port: 'PLAY_DISC', value: 1 } });
+    const st104_a = eng.call('timeline_step', { timeline_id: tl104.timeline_id, ticks: 6 });
+    assert.equal(st104_a.outputs?.JUKEBOX_IDLE_TORCH, 0, 'WASM #104 Playing jukebox must turn idle torch OFF');
+    const allay = (st104_a.entities || []).find(e => e.mob === 'allay');
+    const parrot = (st104_a.entities || []).find(e => e.mob === 'parrot');
+    assert.ok(allay && parrot, 'WASM #104 must have Allay and Parrot');
+    assert.equal(allay.allay_dancing, true, 'WASM #104 Allay must dance near playing Jukebox');
+    assert.equal(parrot.parrot_dancing, true, 'WASM #104 Parrot must dance near playing Jukebox');
+    const dupRes = eng.call('timeline_feed_mob', { timeline_id: tl104.timeline_id, entity_id: allay.id, item: 'amethyst_shard' });
+    assert.equal(dupRes.duplicated, true, 'WASM #104 Allay fed amethyst_shard while dancing must duplicate');
+    const cookieJ = eng.call('timeline_feed_mob', { timeline_id: tl104.timeline_id, entity_id: parrot.id, item: 'cookie' });
+    assert.equal(cookieJ.action, 'killed_by_cookie');
+    assert.equal(cookieJ.alive, false, 'WASM #104 Java Parrot fed cookie must die immediately');
+    const st104_b = eng.call('timeline_step', { timeline_id: tl104.timeline_id, ticks: 110 });
+    assert.equal(st104_b.outputs?.JUKEBOX_IDLE_TORCH, 1, 'WASM #104 Finished jukebox must re-light idle torch');
+    assert.equal(st104_b.outputs?.RABBIT_RAID_DETECTED, 1, 'WASM #104 Rabbit must raid carrots');
+    assert.equal(st104_b.outputs?.CORAL_DRIED, 1, 'WASM #104 Dry coral must die and trip CORAL_DRIED');
+    eng.call('timeline_close', { timeline_id: tl104.timeline_id });
+
+    // #105 Axolotl Bucket + Shield Axe Disable + Crossbow Piercing/Spectral + Impaling/Loyalty Trident
+    const lab105 = eng.call('get_template', { name: 'axolotl_guardian_trident_arena' });
+    const tl105 = eng.call('timeline_open', { circuit: lab105, version: 'java_1_21_4' });
+    const st105_0 = eng.call('timeline_state', { timeline_id: tl105.timeline_id });
+    const ax0 = (st105_0.entities || []).find(e => e.mob === 'axolotl');
+    const z0 = (st105_0.entities || []).find(e => e.mob === 'zombie');
+    assert.ok(ax0 && z0, 'WASM #105 must have Axolotl and Zombie');
+    const scRes = eng.call('timeline_bucket_mob', { timeline_id: tl105.timeline_id, action: 'scoop', entity_id: ax0.id });
+    assert.equal(scRes.bucket_item, 'axolotl_bucket');
+    assert.equal(scRes.variant, 4);
+    const relRes = eng.call('timeline_bucket_mob', { timeline_id: tl105.timeline_id, action: 'release', pos: [3.5, 1.1, 6.5], mob_type: 'axolotl', variant: 4 });
+    assert.equal(relRes.ok, true);
+    const shEq = eng.call('timeline_equip_mob', { timeline_id: tl105.timeline_id, entity_id: z0.id, item: 'shield', shield_raised: true });
+    assert.equal(shEq.offhand_item, 'shield');
+    const blkHit = eng.call('timeline_damage_mob', { timeline_id: tl105.timeline_id, entity_id: z0.id, amount: 8.0, is_axe: false });
+    assert.equal(blkHit.shield_blocked, true);
+    assert.equal(blkHit.damage_dealt, 0);
+    const axeHit = eng.call('timeline_damage_mob', { timeline_id: tl105.timeline_id, entity_id: z0.id, amount: 8.0, is_axe: true });
+    assert.equal(axeHit.shield_disabled_ticks, 100);
+    const cbRes = eng.call('timeline_shoot_crossbow', { timeline_id: tl105.timeline_id, pos: [9.5, 1.5, 3.5], vel: [1.0, 0, 0], piercing: 4, spectral: true });
+    assert.equal(cbRes.ok, true);
+    const trRes = eng.call('timeline_launch_trident', { timeline_id: tl105.timeline_id, pos: [11.5, 1.5, 3.5], vel: [1.0, 0, 0], impaling: 5, loyalty: 3, owner_pos: [11.0, 1.5, 3.5] });
+    assert.equal(trRes.ok, true);
+    eng.call('timeline_close', { timeline_id: tl105.timeline_id });
+
+    // #106 Cocoa 3x Harvest + XP Mending + Live Biome Switch (Swamp -> Desert melts Snow Golem)
+    const lab106 = eng.call('get_template', { name: 'swamp_husk_snowgolem_biome_lab' });
+    const tl106 = eng.call('timeline_open', { circuit: lab106, version: 'java_1_21_4' });
+    const envRes = eng.call('timeline_set_environment', { timeline_id: tl106.timeline_id, biome: 'swamp', moon_phase: 0, player_pos: [12.6, 1.0, 6.0], player_mending_damage: 10 });
+    assert.equal(envRes.ok, true);
+    assert.equal(envRes.biome, 'swamp');
+    eng.call('timeline_edit_at', { timeline_id: tl106.timeline_id, gt: 0, action: { type: 'set_input', port: 'HARVEST_COCOA', value: 1 } });
+    const st106_a = eng.call('timeline_step', { timeline_id: tl106.timeline_id, ticks: 36 });
+    assert.equal(st106_a.player_mending_damage, 0, 'WASM #106 7 XP must repair 10 Mending damage');
+    assert.equal(st106_a.player_xp_collected, 2, 'WASM #106 Remaining 2 XP must go to player_xp_collected');
+    assert.ok((st106_a.outputs?.COCOA_BARREL ?? 0) >= 1, 'WASM #106 Cocoa Barrel must receive 3x cocoa_beans');
+    eng.call('timeline_set_environment', { timeline_id: tl106.timeline_id, biome: 'desert' });
+    const st106_b = eng.call('timeline_step', { timeline_id: tl106.timeline_id, ticks: 90 });
+    const sgAlive = (st106_b.entities || []).some(e => e.alive !== false && e.mob === 'snow_golem');
+    assert.equal(sgAlive, false, 'WASM #106 Snow Golem must melt in Desert biome');
+    eng.call('timeline_close', { timeline_id: tl106.timeline_id });
+    console.log('[PASS] Suite 31: Wave 20 (106 Templates, Jukebox/Allay/Parrot/Rabbit/Coral, Axolotl/Guardian/Crossbow/Shield/Trident, Swamp/Cocoa/Husk/SnowGolem/Mending + 5 RPCs) verified in WASM!');
   }
 
   // Exported dust carries its sides, as the real game shapes it (checked against a 1.21.4 server): a cross, a line, a climb

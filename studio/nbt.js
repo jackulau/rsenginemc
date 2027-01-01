@@ -4779,10 +4779,6 @@ function javaBlockToBedrockPaletteEntry(blk) {
 
   if (short === 'redstone_wire') {
     states.redstone_signal = tInt(Number(props.power || 0) | 0);
-    if (props.north) states.north = tStr(props.north);
-    if (props.south) states.south = tStr(props.south);
-    if (props.east) states.east = tStr(props.east);
-    if (props.west) states.west = tStr(props.west);
   } else if (short === 'repeater') {
     bName = props.powered === 'true' ? 'minecraft:powered_repeater' : 'minecraft:unpowered_repeater';
     states.direction = tInt(c4(props.facing || 'south'));

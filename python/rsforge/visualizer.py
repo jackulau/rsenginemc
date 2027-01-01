@@ -5506,6 +5506,447 @@ def render_netlist_svg(
     return "\n".join(parts)
 
 
+def format_cannon_report(res: Dict[str, Any]) -> str:
+    """Format an `optimize_tnt_cannon` result dict as crisp Markdown/ASCII telemetry (zero emojis)."""
+    init_d = float(res.get("initial_dist", 0.0))
+    best_d = float(res.get("best_dist", 0.0))
+    imp = res.get("best_impact_pos") or [0.0, 0.0, 0.0]
+    self_dmg = int(res.get("self_damage", 0))
+    evals = int(res.get("evaluations", 0))
+    exh = bool(res.get("exhaustive_used", False))
+    oor = bool(res.get("out_of_reach", False))
+    oor_reason = res.get("out_of_reach_reason")
+    f_imp = res.get("furthest_impact_pos")
+    f_rng = res.get("furthest_range")
+    changes = list(res.get("changes") or [])
+    shots = list(res.get("shots") or [])
+
+    lines: List[str] = ["### TNT Cannon Ballistic Optimization", ""]
+    mode_lbl = "exhaustive" if exh else "hill-climb"
+    lines.append(
+        f"**Miss Distance:** `{init_d:.2f} b -> {best_d:.2f} b` | "
+        f"**Best Impact:** `({float(imp[0]):.2f}, {float(imp[1]):.2f}, {float(imp[2]):.2f})` | "
+        f"**Self-Damage:** `{self_dmg}` | **Evaluations:** `{evals}` ({mode_lbl})"
+    )
+    if f_rng is not None and isinstance(f_imp, (list, tuple)) and len(f_imp) >= 3:
+        lines.append(
+            f"**Max Observed Range:** `{float(f_rng):.2f} b` at "
+            f"`({float(f_imp[0]):.2f}, {float(f_imp[1]):.2f}, {float(f_imp[2]):.2f})`"
+        )
+    lines.append("")
+
+    if oor:
+        reason_txt = str(oor_reason or "Target distance exceeds maximum observed cannon reach.")
+        lines.append(f"> **[OUT OF REACH]** {reason_txt}")
+        lines.append("")
+
+    lines.append(f"#### Block Changes ({len(changes)})")
+    lines.append("")
+    if changes:
+        lines.append("| Pos (X, Y, Z) | Before | After |")
+        lines.append("| --- | --- | --- |")
+        for ch in changes:
+            cp = ch.get("pos") or [0, 0, 0]
+            lines.append(
+                f"| `({int(cp[0])}, {int(cp[1])}, {int(cp[2])})` | `{ch.get('before', 'air')}` | `{ch.get('after', 'air')}` |"
+            )
+    else:
+        lines.append("No block changes applied.")
+    lines.append("")
+
+    if shots:
+        shown = shots[:24]
+        lines.append(f"#### Logged Shots ({len(shots)} total, showing {len(shown)})")
+        lines.append("")
+        lines.append("| Eval | Impact (X, Y, Z) | Miss (b) | Self-Dmg | Accepted |")
+        lines.append("| ---: | --- | ---: | ---: | --- |")
+        for sh in shown:
+            sp = sh.get("impact_pos") or [0.0, 0.0, 0.0]
+            acc = "YES" if sh.get("accepted") else "NO"
+            lines.append(
+                f"| {int(sh.get('evaluation', 0))} | "
+                f"`({float(sp[0]):.2f}, {float(sp[1]):.2f}, {float(sp[2]):.2f})` | "
+                f"{float(sh.get('miss', 0.0)):.2f} | {int(sh.get('self_damage', 0))} | {acc} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def format_mace_report(res: Dict[str, Any]) -> str:
+    """Format an `optimize_mace_loadout` result dict as crisp Markdown/ASCII telemetry (zero emojis)."""
+    hp = float(res.get("target_health", 20.0))
+    armor = float(res.get("armor", 20.0))
+    tough = float(res.get("toughness", 12.0))
+    prot = int(res.get("protection_points", res.get("protection", 16)))
+    crit = bool(res.get("critical", True))
+    max_h = int(res.get("max_height", 64))
+    best_choice = str(res.get("best_choice") or "none")
+    best_h = res.get("best_min_one_shot_height")
+    loadouts = list(res.get("loadouts") or [])
+    curve = list(res.get("damage_curve") or [])
+
+    lines: List[str] = ["### Mace Enchantment Loadout Analysis", ""]
+    lines.append(
+        f"**Target:** `{hp:.1f} HP` | **Armor:** `{armor:.1f}` | **Toughness:** `{tough:.1f}` | "
+        f"**Protection:** `{prot}` | **Crit:** `{'YES' if crit else 'NO'}` | **Max Height:** `{max_h} b`"
+    )
+    h_txt = f"`{int(best_h)} blocks`" if best_h is not None else f"`N/A (>{max_h} blocks)`"
+    lines.append(f"**Recommended Loadout:** `{best_choice}` | **Min 1-Shot Height:** {h_txt}")
+    lines.append("")
+
+    if loadouts:
+        lines.append("#### Survival Loadout Comparison")
+        lines.append("")
+        lines.append("| Loadout | Density | Breach | Min 1-Shot H | Fall Dist | Dmg @ Min H | Dmg @ Max H |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for lo in loadouts:
+            mh = lo.get("min_one_shot_height")
+            fd = lo.get("min_one_shot_fall_distance")
+            dm = lo.get("damage_at_min_height")
+            mh_s = f"{int(mh)} b" if mh is not None else "--"
+            fd_s = f"{float(fd):.2f}" if fd is not None else "--"
+            dm_s = f"{float(dm):.2f}" if dm is not None else "--"
+            lines.append(
+                f"| `{lo.get('name', '?')}` | {int(lo.get('density_level', 0))} | {int(lo.get('breach_level', 0))} | "
+                f"{mh_s} | {fd_s} | {dm_s} | {float(lo.get('damage_at_max_height', 0.0)):.2f} |"
+            )
+        lines.append("")
+
+    if curve:
+        n_c = len(curve)
+        sample_idxs = sorted(set([0, n_c - 1] + [int(round(i * (n_c - 1) / 5)) for i in range(6)]))
+        if best_h is not None:
+            for ci, pt in enumerate(curve):
+                if int(pt.get("height", -1)) == int(best_h):
+                    if ci not in sample_idxs:
+                        sample_idxs.append(ci)
+                    break
+            sample_idxs.sort()
+        lines.append("#### Damage Curve Samples")
+        lines.append("")
+        lines.append("| Height (b) | Fall Dist | None | Breach IV | Density V | Best Dmg |")
+        lines.append("| ---: | ---: | ---: | ---: | ---: | ---: |")
+        for ci in sample_idxs:
+            pt = curve[ci]
+            lines.append(
+                f"| {int(pt.get('height', 0))} | {float(pt.get('airborne_fall_distance', 0.0)):.2f} | "
+                f"{float(pt.get('none', 0.0)):.2f} | {float(pt.get('breach_4', 0.0)):.2f} | "
+                f"{float(pt.get('density_5', 0.0)):.2f} | {float(pt.get('best_damage', 0.0)):.2f} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _render_cannon_svg(res: Dict[str, Any], width: int = 1040, height: int = 290) -> str:
+    """Flat-CAD dual-panel SVG: XZ impact scatter + miss-distance convergence sparkline (zero emojis)."""
+    w = max(640, int(width))
+    h = max(220, int(height))
+    shots = list(res.get("shots") or [])
+    best_imp = res.get("best_impact_pos") or [0.0, 0.0, 0.0]
+    furthest_imp = res.get("furthest_impact_pos")
+    best_dist = float(res.get("best_dist", 0.0))
+    init_dist = float(res.get("initial_dist", best_dist))
+    oor = bool(res.get("out_of_reach", False))
+
+    pad_t = 44
+    pad_b = 30
+    gap = 24
+    panel_w = (w - 36 - gap) // 2
+    p1_x0, p1_y0 = 18, pad_t
+    p2_x0, p2_y0 = p1_x0 + panel_w + gap, pad_t
+    ph = h - pad_t - pad_b
+
+    # Left panel: XZ impact scatter
+    pts_xz: List[Tuple[float, float]] = [(float(best_imp[0]), float(best_imp[2]))]
+    if isinstance(furthest_imp, (list, tuple)) and len(furthest_imp) >= 3:
+        pts_xz.append((float(furthest_imp[0]), float(furthest_imp[2])))
+    for sh in shots:
+        sp = sh.get("impact_pos")
+        if isinstance(sp, (list, tuple)) and len(sp) >= 3:
+            pts_xz.append((float(sp[0]), float(sp[2])))
+    xs = [p[0] for p in pts_xz] or [0.0, 1.0]
+    zs = [p[1] for p in pts_xz] or [0.0, 1.0]
+    min_x, max_x = min(xs), max(xs)
+    min_z, max_z = min(zs), max(zs)
+    span_x = max(2.0, max_x - min_x)
+    span_z = max(2.0, max_z - min_z)
+    pad_in = 28
+
+    def _sx(vx: float) -> float:
+        return p1_x0 + pad_in + ((vx - min_x) / span_x) * (panel_w - 2 * pad_in)
+
+    def _sz(vz: float) -> float:
+        return p1_y0 + pad_in + ((vz - min_z) / span_z) * (ph - 2 * pad_in)
+
+    left_elems: List[str] = [
+        f'<rect class="pane" x="{p1_x0}" y="{p1_y0}" width="{panel_w}" height="{ph}"/>',
+        f'<text class="sub" x="{p1_x0 + 10}" y="{p1_y0 + 16}">XZ IMPACT SCATTER ({len(shots)} SHOT(S))</text>',
+    ]
+    for g_i in range(1, 4):
+        gy = p1_y0 + (ph * g_i / 4.0)
+        gx = p1_x0 + (panel_w * g_i / 4.0)
+        left_elems.append(f'<line class="grid" x1="{p1_x0}" y1="{gy:.1f}" x2="{p1_x0 + panel_w}" y2="{gy:.1f}"/>')
+        left_elems.append(f'<line class="grid" x1="{gx:.1f}" y1="{p1_y0}" x2="{gx:.1f}" y2="{p1_y0 + ph}"/>')
+    for sh in shots:
+        sp = sh.get("impact_pos")
+        if isinstance(sp, (list, tuple)) and len(sp) >= 3:
+            cx, cy = _sx(float(sp[0])), _sz(float(sp[2]))
+            cls = "dot-acc" if sh.get("accepted") else "dot-rej"
+            r = "4.0" if sh.get("accepted") else "2.5"
+            left_elems.append(f'<circle class="{cls}" cx="{cx:.1f}" cy="{cy:.1f}" r="{r}"/>')
+    if isinstance(furthest_imp, (list, tuple)) and len(furthest_imp) >= 3:
+        fx, fz = _sx(float(furthest_imp[0])), _sz(float(furthest_imp[2]))
+        left_elems.append(f'<circle class="dot-far" cx="{fx:.1f}" cy="{fz:.1f}" r="6.5"/>')
+    bx, bz = _sx(float(best_imp[0])), _sz(float(best_imp[2]))
+    left_elems.append(f'<line class="xhair" x1="{bx - 8:.1f}" y1="{bz:.1f}" x2="{bx + 8:.1f}" y2="{bz:.1f}"/>')
+    left_elems.append(f'<line class="xhair" x1="{bx:.1f}" y1="{bz - 8:.1f}" x2="{bx:.1f}" y2="{bz + 8:.1f}"/>')
+    left_elems.append(f'<circle class="dot-best" cx="{bx:.1f}" cy="{bz:.1f}" r="4.5"/>')
+    left_elems.append(
+        f'<text class="axis" x="{p1_x0 + 10}" y="{p1_y0 + ph - 8}">X: {min_x:.1f}..{max_x:.1f} | Z: {min_z:.1f}..{max_z:.1f}</text>'
+    )
+
+    # Right panel: Convergence sparkline (evaluation vs miss distance)
+    right_elems: List[str] = [
+        f'<rect class="pane" x="{p2_x0}" y="{p2_y0}" width="{panel_w}" height="{ph}"/>',
+        f'<text class="sub" x="{p2_x0 + 10}" y="{p2_y0 + 16}">MISS DISTANCE CONVERGENCE (BLOCKS)</text>',
+    ]
+    if shots:
+        evs = [int(sh.get("evaluation", idx + 1)) for idx, sh in enumerate(shots)]
+        misses = [float(sh.get("miss", 0.0)) for sh in shots]
+    else:
+        evs = [0, max(1, int(res.get("evaluations", 1)))]
+        misses = [init_dist, best_dist]
+    ev_min, ev_max = min(evs), max(evs)
+    ev_span = max(1, ev_max - ev_min)
+    m_max = max(max(misses) if misses else 1.0, init_dist, best_dist, 1.0)
+    pad_l, pad_r, pad_pt, pad_pb = 44, 16, 26, 24
+
+    def _cx(ev_v: int) -> float:
+        return p2_x0 + pad_l + ((ev_v - ev_min) / ev_span) * (panel_w - pad_l - pad_r)
+
+    def _cy(mv: float) -> float:
+        return p2_y0 + pad_pt + (1.0 - max(0.0, min(1.0, mv / m_max))) * (ph - pad_pt - pad_pb)
+
+    for g_i in range(5):
+        fv = m_max * (1.0 - g_i / 4.0)
+        gy = _cy(fv)
+        right_elems.append(f'<line class="grid" x1="{p2_x0 + pad_l}" y1="{gy:.1f}" x2="{p2_x0 + panel_w - pad_r}" y2="{gy:.1f}"/>')
+        right_elems.append(f'<text class="axis" x="{p2_x0 + pad_l - 6}" y="{gy + 3:.1f}" text-anchor="end">{fv:.1f}</text>')
+
+    best_y = _cy(best_dist)
+    right_elems.append(
+        f'<line class="ref-best" x1="{p2_x0 + pad_l}" y1="{best_y:.1f}" x2="{p2_x0 + panel_w - pad_r}" y2="{best_y:.1f}"/>'
+    )
+    poly_pts = " ".join(f"{_cx(e):.1f},{_cy(m):.1f}" for e, m in zip(evs, misses))
+    right_elems.append(f'<polyline class="spark" points="{poly_pts}"/>')
+    for idx, (e, m) in enumerate(zip(evs, misses)):
+        is_acc = bool(shots[idx].get("accepted")) if idx < len(shots) else (idx == len(evs) - 1)
+        if is_acc:
+            right_elems.append(f'<circle class="dot-best" cx="{_cx(e):.1f}" cy="{_cy(m):.1f}" r="3.4"/>')
+    right_elems.append(
+        f'<text class="axis" x="{p2_x0 + pad_l}" y="{p2_y0 + ph - 6}">Eval {ev_min}..{ev_max} | Best {best_dist:.2f} b</text>'
+    )
+
+    badge_txt = "OUT OF REACH" if oor else f"BEST MISS {best_dist:.2f} B"
+    css = (
+        ".bg{fill:#070b14}.hdr{fill:#111827;stroke:#253247;stroke-width:1}"
+        ".t1{fill:#38bdf8;font:700 11.5px ui-monospace,monospace}"
+        ".t2{fill:#cbd5e1;font:700 10.5px ui-monospace,monospace}"
+        ".pane{fill:#0d1422;stroke:#253247;stroke-width:1}"
+        ".sub{fill:#94a3b8;font:700 9.5px ui-monospace,monospace}"
+        ".axis{fill:#8fa1ba;font:9px ui-monospace,monospace}"
+        ".grid{stroke:#1e293b;stroke-width:.8}"
+        ".spark{fill:none;stroke:#38bdf8;stroke-width:1.8}"
+        ".ref-best{stroke:#22c55e;stroke-width:1;stroke-dasharray:4 3}"
+        ".dot-rej{fill:#475569}.dot-acc{fill:#38bdf8}.dot-best{fill:#22c55e;stroke:#052e16;stroke-width:1}"
+        ".dot-far{fill:none;stroke:#f59e0b;stroke-width:1.6}.xhair{stroke:#22c55e;stroke-width:1.2}"
+    )
+    return "\n".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+            f"<style>{css}</style>",
+            f'<rect class="bg" width="{w}" height="{h}"/>',
+            f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="32"/>',
+            '<text class="t1" x="12" y="20">TNT CANNON BALLISTIC TELEMETRY</text>',
+            f'<text class="t2" x="{w - 12}" y="20" text-anchor="end">{html.escape(badge_txt)}</text>',
+            "".join(left_elems),
+            "".join(right_elems),
+            "</svg>",
+        ]
+    )
+
+
+def _render_mace_curve_svg(res: Dict[str, Any], width: int = 1040, height: int = 310) -> str:
+    """Flat-CAD SVG plotting Mace damage-vs-drop-height curves and 1-shot threshold (zero emojis)."""
+    w = max(640, int(width))
+    h = max(240, int(height))
+    curve = list(res.get("damage_curve") or [])
+    hp = max(1.0, float(res.get("target_health", 20.0)))
+    best_h = res.get("best_min_one_shot_height")
+    best_choice = str(res.get("best_choice") or "none")
+
+    pad_l, pad_r, pad_t, pad_b = 58, 22, 46, 36
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+
+    heights = [int(pt.get("height", i + 2)) for i, pt in enumerate(curve)] if curve else [2, int(res.get("max_height", 64))]
+    h_min, h_max = min(heights), max(heights)
+    h_span = max(1, h_max - h_min)
+    max_dmg = max(
+        [hp * 1.25] + [float(pt.get("best_damage", 0.0)) for pt in curve]
+    )
+    max_dmg = max(max_dmg, 10.0)
+
+    def _px(hv: float) -> float:
+        return pad_l + ((hv - h_min) / h_span) * pw
+
+    def _py(dv: float) -> float:
+        return pad_t + (1.0 - max(0.0, min(1.0, dv / max_dmg))) * ph
+
+    elems: List[str] = [f'<rect class="pane" x="{pad_l}" y="{pad_t}" width="{pw}" height="{ph}"/>']
+    for g_i in range(6):
+        dv = max_dmg * (1.0 - g_i / 5.0)
+        gy = _py(dv)
+        elems.append(f'<line class="grid" x1="{pad_l}" y1="{gy:.1f}" x2="{pad_l + pw}" y2="{gy:.1f}"/>')
+        elems.append(f'<text class="axis" x="{pad_l - 8}" y="{gy + 3:.1f}" text-anchor="end">{dv:.1f}</text>')
+    for g_i in range(7):
+        hv = h_min + h_span * (g_i / 6.0)
+        gx = _px(hv)
+        elems.append(f'<line class="grid" x1="{gx:.1f}" y1="{pad_t}" x2="{gx:.1f}" y2="{pad_t + ph}"/>')
+        elems.append(f'<text class="axis" x="{gx:.1f}" y="{pad_t + ph + 16}" text-anchor="middle">{int(round(hv))}b</text>')
+
+    # 1-shot threshold line
+    ty = _py(hp)
+    elems.append(f'<line class="thresh" x1="{pad_l}" y1="{ty:.1f}" x2="{pad_l + pw}" y2="{ty:.1f}"/>')
+    elems.append(
+        f'<text class="thresh-lbl" x="{pad_l + pw - 6}" y="{max(pad_t + 12, ty - 5):.1f}" text-anchor="end">1-SHOT THRESHOLD ({hp:.1f} HP)</text>'
+    )
+
+    series = (
+        ("none", "curve-none", "Unenchanted"),
+        ("breach_4", "curve-breach", "Breach IV"),
+        ("density_5", "curve-density", "Density V"),
+        ("best_damage", "curve-best", "Best Envelope"),
+    )
+    if curve:
+        for key, cls, _lbl in series:
+            pts = " ".join(f"{_px(int(pt.get('height', 0))):.1f},{_py(float(pt.get(key, 0.0))):.1f}" for pt in curve)
+            elems.append(f'<polyline class="{cls}" points="{pts}"/>')
+
+    if best_h is not None and h_min <= int(best_h) <= h_max:
+        mx = _px(int(best_h))
+        elems.append(f'<line class="marker-v" x1="{mx:.1f}" y1="{pad_t}" x2="{mx:.1f}" y2="{pad_t + ph}"/>')
+        elems.append(f'<circle class="marker-dot" cx="{mx:.1f}" cy="{ty:.1f}" r="5"/>')
+        elems.append(
+            f'<text class="marker-lbl" x="{min(pad_l + pw - 110, mx + 8):.1f}" y="{pad_t + 16}">1-SHOT @ H={int(best_h)}b ({html.escape(best_choice)})</text>'
+        )
+
+    # Legend
+    lx = pad_l + 10
+    ly = pad_t + 14
+    for idx, (_key, cls, lbl) in enumerate(series):
+        ox = lx + idx * 126
+        elems.append(f'<line class="{cls}" x1="{ox}" y1="{ly}" x2="{ox + 18}" y2="{ly}"/>')
+        elems.append(f'<text class="leg" x="{ox + 24}" y="{ly + 3}">{lbl}</text>')
+
+    css = (
+        ".bg{fill:#070b14}.hdr{fill:#111827;stroke:#253247;stroke-width:1}"
+        ".t1{fill:#38bdf8;font:700 11.5px ui-monospace,monospace}"
+        ".t2{fill:#cbd5e1;font:700 10.5px ui-monospace,monospace}"
+        ".pane{fill:#0d1422;stroke:#253247;stroke-width:1}"
+        ".axis{fill:#8fa1ba;font:9.5px ui-monospace,monospace}"
+        ".leg{fill:#cbd5e1;font:9.5px ui-monospace,monospace}"
+        ".grid{stroke:#1e293b;stroke-width:.8}"
+        ".thresh{stroke:#ef4444;stroke-width:1.4;stroke-dasharray:6 4}"
+        ".thresh-lbl{fill:#fca5a5;font:700 9.5px ui-monospace,monospace}"
+        ".curve-none{fill:none;stroke:#94a3b8;stroke-width:1.4}"
+        ".curve-breach{fill:none;stroke:#f59e0b;stroke-width:1.8}"
+        ".curve-density{fill:none;stroke:#38bdf8;stroke-width:1.8}"
+        ".curve-best{fill:none;stroke:#22c55e;stroke-width:2.3}"
+        ".marker-v{stroke:#22c55e;stroke-width:1.1;stroke-dasharray:3 3}"
+        ".marker-dot{fill:#22c55e;stroke:#052e16;stroke-width:1.4}"
+        ".marker-lbl{fill:#86efac;font:700 9.5px ui-monospace,monospace}"
+    )
+    meta_txt = f"BEST: {best_choice} | MIN H: {best_h if best_h is not None else 'N/A'}"
+    return "\n".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+            f"<style>{css}</style>",
+            f'<rect class="bg" width="{w}" height="{h}"/>',
+            f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="32"/>',
+            '<text class="t1" x="12" y="20">MACE DAMAGE VS DROP HEIGHT CURVE</text>',
+            f'<text class="t2" x="{w - 12}" y="20" text-anchor="end">{html.escape(meta_txt)}</text>',
+            "".join(elems),
+            "</svg>",
+        ]
+    )
+
+
+def _render_world_opt_sparkline_svg(res: Dict[str, Any], width: int = 1040, height: int = 230) -> str:
+    """Flat-CAD SVG sparkline of World-Logic optimization history checkpoints (zero emojis)."""
+    w = max(640, int(width))
+    h = max(180, int(height))
+    hist = list(res.get("history") or [])
+    obj = str(res.get("objective") or "spawn_proof")
+    pad_l, pad_r, pad_t, pad_b = 58, 22, 42, 32
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+
+    if hist:
+        evs = [int(pt.get("evaluation", i)) for i, pt in enumerate(hist)]
+        vals = [float(pt.get("metric", pt.get("score", 0.0))) for pt in hist]
+    else:
+        evs = [0, max(1, int(res.get("evaluations", 1)))]
+        vals = [0.0, 0.0]
+    ev_min, ev_max = min(evs), max(evs)
+    ev_span = max(1, ev_max - ev_min)
+    v_min, v_max = min(vals), max(vals)
+    v_span = max(1e-6, v_max - v_min) if v_max > v_min else 1.0
+
+    def _px(e: int) -> float:
+        return pad_l + ((e - ev_min) / ev_span) * pw
+
+    def _py(v: float) -> float:
+        return pad_t + (1.0 - ((v - v_min) / v_span)) * ph
+
+    elems: List[str] = [f'<rect class="pane" x="{pad_l}" y="{pad_t}" width="{pw}" height="{ph}"/>']
+    for g_i in range(5):
+        v = v_min + v_span * (1.0 - g_i / 4.0)
+        gy = _py(v)
+        elems.append(f'<line class="grid" x1="{pad_l}" y1="{gy:.1f}" x2="{pad_l + pw}" y2="{gy:.1f}"/>')
+        elems.append(f'<text class="axis" x="{pad_l - 8}" y="{gy + 3:.1f}" text-anchor="end">{v:.1f}</text>')
+    poly = " ".join(f"{_px(e):.1f},{_py(v):.1f}" for e, v in zip(evs, vals))
+    elems.append(f'<polyline class="spark" points="{poly}"/>')
+    for e, v in zip(evs, vals):
+        elems.append(f'<circle class="pt" cx="{_px(e):.1f}" cy="{_py(v):.1f}" r="3.4"/>')
+    elems.append(
+        f'<text class="axis" x="{pad_l}" y="{pad_t + ph + 18}">Evaluations {ev_min}..{ev_max} ({len(hist)} checkpoint(s))</text>'
+    )
+
+    css = (
+        ".bg{fill:#070b14}.hdr{fill:#111827;stroke:#253247;stroke-width:1}"
+        ".t1{fill:#38bdf8;font:700 11.5px ui-monospace,monospace}"
+        ".t2{fill:#cbd5e1;font:700 10.5px ui-monospace,monospace}"
+        ".pane{fill:#0d1422;stroke:#253247;stroke-width:1}"
+        ".axis{fill:#8fa1ba;font:9.5px ui-monospace,monospace}"
+        ".grid{stroke:#1e293b;stroke-width:.8}"
+        ".spark{fill:none;stroke:#22c55e;stroke-width:2}"
+        ".pt{fill:#38bdf8;stroke:#082f49;stroke-width:1}"
+    )
+    return "\n".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+            f"<style>{css}</style>",
+            f'<rect class="bg" width="{w}" height="{h}"/>',
+            f'<rect class="hdr" x="0.5" y="0.5" width="{w - 1}" height="32"/>',
+            f'<text class="t1" x="12" y="20">WORLD-LOGIC OPTIMIZATION CONVERGENCE // {html.escape(obj.upper())}</text>',
+            f'<text class="t2" x="{w - 12}" y="20" text-anchor="end">EVALS {int(res.get("evaluations", 0))} | DELTA {int(res.get("blocks_changed", 0))} BLOCKS</text>',
+            "".join(elems),
+            "</svg>",
+        ]
+    )
+
+
 def render_html_report(
     circuit: Any,
     *,
@@ -5527,6 +5968,9 @@ def render_html_report(
     include_footprint: bool = True,
     world_seed: int = 0,
     chunk_grid: bool = False,
+    cannon_result: Optional[Dict[str, Any]] = None,
+    mace_result: Optional[Dict[str, Any]] = None,
+    world_opt_result: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render a standalone, 100% offline, self-contained flat-CAD HTML engineering report.
 
@@ -5742,6 +6186,9 @@ def render_html_report(
                 "warden_anger", "wither_invuln_ticks", "crackiness", "guardian_beam_ticks",
                 "is_immune_to_zombification", "charged", "powered", "sheared", "baby", "no_ai",
                 "item", "block", "wood", "flight_duration",
+                "allay_dancing", "parrot_tamed", "parrot_dancing", "parrot_mimic_kind",
+                "axolotl_variant", "rabbit_variant", "shield_raised_ticks", "shield_disabled_ticks",
+                "arrow_piercing", "arrow_is_spectral", "trident_impaling", "trident_loyalty",
             ):
                 av = e.get(ak)
                 if av is not None and av is not False and av != "":
@@ -6435,6 +6882,196 @@ def render_html_report(
         "</section>"
     )
 
+    # Optional Wave 20 Engineering Analysis Sections (TNT Cannon, Mace Loadout, World-Logic Optimization)
+    cannon_section_html = ""
+    if isinstance(cannon_result, dict):
+        c_init = float(cannon_result.get("initial_dist", 0.0))
+        c_best = float(cannon_result.get("best_dist", 0.0))
+        c_imp = cannon_result.get("best_impact_pos") or [0.0, 0.0, 0.0]
+        c_sd = int(cannon_result.get("self_damage", 0))
+        c_ev = int(cannon_result.get("evaluations", 0))
+        c_oor = bool(cannon_result.get("out_of_reach", False))
+        c_oor_reason = str(cannon_result.get("out_of_reach_reason") or "Target exceeds maximum observed cannon reach.")
+        c_rng = float(cannon_result.get("furthest_range", 0.0))
+        c_exh = bool(cannon_result.get("exhaustive_used", False))
+        c_changes = list(cannon_result.get("changes") or [])
+        c_shots = list(cannon_result.get("shots") or [])
+        c_svg = _render_cannon_svg(cannon_result, width=1040, height=290)
+        oor_callout = (
+            '<div class="sub-block" id="cannon-out-of-reach" style="border:1px solid var(--warn);padding:10px 12px;background:var(--panel-alt)">'
+            '<span class="badge badge-warn">OUT OF REACH</span> '
+            f'<span class="mono">{html.escape(c_oor_reason)}</span></div>'
+            if c_oor
+            else ""
+        )
+        ch_rows = "".join(
+            "<tr>"
+            f'<td class="mono">({int(ch["pos"][0])}, {int(ch["pos"][1])}, {int(ch["pos"][2])})</td>'
+            f'<td><code>{html.escape(str(ch.get("before", "air")))}</code></td>'
+            f'<td><code>{html.escape(str(ch.get("after", "air")))}</code></td>'
+            "</tr>"
+            for ch in c_changes
+            if isinstance(ch, dict) and isinstance(ch.get("pos"), (list, tuple)) and len(ch["pos"]) >= 3
+        ) or '<tr><td colspan="3" class="muted">No block changes applied.</td></tr>'
+        sh_rows = "".join(
+            "<tr>"
+            f'<td class="num">{int(sh.get("evaluation", 0))}</td>'
+            f'<td class="mono">({float(sh["impact_pos"][0]):.2f}, {float(sh["impact_pos"][1]):.2f}, {float(sh["impact_pos"][2]):.2f})</td>'
+            f'<td class="num">{float(sh.get("miss", 0.0)):.2f} b</td>'
+            f'<td class="num">{int(sh.get("self_damage", 0))}</td>'
+            f'<td><span class="badge {"badge-ok" if sh.get("accepted") else "badge-neutral"}">{"ACCEPTED" if sh.get("accepted") else "REJECTED"}</span></td>'
+            "</tr>"
+            for sh in c_shots[:32]
+            if isinstance(sh, dict) and isinstance(sh.get("impact_pos"), (list, tuple)) and len(sh["impact_pos"]) >= 3
+        ) or '<tr><td colspan="5" class="muted">No shots logged.</td></tr>'
+        cannon_section_html = (
+            '<section class="cad-section page-break" id="sec-cannon">'
+            '<div class="sec-hdr"><h2>11 // TNT CANNON BALLISTIC OPTIMIZATION</h2>'
+            f'<span class="sec-meta">{"EXHAUSTIVE" if c_exh else "HILL-CLIMB"} | {c_ev} eval(s) | {len(c_changes)} block change(s)</span></div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi"><div class="kpi-k">Initial Miss</div><div class="kpi-v">{c_init:.2f} b</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Best Miss</div><div class="kpi-v">{c_best:.2f} b</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Best Impact</div><div class="kpi-v">({float(c_imp[0]):.1f}, {float(c_imp[1]):.1f}, {float(c_imp[2]):.1f})</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Max Range</div><div class="kpi-v">{c_rng:.2f} b</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Self-Damage</div><div class="kpi-v">{c_sd}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Reach Status</div><div class="kpi-v"><span class="badge {"badge-warn" if c_oor else "badge-ok"}">{"OUT OF REACH" if c_oor else "REACHABLE"}</span></div></div>'
+            "</div>"
+            f"{oor_callout}"
+            f'{_embed_svg_scoped(c_svg, "svg-cannon")}'
+            '<div class="sub-block"><div class="sub-title">Cannon Block Changes</div>'
+            '<table class="cad-table compact"><thead><tr><th>Pos (X, Y, Z)</th><th>Before</th><th>After</th></tr></thead>'
+            f'<tbody>{ch_rows}</tbody></table></div>'
+            f'<div class="sub-block"><div class="sub-title">Logged Ballistic Shots ({len(c_shots)} total)</div>'
+            '<table class="cad-table compact"><thead><tr><th class="num">Eval</th><th>Impact (X, Y, Z)</th>'
+            '<th class="num">Miss</th><th class="num">Self-Dmg</th><th>Status</th></tr></thead>'
+            f'<tbody>{sh_rows}</tbody></table></div>'
+            "</section>"
+        )
+
+    mace_section_html = ""
+    if isinstance(mace_result, dict):
+        m_hp = float(mace_result.get("target_health", 20.0))
+        m_arm = float(mace_result.get("armor", 20.0))
+        m_tgh = float(mace_result.get("toughness", 12.0))
+        m_prt = int(mace_result.get("protection_points", mace_result.get("protection", 16)))
+        m_crit = bool(mace_result.get("critical", True))
+        m_maxh = int(mace_result.get("max_height", 64))
+        m_best = str(mace_result.get("best_choice") or "none")
+        m_besth = mace_result.get("best_min_one_shot_height")
+        m_svg = _render_mace_curve_svg(mace_result, width=1040, height=310)
+        lo_rows_list: List[str] = []
+        for lo in mace_result.get("loadouts") or []:
+            if not isinstance(lo, dict):
+                continue
+            row_cls = ' class="crit-row"' if str(lo.get("name")) == m_best else ""
+            mh_v = lo.get("min_one_shot_height")
+            fd_v = lo.get("min_one_shot_fall_distance")
+            dm_v = lo.get("damage_at_min_height")
+            mh_txt = f"{int(mh_v)} b" if mh_v is not None else "--"
+            fd_txt = f"{float(fd_v):.2f}" if fd_v is not None else "--"
+            dm_txt = f"{float(dm_v):.2f}" if dm_v is not None else "--"
+            lo_rows_list.append(
+                f"<tr{row_cls}>"
+                f'<td><code>{html.escape(str(lo.get("name", "?")))}</code></td>'
+                f'<td class="num">{int(lo.get("density_level", 0))}</td>'
+                f'<td class="num">{int(lo.get("breach_level", 0))}</td>'
+                f'<td class="num">{mh_txt}</td>'
+                f'<td class="num">{fd_txt}</td>'
+                f'<td class="num">{dm_txt}</td>'
+                f'<td class="num">{float(lo.get("damage_at_max_height", 0.0)):.2f}</td>'
+                "</tr>"
+            )
+        lo_rows = "".join(lo_rows_list) or '<tr><td colspan="7" class="muted">No loadouts evaluated.</td></tr>'
+        mace_section_html = (
+            '<section class="cad-section page-break" id="sec-mace">'
+            '<div class="sec-hdr"><h2>12 // MACE ENCHANTMENT LOADOUT OPTIMIZATION</h2>'
+            f'<span class="sec-meta">HP {m_hp:.1f} | Armor {m_arm:.1f} | Toughness {m_tgh:.1f} | Prot {m_prt} | Crit {"ON" if m_crit else "OFF"}</span></div>'
+            '<div class="kpi-grid">'
+            f'<div class="kpi"><div class="kpi-k">Best Loadout</div><div class="kpi-v">{html.escape(m_best)}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Min 1-Shot Height</div><div class="kpi-v">{f"{int(m_besth)} b" if m_besth is not None else "N/A"}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Target Health</div><div class="kpi-v">{m_hp:.1f} HP</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Armor / Tough</div><div class="kpi-v">{m_arm:.0f} / {m_tgh:.0f}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Protection EPF</div><div class="kpi-v">{m_prt}</div></div>'
+            f'<div class="kpi"><div class="kpi-k">Max Height</div><div class="kpi-v">{m_maxh} b</div></div>'
+            "</div>"
+            f'{_embed_svg_scoped(m_svg, "svg-mace")}'
+            '<div class="sub-block"><div class="sub-title">Survival Mace Loadout Table</div>'
+            '<table class="cad-table compact"><thead><tr>'
+            '<th>Loadout</th><th class="num">Density</th><th class="num">Breach</th>'
+            '<th class="num">Min 1-Shot H</th><th class="num">Fall Dist</th>'
+            '<th class="num">Dmg @ Min H</th><th class="num">Dmg @ Max H</th>'
+            f'</tr></thead><tbody>{lo_rows}</tbody></table></div>'
+            "</section>"
+        )
+
+    world_opt_section_html = ""
+    if isinstance(world_opt_result, dict):
+        wo_obj = str(world_opt_result.get("objective") or "spawn_proof")
+        wo_ev = int(world_opt_result.get("evaluations", 0))
+        wo_chg = int(world_opt_result.get("blocks_changed", 0))
+        wo_hist = list(world_opt_result.get("history") or [])
+        wo_svg = _render_world_opt_sparkline_svg(world_opt_result, width=1040, height=230)
+
+        wo_kpis: List[str] = [
+            f'<div class="kpi"><div class="kpi-k">Objective</div><div class="kpi-v">{html.escape(wo_obj)}</div></div>',
+            f'<div class="kpi"><div class="kpi-k">Evaluations</div><div class="kpi-v">{wo_ev}</div></div>',
+            f'<div class="kpi"><div class="kpi-k">Blocks Changed</div><div class="kpi-v">{wo_chg}</div></div>',
+        ]
+        icl = world_opt_result.get("initial_crop_layout")
+        bcl = world_opt_result.get("best_crop_layout")
+        iml = world_opt_result.get("initial_min_lights")
+        bml = world_opt_result.get("best_min_lights")
+        isp = world_opt_result.get("initial_spawn_proof")
+        bsp = world_opt_result.get("best_spawn_proof")
+        imf = world_opt_result.get("initial_mob_farm")
+        bmf = world_opt_result.get("best_mob_farm")
+        if isinstance(icl, dict) and isinstance(bcl, dict):
+            wo_kpis.extend([
+                f'<div class="kpi"><div class="kpi-k">Ripe Crops/hr</div><div class="kpi-v">{float(icl.get("ripe_crops_per_hour", 0)):.1f} -&gt; {float(bcl.get("ripe_crops_per_hour", 0)):.1f}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Planted Crops</div><div class="kpi-v">{int(icl.get("planted_crops", 0))} -&gt; {int(bcl.get("planted_crops", 0))}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Hydrated / Penalized</div><div class="kpi-v">{int(bcl.get("hydrated_crops", 0))} / {int(bcl.get("penalized_crops", 0))}</div></div>',
+            ])
+        elif isinstance(iml, dict) and isinstance(bml, dict):
+            wo_kpis.extend([
+                f'<div class="kpi"><div class="kpi-k">Dark Cells</div><div class="kpi-v">{int(iml.get("spawnable_dark_cells", 0))} -&gt; {int(bml.get("spawnable_dark_cells", 0))}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Lanterns Placed</div><div class="kpi-v">{int(bml.get("lanterns_placed", 0))}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Spawn-Proof</div><div class="kpi-v"><span class="badge {"badge-ok" if bml.get("is_spawn_proof") else "badge-fail"}">{"PASS" if bml.get("is_spawn_proof") else "DARK"}</span></div></div>',
+            ])
+        elif wo_obj in ("mob_farm", "mob_farm_patch") and isinstance(imf, dict) and isinstance(bmf, dict):
+            wo_kpis.extend([
+                f'<div class="kpi"><div class="kpi-k">Spawns/hr</div><div class="kpi-v">{float(imf.get("estimated_spawns_per_hour", 0)):.1f} -&gt; {float(bmf.get("estimated_spawns_per_hour", 0)):.1f}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Interior Cells</div><div class="kpi-v">{int(imf.get("interior_spawn_cells", 0))} -&gt; {int(bmf.get("interior_spawn_cells", 0))}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Exterior Leaks</div><div class="kpi-v">{int(imf.get("exterior_leak_cells", 0))} -&gt; {int(bmf.get("exterior_leak_cells", 0))}</div></div>',
+            ])
+        elif isinstance(isp, dict) and isinstance(bsp, dict):
+            wo_kpis.extend([
+                f'<div class="kpi"><div class="kpi-k">Dark Cells</div><div class="kpi-v">{int(isp.get("spawnable_dark_cells", 0))} -&gt; {int(bsp.get("spawnable_dark_cells", 0))}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Proof Blocks</div><div class="kpi-v">{int(bsp.get("proof_blocks_used", 0))}</div></div>',
+                f'<div class="kpi"><div class="kpi-k">Spawn-Proof</div><div class="kpi-v"><span class="badge {"badge-ok" if bsp.get("is_spawn_proof") else "badge-fail"}">{"PASS" if bsp.get("is_spawn_proof") else "DARK"}</span></div></div>',
+            ])
+        hist_rows = "".join(
+            "<tr>"
+            f'<td class="num">{int(pt.get("evaluation", 0))}</td>'
+            f'<td class="num">{float(pt.get("score", 0.0)):.2f}</td>'
+            f'<td class="num">{float(pt.get("metric", 0.0)):.2f}</td>'
+            f'<td class="mono">{html.escape(str(pt.get("note", "")))}</td>'
+            "</tr>"
+            for pt in wo_hist[:32]
+            if isinstance(pt, dict)
+        ) or '<tr><td colspan="4" class="muted">No optimization history checkpoints recorded.</td></tr>'
+        world_opt_section_html = (
+            '<section class="cad-section page-break" id="sec-world-opt">'
+            '<div class="sec-hdr"><h2>13 // WORLD-LOGIC OPTIMIZATION SUMMARY</h2>'
+            f'<span class="sec-meta">Objective: {html.escape(wo_obj)} | {wo_ev} eval(s) | {wo_chg} block(s) changed</span></div>'
+            f'<div class="kpi-grid">{"".join(wo_kpis)}</div>'
+            f'{_embed_svg_scoped(wo_svg, "svg-world-opt")}'
+            f'<div class="sub-block"><div class="sub-title">Optimization History ({len(wo_hist)} checkpoint(s))</div>'
+            '<table class="cad-table compact"><thead><tr><th class="num">Eval</th><th class="num">Score</th>'
+            '<th class="num">Metric</th><th>Note</th></tr></thead>'
+            f'<tbody>{hist_rows}</tbody></table></div>'
+            "</section>"
+        )
+
     def _wrap_viewport(inner_html: str, vp_id: str) -> str:
         return (
             f'<div class="svg-viewport" data-viewport="{html.escape(vp_id)}">'
@@ -6996,6 +7633,9 @@ def render_html_report(
   {delay_matrix_section_html}
   {footprint_section_html}
   {sta_drc_section_html}
+  {cannon_section_html}
+  {mace_section_html}
+  {world_opt_section_html}
 
   <footer class="report-footer">
     RSEngineMC Offline Engineering Report | Target: {html.escape(eff_ver)} | Generated {html.escape(ts_utc)}

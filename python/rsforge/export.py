@@ -1157,6 +1157,11 @@ def export_mcfunction(
         f"# RSEngineMC export: {circuit.get('name', 'unnamed')}",
         f"# Size: {max_x - min_x + 1}x{max_y - min_y + 1}x{max_z - min_z + 1} ({len(blocks)} blocks)",
     ]
+    if isinstance(circuit.get("environment"), dict) and circuit["environment"]:
+        lines.append(
+            "# rsforge:environment "
+            + json.dumps(circuit["environment"], separators=(",", ":"), sort_keys=True)
+        )
     if clear_area:
         for (cx0, cy0, cz0), (cx1, cy1, cz1) in _split_fill_box(
             ox, oy, oz, ox + max_x - min_x, oy + max_y - min_y, oz + max_z - min_z
@@ -1639,10 +1644,14 @@ def export_sponge_schem(
                 }
             )
 
-    meta_nbt = {
+    meta_nbt: Dict[str, Any] = {
         "Name": nbt_str(str(circuit.get("name", "redstoneforge"))),
         "Author": nbt_str("RSEngineMC"),
     }
+    if isinstance(circuit.get("environment"), dict) and circuit["environment"]:
+        from .schematics import _serialize_environment_nbt
+
+        meta_nbt["RSEngineEnvironment"] = _serialize_environment_nbt(circuit["environment"])
 
     if we_offset is not None:
         schem_offset = [int(we_offset[0]), int(we_offset[1]), int(we_offset[2])]
@@ -1749,6 +1758,8 @@ def export_sponge_schem(
         }
         # Sponge v3 Biomes.{Palette,Data} encoding (index = (y * length + z) * width + x)
         eff_biomes = biomes if biomes is not None else circuit.get("biomes")
+        if eff_biomes is None and isinstance(circuit.get("environment"), dict) and circuit["environment"].get("biome"):
+            eff_biomes = str(circuit["environment"]["biome"])
         if eff_biomes is not None:
             def _norm_biome_id(raw_b: Any) -> str:
                 s = str(raw_b or "minecraft:plains").strip().lower()
@@ -1967,6 +1978,31 @@ def decode_studio_url(url: str) -> Dict[str, Any]:
             "bookmarks": bm_val,
         }
     raise ValueError(f"Not a valid RSEngineMC Studio share URL (missing '#c=' or '?tpl='): {url}")
+
+
+def diff_mcfunction_patch(
+    circuit_a: Any,
+    circuit_b: Any,
+    origin: Tuple[int, int, int] = (0, 0, 0),
+    include_nbt: bool = True,
+    data_merge: bool = False,
+    include_entities: bool = False,
+    compress_fill: bool = False,
+    remove_entities: bool = False,
+) -> str:
+    """Emit minimal `.mcfunction` commands transforming `circuit_a` into `circuit_b` with post-patch dust sides."""
+    from .dsl import diff_mcfunction_patch as _dsl_diff_mcfunction_patch
+
+    return _dsl_diff_mcfunction_patch(
+        circuit_a,
+        circuit_b,
+        origin=origin,
+        include_nbt=include_nbt,
+        data_merge=data_merge,
+        include_entities=include_entities,
+        compress_fill=compress_fill,
+        remove_entities=remove_entities,
+    )
 
 
 def export_html_report(circuit: Any, path: str | Path, **kwargs: Any) -> Path:

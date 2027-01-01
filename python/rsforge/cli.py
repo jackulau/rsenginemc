@@ -32,6 +32,7 @@ from .dsl import (
     parse_vcd,
     replace_blocks,
     rotate_circuit,
+    sta_markdown,
     translate_circuit,
     vcd_to_actions,
 )
@@ -57,6 +58,8 @@ from .schematics import (
     write_region_mca,
 )
 from .visualizer import (
+    format_cannon_report,
+    format_mace_report,
     render_chunk_footprint_svg,
     render_diff_svg,
     render_html_report,
@@ -145,7 +148,7 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rsforge",
         description="RSEngineMC: Multi-Version Minecraft Redstone Simulation, Verification, JIT & Hill-Climbing Engine",
@@ -172,13 +175,40 @@ def main(argv: list[str] | None = None) -> None:
     p_cv = sub.add_parser("cross-verify", help="Verify a circuit across all 12 Minecraft versions (Beta 1.7.3 -> Java 26.1 + Bedrock)")
     p_cv.add_argument("target", help="Template name or path to circuit .json")
     p_cv.add_argument("--spec", required=True)
+    p_cv.add_argument("--versions", default=None, help="Optional comma-separated Minecraft versions (default: all 12)")
+    p_cv.add_argument("--settle", type=int, default=None, help="Optional settle ticks per vector (omit for engine dynamic default)")
+    p_cv.add_argument("--no-drc", action="store_true", help="Disable DRC gate during cross-version verification")
     p_cv.add_argument("--json", dest="as_json", action="store_true")
 
-    p_can = sub.add_parser("cannon", help="Hill-climb a TNT cannon to hit a 3D target coordinate (X Y Z)")
+    p_can = sub.add_parser("cannon", help="Optimize a TNT cannon to hit a 3D target coordinate (X Y Z)")
     p_can.add_argument("target", nargs="?", default="tnt_cannon")
     p_can.add_argument("--aim", nargs=3, type=float, default=[24.0, 2.0, 1.5], metavar=("X", "Y", "Z"))
+    p_can.add_argument("--fire-port", default="FIRE", help="Trigger input port name (default FIRE)")
+    p_can.add_argument("--total-ticks", type=int, default=140, help="Ballistic flight simulation horizon in GT (default 140)")
     p_can.add_argument("--steps", type=int, default=40)
+    p_can.add_argument("--seed", type=int, default=42)
+    p_can.add_argument("--min-charge-tnt", type=int, default=1, help="Minimum charge TNT blocks in barrel (default 1)")
+    p_can.add_argument("--max-charge-tnt", type=int, default=None, help="Optional maximum charge TNT blocks in barrel")
+    p_can.add_argument("--restarts", type=int, default=3, help="Number of stochastic random restarts (default 3)")
+    p_can.add_argument("--exhaustive", action="store_true", help="Enumerate all charge/delay combinations when small enough")
+    p_can.add_argument("--reach-tolerance", type=float, default=3.0, help="Miss distance threshold for reachability (default 3.0)")
+    p_can.add_argument("--max-shots-logged", type=int, default=64, help="Maximum shot telemetry records returned (default 64)")
+    p_can.add_argument("--out-json", default=None, help="Write optimized cannon circuit JSON to path")
+    p_can.add_argument("--out-litematic", default=None, help="Write optimized cannon .litematic to path")
+    p_can.add_argument("--out-mcfunction", default=None, help="Write optimized cannon .mcfunction to path")
+    p_can.add_argument("--out-html", default=None, help="Write offline HTML engineering report with ballistic telemetry")
     p_can.add_argument("--json", dest="as_json", action="store_true")
+
+    p_mace = sub.add_parser("mace", help="Optimize Mace enchantment loadouts (none, Breach I-IV, Density I-V) & 1-shot drop heights")
+    p_mace.add_argument("--health", type=float, default=20.0, help="Target health in half-hearts (default 20.0)")
+    p_mace.add_argument("--armor", type=float, default=20.0, help="Target armor points 0..30 (default 20.0)")
+    p_mace.add_argument("--toughness", type=float, default=12.0, help="Target armor toughness 0..20 (default 12.0)")
+    p_mace.add_argument("--protection", type=int, default=16, help="Total Protection EPF points 0..20 (default 16)")
+    p_mace.add_argument("--max-height", type=int, default=64, help="Maximum drop height in blocks 2..512 (default 64)")
+    p_mace.add_argument("--no-crit", action="store_true", help="Disable 1.5x falling critical multiplier")
+    p_mace.add_argument("--json", dest="as_json", action="store_true", help="Emit raw JSON report")
+    p_mace.add_argument("--markdown", action="store_true", help="Emit GitHub-flavored Markdown report")
+    p_mace.add_argument("--out-html", default=None, help="Write standalone offline HTML report with damage curve SVG")
 
     p_mj = sub.add_parser("mujoco-export", help="Compile any Minecraft circuit into MuJoCo MJCF .xml + optional 3D OpenGL PNG")
     p_mj.add_argument("target", help="Template name or circuit .json")
@@ -261,6 +291,10 @@ def main(argv: list[str] | None = None) -> None:
     p_wl.add_argument("--slime-chunk", action="store_true")
     p_wl.add_argument("--nether-fortress", action="store_true")
     p_wl.add_argument("--ocean-monument", action="store_true")
+    p_wl.add_argument("--biome", default=None, help="Optional biome (plains, swamp, desert, snowy_plains, mushroom_fields, deep_dark, jungle, badlands, savanna)")
+    p_wl.add_argument("--moon-phase", type=int, default=None, help="Optional moon phase 0..7 (0=full moon, 4=new moon)")
+    p_wl.add_argument("--witch-hut", action="store_true")
+    p_wl.add_argument("--pillager-outpost", action="store_true")
     p_wl.add_argument("--light-floor-y", type=int, default=None)
     p_wl.add_argument("--random-tick-speed", type=int, default=None)
     p_wl.add_argument("--minecart-max-speed", type=float, default=None)
@@ -270,23 +304,34 @@ def main(argv: list[str] | None = None) -> None:
 
     p_sp = sub.add_parser(
         "spawn-proof",
-        help="Hill-climb minimum-cost spawn-proofing (or mob/creeper farm efficiency) on any build",
+        aliases=["world-optimize"],
+        help="Optimize world-logic objectives (spawn_proof, min_lights, mob_farm, mob_farm_patch, crop_layout) on any build",
     )
     p_sp.add_argument("target")
-    p_sp.add_argument("--objective", default="spawn_proof", choices=["spawn_proof", "mob_farm"])
+    p_sp.add_argument(
+        "--objective",
+        default="spawn_proof",
+        choices=["spawn_proof", "min_lights", "mob_farm", "mob_farm_patch", "crop_layout"],
+    )
     p_sp.add_argument("--version", default=None)
     p_sp.add_argument("--time", dest="time_of_day", type=int, default=None)
     p_sp.add_argument("--weather", default=None, choices=["clear", "rain", "thunder"])
     p_sp.add_argument("--dimension", default=None, choices=["overworld", "nether", "end"])
     p_sp.add_argument("--ocean-monument", action="store_true")
-    p_sp.add_argument("--steps", type=int, default=200)
+    p_sp.add_argument("--biome", default=None)
+    p_sp.add_argument("--moon-phase", type=int, default=None)
+    p_sp.add_argument("--witch-hut", action="store_true")
+    p_sp.add_argument("--pillager-outpost", action="store_true")
+    p_sp.add_argument("--steps", type=int, default=None, help="Optional optimization steps (omit for objective-aware engine default)")
     p_sp.add_argument("--seed", type=int, default=42)
+    p_sp.add_argument("--allow-replace-blocks", action="store_true", help="For min_lights, allow replacing non-protected blocks with lanterns")
     p_sp.add_argument("--out-json")
     p_sp.add_argument("--out-litematic")
     p_sp.add_argument("--out-schem")
     p_sp.add_argument("--out-nbt")
     p_sp.add_argument("--out-mcfunction")
     p_sp.add_argument("--out-svg")
+    p_sp.add_argument("--out-html", default=None, help="Write standalone offline HTML report with optimization sparkline")
     p_sp.add_argument("--json", dest="as_json", action="store_true")
 
     p_sim = sub.add_parser("simulate", help="Simulate a template or schematic for N game ticks")
@@ -567,6 +612,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_sta.add_argument("target", help="Template name or path to schematic/circuit")
     p_sta.add_argument("--target-gt", type=int, default=None, help="Optional maximum allowed critical path budget in GT")
+    p_sta.add_argument("--sta-md", action="store_true", help="Emit GitHub-flavored Markdown STA report")
+    p_sta.add_argument("--out-html", default=None, help="Write standalone offline HTML report including STA card")
     p_sta.add_argument("--json", dest="as_json", action="store_true")
 
     p_watch = sub.add_parser(
@@ -745,7 +792,11 @@ def main(argv: list[str] | None = None) -> None:
     p_mcp = sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server for AI agents (Code Mode or Full Legacy)")
     p_mcp.add_argument("--mode", default="code", choices=["code", "full"])
     p_mcp.add_argument("--http", default=None, metavar="HOST:PORT")
+    return parser
 
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.cmd in ("inspect-schematic", "inspect"):
@@ -896,8 +947,14 @@ def main(argv: list[str] | None = None) -> None:
         if tp_sta.exists() and tp_sta.is_file():
             c_sta = load_any_schematic(tp_sta)
             rep_sta = analyze_timing_paths(c_sta, target_gt=args.target_gt)
+            if args.out_html:
+                out_hp = Path(args.out_html)
+                out_hp.parent.mkdir(parents=True, exist_ok=True)
+                out_hp.write_text(render_html_report(c_sta), encoding="utf-8")
             if args.as_json:
                 print(json.dumps(rep_sta, indent=2))
+            elif args.sta_md:
+                print(sta_markdown(rep_sta))
             else:
                 print(rep_sta["summary"])
                 for oname_s, max_gt_s in sorted((rep_sta.get("max_arrival_gt") or {}).items()):
@@ -1093,7 +1150,14 @@ def main(argv: list[str] | None = None) -> None:
                     )
         elif args.cmd == "cross-verify":
             c = load_target(args.target)
-            cv = eng.verify_cross_version(c, spec=args.spec)
+            vers_cv = [v.strip() for v in args.versions.split(",") if v.strip()] if args.versions else None
+            cv = eng.verify_cross_version(
+                c,
+                spec=args.spec,
+                versions=vers_cv,
+                settle_ticks=args.settle,
+                require_drc=not bool(args.no_drc),
+            )
             if args.as_json:
                 print(json.dumps(cv, indent=2))
             else:
@@ -1101,15 +1165,66 @@ def main(argv: list[str] | None = None) -> None:
                     print(f"{e['version']:<16} [{'PASS' if e['verified'] else 'FAIL'}] {e['reason']}")
         elif args.cmd == "cannon":
             c = load_target(args.target)
-            res = eng.optimize_tnt_cannon(c, target=tuple(args.aim), steps=args.steps)
+            res = eng.optimize_tnt_cannon(
+                c,
+                target=tuple(args.aim),
+                fire_port=args.fire_port,
+                total_ticks=args.total_ticks,
+                steps=args.steps,
+                seed=args.seed,
+                max_charge_tnt=args.max_charge_tnt,
+                min_charge_tnt=args.min_charge_tnt,
+                restarts=args.restarts,
+                exhaustive=bool(args.exhaustive),
+                max_shots_logged=args.max_shots_logged,
+                reach_tolerance=args.reach_tolerance,
+            )
+            best_c = res.get("best_circuit") or c
+            if args.out_json:
+                p_j = Path(args.out_json)
+                p_j.parent.mkdir(parents=True, exist_ok=True)
+                p_j.write_text(json.dumps(best_c, indent=2), encoding="utf-8")
+            if args.out_litematic:
+                export_litematic(best_c, args.out_litematic)
+            if args.out_mcfunction:
+                p_m = Path(args.out_mcfunction)
+                p_m.parent.mkdir(parents=True, exist_ok=True)
+                p_m.write_text(export_mcfunction(best_c, include_nbt=True), encoding="utf-8")
+            if args.out_html:
+                p_h = Path(args.out_html)
+                p_h.parent.mkdir(parents=True, exist_ok=True)
+                p_h.write_text(render_html_report(best_c, cannon_result=res), encoding="utf-8")
             if args.as_json:
                 print(json.dumps({k: v for k, v in res.items() if k != "best_circuit"}, indent=2))
             else:
-                ip = res["best_impact_pos"]
-                print(
-                    f"Target={tuple(args.aim)} | Impact=({ip[0]:.2f}, {ip[1]:.2f}, {ip[2]:.2f}) | "
-                    f"Dist: {res['initial_dist']:.2f} -> {res['best_dist']:.2f} | Self-damage={res['self_damage']}"
+                print(format_cannon_report(res))
+        elif args.cmd == "mace":
+            res = eng.optimize_mace_loadout(
+                target_health=args.health,
+                armor=args.armor,
+                toughness=args.toughness,
+                protection=args.protection,
+                max_height=args.max_height,
+                critical=not bool(args.no_crit),
+            )
+            if args.out_html:
+                p_h = Path(args.out_html)
+                p_h.parent.mkdir(parents=True, exist_ok=True)
+                p_h.write_text(
+                    render_html_report(
+                        {"name": "mace_loadout", "blocks": []},
+                        title="Mace Enchantment Loadout Analysis",
+                        include_footprint=False,
+                        mace_result=res,
+                    ),
+                    encoding="utf-8",
                 )
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            elif args.markdown:
+                print(format_mace_report(res))
+            else:
+                print(format_mace_report(res))
         elif args.cmd == "mujoco-export":
             from .mujoco_bridge import export_mujoco_mjcf, render_mjcf_png
             c = load_target(args.target)
@@ -1292,6 +1407,10 @@ def main(argv: list[str] | None = None) -> None:
                     args.minecart_max_speed,
                     args.world_seed,
                     args.player_pos,
+                    args.biome,
+                    args.moon_phase,
+                    args.witch_hut,
+                    args.pillager_outpost,
                 )
             ):
                 env = dict(c.get("environment") or {})
@@ -1307,6 +1426,14 @@ def main(argv: list[str] | None = None) -> None:
                     env["nether_fortress"] = True
                 if args.ocean_monument:
                     env["ocean_monument"] = True
+                if args.biome is not None:
+                    env["biome"] = str(args.biome).strip().lower()
+                if args.moon_phase is not None:
+                    env["moon_phase"] = int(args.moon_phase) % 8
+                if args.witch_hut:
+                    env["witch_hut"] = True
+                if args.pillager_outpost:
+                    env["pillager_outpost"] = True
                 if args.light_floor_y is not None:
                     env["light_floor_y"] = int(args.light_floor_y)
                 if args.random_tick_speed is not None:
@@ -1346,10 +1473,22 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 for w in rep.get("warnings", []):
                     print(f"  WARN: {w}")
-        elif args.cmd == "spawn-proof":
+        elif args.cmd in ("spawn-proof", "world-optimize"):
             c = load_target(args.target)
             env = None
-            if any(x is not None and x is not False for x in (args.time_of_day, args.weather, args.dimension, args.ocean_monument)):
+            if any(
+                x is not None and x is not False
+                for x in (
+                    args.time_of_day,
+                    args.weather,
+                    args.dimension,
+                    args.ocean_monument,
+                    args.biome,
+                    args.moon_phase,
+                    args.witch_hut,
+                    args.pillager_outpost,
+                )
+            ):
                 env = dict(c.get("environment") or {})
                 if args.time_of_day is not None:
                     env["time_of_day"] = int(args.time_of_day) % 24000
@@ -1359,6 +1498,14 @@ def main(argv: list[str] | None = None) -> None:
                     env["dimension"] = args.dimension
                 if args.ocean_monument:
                     env["ocean_monument"] = True
+                if args.biome is not None:
+                    env["biome"] = str(args.biome).strip().lower()
+                if args.moon_phase is not None:
+                    env["moon_phase"] = int(args.moon_phase) % 8
+                if args.witch_hut:
+                    env["witch_hut"] = True
+                if args.pillager_outpost:
+                    env["pillager_outpost"] = True
             res = eng.optimize_world_logic(
                 c,
                 version=args.version,
@@ -1366,6 +1513,7 @@ def main(argv: list[str] | None = None) -> None:
                 objective=args.objective,
                 steps=args.steps,
                 seed=args.seed,
+                allow_replace_blocks=bool(args.allow_replace_blocks),
             )
             best = res["best_circuit"]
             if args.as_json:
@@ -1387,6 +1535,21 @@ def main(argv: list[str] | None = None) -> None:
                     f"leaks={imf['exterior_leak_cells']}->{bmf['exterior_leak_cells']} | "
                     f"spawns/hr={imf['estimated_spawns_per_hour']:.1f}->{bmf['estimated_spawns_per_hour']:.1f}"
                 )
+                if isinstance(res.get("initial_crop_layout"), dict) and isinstance(res.get("best_crop_layout"), dict):
+                    icl, bcl = res["initial_crop_layout"], res["best_crop_layout"]
+                    print(
+                        f"  Crop Layout: ripe/hr={icl['ripe_crops_per_hour']:.1f}->{bcl['ripe_crops_per_hour']:.1f} | "
+                        f"planted={icl['planted_crops']}->{bcl['planted_crops']} "
+                        f"(wheat={bcl['wheat_count']}, carrot={bcl['carrot_count']}, water={bcl['water_count']}) | "
+                        f"hydrated={bcl['hydrated_crops']} penalized={bcl['penalized_crops']}"
+                    )
+                if isinstance(res.get("initial_min_lights"), dict) and isinstance(res.get("best_min_lights"), dict):
+                    iml, bml = res["initial_min_lights"], res["best_min_lights"]
+                    print(
+                        f"  Min Lights: dark_cells={iml['spawnable_dark_cells']}->{bml['spawnable_dark_cells']} | "
+                        f"lanterns_placed={bml['lanterns_placed']} | total_lights={bml['total_light_sources']} | "
+                        f"is_spawn_proof={bml['is_spawn_proof']}"
+                    )
             if args.out_json:
                 Path(args.out_json).write_text(json.dumps(best, indent=2), encoding="utf-8")
             if args.out_litematic:
@@ -1399,6 +1562,10 @@ def main(argv: list[str] | None = None) -> None:
                 Path(args.out_mcfunction).write_text(export_mcfunction(best, include_nbt=True), encoding="utf-8")
             if args.out_svg:
                 Path(args.out_svg).write_text(render_isometric_svg(best), encoding="utf-8")
+            if args.out_html:
+                p_wh = Path(args.out_html)
+                p_wh.parent.mkdir(parents=True, exist_ok=True)
+                p_wh.write_text(render_html_report(best, world_opt_result=res), encoding="utf-8")
         elif args.cmd == "simulate":
             c = load_target(args.target)
             in_map = _parse_kv_inputs(args.input_kv, args.inputs)
@@ -2509,8 +2676,14 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "timing":
             c_sta = load_target(args.target)
             rep_sta = analyze_timing_paths(c_sta, target_gt=args.target_gt)
+            if args.out_html:
+                out_hp = Path(args.out_html)
+                out_hp.parent.mkdir(parents=True, exist_ok=True)
+                out_hp.write_text(render_html_report(c_sta), encoding="utf-8")
             if args.as_json:
                 print(json.dumps(rep_sta, indent=2))
+            elif args.sta_md:
+                print(sta_markdown(rep_sta))
             else:
                 print(rep_sta["summary"])
                 for oname_s, max_gt_s in sorted((rep_sta.get("max_arrival_gt") or {}).items()):

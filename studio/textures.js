@@ -456,6 +456,25 @@ const AXOLOTL_COAT_STYLES = {
   blue: { body: [96, 108, 206],  belly: '#c7d2fe', stripe: '#ea580c', mouth: '#4338ca' },
 };
 
+// W20: Parrot 5 official 1.21.4 variants + Rabbit 6 coats & Killer Bunny (99 -> 'evil')
+const PARROT_COAT_STYLES = {
+  red_blue:    { body: [204, 34, 34],   head: [218, 42, 38],   wing: [38, 78, 198],   accent: '#facc15', cheek: '#f1f5f9' },
+  blue:        { body: [34, 84, 208],   head: [42, 98, 224],   wing: [242, 200, 44],  accent: '#38bdf8', cheek: '#e2e8f0' },
+  green:       { body: [96, 176, 38],   head: [112, 194, 48],  wing: [58, 134, 28],   accent: '#facc15', cheek: '#f8fafc' },
+  yellow_blue: { body: [38, 166, 198],  head: [236, 198, 48],  wing: [34, 114, 196],  accent: '#fde047', cheek: '#f8fafc' },
+  grey:        { body: [164, 168, 174], head: [186, 190, 196], wing: [118, 122, 128], accent: '#facc15', cheek: '#f97316' },
+};
+
+const RABBIT_COAT_STYLES = {
+  brown:           { fur: [142, 108, 74],  belly: '#cbb194', patch: '#6b4d32', eye: '#3b2416', nose: '#e8a4a4' },
+  white:           { fur: [236, 236, 238], belly: '#ffffff', patch: '#d4d4d8', eye: '#b91c1c', nose: '#f4a8b8' },
+  black:           { fur: [34, 34, 38],    belly: '#4b4b52', patch: '#1c1c20', eye: '#18181b', nose: '#6b5558' },
+  white_splotched: { fur: [232, 232, 234], belly: '#ffffff', patch: '#2b2b30', eye: '#1e1b24', nose: '#f4a8b8' },
+  gold:            { fur: [224, 188, 118], belly: '#f6e3b8', patch: '#b88b42', eye: '#4a3216', nose: '#e8a4a4' },
+  salt:            { fur: [138, 124, 108], belly: '#c6bab0', patch: '#5c5248', eye: '#27272a', nose: '#d89b9b' },
+  evil:            { fur: [244, 244, 248], belly: '#ffffff', patch: '#e2e8f0', eye: '#dc2626', nose: '#b91c1c', killer: true },
+};
+
 function drawEndPortalVoidFrame(ctx, frameIdx = 0, dw = 16, dh = 16) {
   ctx.clearRect(0, 0, dw, dh);
   ctx.fillStyle = '#040d12';
@@ -744,6 +763,72 @@ function drawTextureToCanvas(kind, ctx) {
       px(ctx, 3, 6, '#1e1b2e', 2, 2); px(ctx, 11, 6, '#1e1b2e', 2, 2);
       px(ctx, 5, 10, st.mouth, 6, 1);
     }
+    return false;
+  }
+  const parrotDynM = /^mob_parrot_(red_blue|blue|green|yellow_blue|grey)_(face|head|body|wing)$/.exec(kind);
+  if (parrotDynM) {
+    const [, vName, part] = parrotDynM;
+    const st = PARROT_COAT_STYLES[vName] || PARROT_COAT_STYLES.red_blue;
+    if (part === 'wing') {
+      fillGrain(ctx, st.wing, 9, hashStr(kind));
+      px(ctx, 0, 0, st.accent, 16, 3);
+      return false;
+    }
+    if (part === 'body') {
+      fillGrain(ctx, st.body, 9, hashStr(kind));
+      px(ctx, 3, 10, st.accent, 10, 4);
+      return false;
+    }
+    fillGrain(ctx, st.head, 8, hashStr(kind));
+    if (part === 'face') {
+      px(ctx, 1, 5, st.cheek, 5, 5); px(ctx, 10, 5, st.cheek, 5, 5);
+      px(ctx, 2, 6, '#18181b', 3, 3); px(ctx, 11, 6, '#18181b', 3, 3);
+      px(ctx, 2, 6, '#f8fafc', 1, 1); px(ctx, 11, 6, '#f8fafc', 1, 1);
+      px(ctx, 6, 7, '#3f3f46', 4, 6);
+    }
+    return false;
+  }
+  const rabbitDynM = /^mob_rabbit_(brown|white|black|white_splotched|gold|salt|evil)_(face|fur)$/.exec(kind);
+  if (rabbitDynM) {
+    const [, vName, part] = rabbitDynM;
+    const st = RABBIT_COAT_STYLES[vName] || RABBIT_COAT_STYLES.brown;
+    fillGrain(ctx, st.fur, 8, hashStr(kind));
+    if (vName === 'white_splotched' || vName === 'salt') {
+      px(ctx, 2, 2, st.patch, 4, 4); px(ctx, 10, 8, st.patch, 5, 5); px(ctx, 4, 11, st.patch, 4, 3);
+    }
+    if (part === 'fur') {
+      px(ctx, 0, 12, st.belly, 16, 4);
+    } else {
+      px(ctx, 2, 5, st.eye, 3, 3); px(ctx, 11, 5, st.eye, 3, 3);
+      if (st.killer) {
+        px(ctx, 1, 4, '#ef4444', 5, 1); px(ctx, 10, 4, '#ef4444', 5, 1);
+        px(ctx, 3, 6, '#fca5a5', 1, 1); px(ctx, 12, 6, '#fca5a5', 1, 1);
+        px(ctx, 5, 11, '#b91c1c', 6, 3);
+      } else {
+        px(ctx, 6, 9, st.nose, 4, 2);
+        px(ctx, 5, 12, st.belly, 6, 2);
+      }
+    }
+    return false;
+  }
+  if (kind === 'mob_creeper_armor') {
+    ctx.clearRect(0, 0, 16, 16);
+    // Electric cyan crackling arcs for charged creeper scrolling lightning shell
+    px(ctx, 1, 2, 'rgba(56,189,248,0.55)', 3, 2); px(ctx, 3, 4, 'rgba(186,230,253,0.92)', 2, 3);
+    px(ctx, 5, 6, 'rgba(56,189,248,0.75)', 4, 2); px(ctx, 8, 8, 'rgba(224,242,254,0.95)', 2, 3);
+    px(ctx, 10, 10, 'rgba(56,189,248,0.65)', 4, 2); px(ctx, 12, 12, 'rgba(186,230,253,0.88)', 3, 2);
+    px(ctx, 11, 1, 'rgba(56,189,248,0.58)', 2, 4); px(ctx, 9, 4, 'rgba(186,230,253,0.82)', 3, 2);
+    px(ctx, 2, 11, 'rgba(56,189,248,0.55)', 4, 2); px(ctx, 5, 13, 'rgba(224,242,254,0.85)', 2, 2);
+    return true;
+  }
+  if (kind === 'mob_shield_face') {
+    // Classic oak plank shield with riveted iron rim
+    fillGrain(ctx, [164, 126, 76], 8, 521);
+    for (const x of [4, 8, 12]) px(ctx, x, 2, '#6b4d28', 1, 12);
+    px(ctx, 0, 0, '#9ca3af', 16, 2); px(ctx, 0, 14, '#9ca3af', 16, 2);
+    px(ctx, 0, 0, '#9ca3af', 2, 16); px(ctx, 14, 0, '#9ca3af', 2, 16);
+    px(ctx, 1, 1, '#e2e8f0', 14, 1); px(ctx, 1, 1, '#e2e8f0', 1, 14);
+    px(ctx, 6, 6, '#94a3b8', 4, 4); px(ctx, 7, 7, '#cbd5e1', 2, 2);
     return false;
   }
   if (kind.startsWith('mob_copper_golem_') && (kind.endsWith('_body') || kind.endsWith('_face'))) {
@@ -2785,10 +2870,108 @@ function drawTextureToCanvas(kind, ctx) {
       return true;
     }
     case 'ladder': {
-      px(ctx, 2, 0, '#7d5a32', 2, 16);
-      px(ctx, 12, 0, '#7d5a32', 2, 16);
-      for (const y of [2, 6, 10, 14]) px(ctx, 2, y, '#9c7344', 12, 2);
+      // W20-V2: Official 1.21.4 style oak ladder (2px vertical stiles x=2..4, 12..14 + 4 beveled rungs y=1..3, 5..7, 9..11, 13..15)
+      ctx.clearRect(0, 0, 16, 16);
+      for (const sx of [2, 12]) {
+        px(ctx, sx, 0, '#6b4a26', 2, 16);
+        px(ctx, sx, 0, '#8d6639', 1, 16);
+        for (let y = 0; y < 16; y += 4) px(ctx, sx + 1, y, '#54381b', 1, 2);
+      }
+      for (const ry of [1, 5, 9, 13]) {
+        px(ctx, 1, ry, '#b0844f', 14, 1);
+        px(ctx, 1, ry + 1, '#7c572f', 14, 1);
+        px(ctx, 2, ry + 2, '#4a3117', 2, 1);
+        px(ctx, 12, ry + 2, '#4a3117', 2, 1);
+        px(ctx, 4, ry, '#c49860', 3, 1);
+        px(ctx, 9, ry, '#c49860', 3, 1);
+      }
       return true;
+    }
+    case 'smooth_stone_slab_side': {
+      // W20-V3: Official smooth_stone_slab_side with horizontal midpoint double-slab seam & crisp bevels
+      fillGrain(ctx, [160, 160, 160], 5, 108);
+      px(ctx, 0, 0, '#727272', 16, 1);
+      px(ctx, 0, 1, '#bdbdbd', 16, 1);
+      px(ctx, 0, 6, '#878787', 16, 1);
+      px(ctx, 0, 7, '#646464', 16, 2);
+      px(ctx, 0, 9, '#bdbdbd', 16, 1);
+      px(ctx, 0, 14, '#878787', 16, 1);
+      px(ctx, 0, 15, '#646464', 16, 1);
+      return false;
+    }
+    case 'cocoa_stage0':
+    case 'cocoa_stage1':
+    case 'cocoa_stage2': {
+      // W20-V5: Mojang UV-aligned cocoa pod pixel art (stem [12..16, 0..4], top/bottom [0..w, 0..w], sides [15-w..15, 4..4+h])
+      ctx.clearRect(0, 0, 16, 16);
+      const stg = kind === 'cocoa_stage2' ? 2 : (kind === 'cocoa_stage1' ? 1 : 0);
+      const w = 4 + stg * 2;
+      const h = 5 + stg * 2;
+      const baseC = stg === 2 ? '#b4531a' : (stg === 1 ? '#b88628' : '#658c32');
+      const ribC  = stg === 2 ? '#7c2d12' : (stg === 1 ? '#855814' : '#42601e');
+      const hiC   = stg === 2 ? '#d97736' : (stg === 1 ? '#d9ad42' : '#84ad44');
+      // Top/bottom square [0..w, 0..w]
+      px(ctx, 0, 0, baseC, w, w);
+      px(ctx, 1, 1, hiC, Math.max(1, w - 2), Math.max(1, w - 2));
+      px(ctx, Math.floor(w / 2), 0, ribC, 1, w);
+      // Side face [15-w..15, 4..4+h]
+      const sx = 15 - w;
+      px(ctx, sx, 4, baseC, w, h);
+      for (let rx = sx + 1; rx < 15; rx += 2) px(ctx, rx, 5, ribC, 1, h - 2);
+      px(ctx, sx + 1, 4, hiC, Math.max(1, w - 2), 1);
+      px(ctx, sx + 1, 4 + h - 1, ribC, Math.max(1, w - 2), 1);
+      // Hanging stem [12..16, 0..4]
+      px(ctx, 13, 0, '#4f6b24', 2, 4);
+      px(ctx, 12, 0, '#6a8a32', 2, 2);
+      return true;
+    }
+    case 'command_block_front':
+    case 'command_block_back':
+    case 'command_block_side':
+    case 'command_block_conditional':
+    case 'repeating_command_block_front':
+    case 'repeating_command_block_back':
+    case 'repeating_command_block_side':
+    case 'repeating_command_block_conditional':
+    case 'chain_command_block_front':
+    case 'chain_command_block_back':
+    case 'chain_command_block_side':
+    case 'chain_command_block_conditional': {
+      // W20-V5: Impulse (amber), Repeating (violet), Chain (teal) Command Blocks with distinct conditional side chevron!
+      const isRep = kind.startsWith('repeating_');
+      const isChn = kind.startsWith('chain_');
+      const baseRgb = isRep ? [126, 98, 178] : (isChn ? [116, 176, 152] : [196, 132, 92]);
+      const rim = isRep ? '#4b3670' : (isChn ? '#3e6e5c' : '#7a4b30');
+      const inner = isRep ? '#2d2045' : (isChn ? '#26453a' : '#4a2c1c');
+      fillGrain(ctx, baseRgb, 8, hashStr(kind));
+      px(ctx, 0, 0, rim, 16, 2); px(ctx, 0, 14, rim, 16, 2);
+      px(ctx, 0, 0, rim, 2, 16); px(ctx, 14, 0, rim, 2, 16);
+      px(ctx, 2, 2, inner, 12, 12);
+      if (kind.endsWith('_front')) {
+        // Octagonal dark console with colorful command status lights
+        px(ctx, 4, 4, '#24292e', 8, 8);
+        px(ctx, 5, 5, '#4ade80', 2, 2); px(ctx, 9, 5, '#f59e0b', 2, 2);
+        px(ctx, 5, 9, '#38bdf8', 2, 2); px(ctx, 9, 9, '#f43f5e', 2, 2);
+      } else if (kind.endsWith('_back')) {
+        px(ctx, 4, 4, '#24292e', 8, 8);
+        px(ctx, 6, 6, '#94a3b8', 4, 4);
+        px(ctx, 7, 7, '#e2e8f0', 2, 2);
+      } else if (kind.endsWith('_conditional')) {
+        // Conditional notched-tail chevron pointing UP toward facing direction!
+        px(ctx, 7, 3, '#e2e8f0', 2, 2);
+        px(ctx, 5, 5, '#cbd5e1', 6, 2);
+        px(ctx, 4, 7, '#94a3b8', 8, 2);
+        px(ctx, 5, 9, '#e2e8f0', 2, 3);
+        px(ctx, 9, 9, '#e2e8f0', 2, 3);
+        px(ctx, 7, 8, '#38bdf8', 2, 2);
+      } else {
+        // Unconditional flat-tail arrow pointing UP toward facing direction
+        px(ctx, 7, 3, '#e2e8f0', 2, 2);
+        px(ctx, 5, 5, '#cbd5e1', 6, 2);
+        px(ctx, 4, 7, '#94a3b8', 8, 2);
+        px(ctx, 6, 9, '#cbd5e1', 4, 4);
+      }
+      return false;
     }
     // --- Multi-face Natural & Functional Minecraft Block Pixel Art ---
     case 'grass_block_top': {
@@ -4649,7 +4832,7 @@ function drawTextureToCanvas(kind, ctx) {
         }
         return false;
       }
-      // Alpha-cutout coral fan & wall coral fan pixel art (dead grey-tan vs vibrant live coral)
+      // Alpha-cutout coral fan, wall coral fan, coral sprig & coral block pixel art (W20-V5: dead desaturated vs vibrant live!)
       if (kind.endsWith('_coral_wall_fan') || kind.endsWith('_coral_fan')) {
         ctx.clearRect(0, 0, 16, 16);
         const isDead = kind.startsWith('dead_');
@@ -4678,6 +4861,47 @@ function drawTextureToCanvas(kind, ctx) {
         px(ctx, 12, 7, mid, 3, 4); px(ctx, 12, 6, hi, 2, 2);
         // Fine surface speckles
         px(ctx, 5, 11, hi, 1, 1); px(ctx, 10, 10, dark, 1, 1); px(ctx, 8, 6, hi, 1, 2);
+        return true;
+      }
+      if (kind.endsWith('_coral_block')) {
+        const isDead = kind.startsWith('dead_');
+        let cRgb = isDead ? [130, 124, 119] : getCatalogFallbackRgb(kind);
+        if (!isDead) {
+          if (kind.includes('tube')) cRgb = [50, 91, 212];
+          else if (kind.includes('brain')) cRgb = [210, 92, 160];
+          else if (kind.includes('bubble')) cRgb = [166, 36, 166];
+          else if (kind.includes('fire')) cRgb = [180, 38, 52];
+          else if (kind.includes('horn')) cRgb = [216, 190, 56];
+        }
+        fillGrain(ctx, cRgb, isDead ? 11 : 14, hashStr(kind));
+        const pore = `rgb(${clampByte(cRgb[0] * 0.56)},${clampByte(cRgb[1] * 0.56)},${clampByte(cRgb[2] * 0.56)})`;
+        const hi = `rgb(${clampByte(cRgb[0] * 1.18)},${clampByte(cRgb[1] * 1.18)},${clampByte(cRgb[2] * 1.18)})`;
+        for (const [px0, py0] of [[2, 2], [9, 3], [5, 8], [12, 10], [2, 12], [10, 13]]) {
+          px(ctx, px0, py0, pore, 2, 2);
+          px(ctx, px0 + 1, py0 - 1, hi, 1, 1);
+        }
+        return false;
+      }
+      if (kind.endsWith('_coral')) {
+        ctx.clearRect(0, 0, 16, 16);
+        const isDead = kind.startsWith('dead_');
+        let cRgb = isDead ? [132, 126, 120] : getCatalogFallbackRgb(kind);
+        if (!isDead) {
+          if (kind.includes('tube')) cRgb = [50, 91, 212];
+          else if (kind.includes('brain')) cRgb = [212, 92, 162];
+          else if (kind.includes('bubble')) cRgb = [168, 36, 168];
+          else if (kind.includes('fire')) cRgb = [184, 38, 52];
+          else if (kind.includes('horn')) cRgb = [218, 192, 58];
+        }
+        const dark = `rgb(${clampByte(cRgb[0] * 0.64)},${clampByte(cRgb[1] * 0.64)},${clampByte(cRgb[2] * 0.64)})`;
+        const mid = `rgb(${clampByte(cRgb[0])},${clampByte(cRgb[1])},${clampByte(cRgb[2])})`;
+        const hi = `rgb(${clampByte(cRgb[0] * 1.24)},${clampByte(cRgb[1] * 1.24)},${clampByte(cRgb[2] * 1.24)})`;
+        // Upright branching coral sprig silhouette
+        px(ctx, 6, 12, dark, 4, 4);
+        px(ctx, 3, 7, mid, 3, 6); px(ctx, 2, 5, hi, 2, 3);
+        px(ctx, 7, 3, mid, 2, 10); px(ctx, 7, 2, hi, 2, 2);
+        px(ctx, 10, 6, mid, 3, 7); px(ctx, 11, 4, hi, 2, 3);
+        px(ctx, 5, 9, dark, 6, 3);
         return true;
       }
       // Geometric mosaic/arrow pattern for all 16 dyed glazed terracotta blocks
@@ -5454,6 +5678,22 @@ const OFFICIAL_TEX_SPEC = {
   soul_campfire_log_lit: { path: 'block/soul_campfire_log_lit' },
   beehive_front_honey: { path: 'block/beehive_front_honey' },
   bee_nest_front_honey: { path: 'block/bee_nest_front_honey' },
+  smooth_stone_slab_side: { path: 'block/smooth_stone_slab_side' },
+  cocoa_stage0: { path: 'block/cocoa_stage0', transparent: true },
+  cocoa_stage1: { path: 'block/cocoa_stage1', transparent: true },
+  cocoa_stage2: { path: 'block/cocoa_stage2', transparent: true },
+  command_block_front: { path: 'block/command_block_front' },
+  command_block_back: { path: 'block/command_block_back' },
+  command_block_side: { path: 'block/command_block_side' },
+  command_block_conditional: { path: 'block/command_block_conditional' },
+  repeating_command_block_front: { path: 'block/repeating_command_block_front' },
+  repeating_command_block_back: { path: 'block/repeating_command_block_back' },
+  repeating_command_block_side: { path: 'block/repeating_command_block_side' },
+  repeating_command_block_conditional: { path: 'block/repeating_command_block_conditional' },
+  chain_command_block_front: { path: 'block/chain_command_block_front' },
+  chain_command_block_back: { path: 'block/chain_command_block_back' },
+  chain_command_block_side: { path: 'block/chain_command_block_side' },
+  chain_command_block_conditional: { path: 'block/chain_command_block_conditional' },
   armor_stand_wood: { path: 'entity/armorstand/wood', crop: [0, 26, 12, 6], sheet: [64, 64] },
   decorated_pot: { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] },
   decorated_pot_side: { path: 'entity/decorated_pot/decorated_pot_side', crop: [1, 0, 14, 16], sheet: [16, 16] },
@@ -5470,6 +5710,8 @@ const OFFICIAL_TEX_SPEC = {
   heavy_core_side: { path: 'block/heavy_core', crop: [0, 8, 8, 8], sheet: [32, 32] },
   item_heavy_core: { path: 'block/heavy_core', crop: [0, 0, 8, 8], sheet: [32, 32] },
   item_shield: { path: 'entity/shield_base_nopattern', crop: [2, 2, 12, 20], sheet: [64, 64] },
+  mob_shield_face: { path: 'entity/shield_base_nopattern', crop: [2, 2, 12, 20], sheet: [64, 64] },
+  mob_creeper_armor: { path: 'entity/creeper/creeper_armor', transparent: true },
   snow_block: { path: 'block/snow' },
   creaking_heart: { path: 'block/creaking_heart' },
   creaking_heart_top: { path: 'block/creaking_heart_top' },
@@ -5914,6 +6156,24 @@ function resolveOfficialSpec(kind) {
       path: `entity/axolotl/axolotl_${vName}`,
       crop: part === 'face' ? [5, 6, 8, 5] : [10, 11, 8, 10],
       sheet: [64, 64],
+    };
+  }
+  const parrotSpecM = /^mob_parrot_(red_blue|blue|green|yellow_blue|grey)_(face|head|body|wing)$/.exec(kind);
+  if (parrotSpecM) {
+    const [, vName, part] = parrotSpecM;
+    const crop = part === 'face' ? [4, 4, 2, 3]
+      : (part === 'head' ? [4, 2, 2, 2]
+      : (part === 'wing' ? [20, 8, 1, 5] : [6, 11, 3, 6]));
+    return { path: `entity/parrot/parrot_${vName}`, crop, sheet: [32, 32] };
+  }
+  const rabbitSpecM = /^mob_rabbit_(brown|white|black|white_splotched|gold|salt|evil)_(face|fur)$/.exec(kind);
+  if (rabbitSpecM) {
+    const [, vName, part] = rabbitSpecM;
+    const file = vName === 'evil' ? 'caerbannog' : vName;
+    return {
+      path: `entity/rabbit/${file}`,
+      crop: part === 'face' ? [37, 5, 5, 4] : [17, 15, 6, 9],
+      sheet: [64, 32],
     };
   }
   const catSpecM = /^mob_cat_(tabby|black|red|siamese|british_shorthair|calico|persian|ragdoll|white|jellie|all_black)_(face|fur)$/.exec(kind);
@@ -6736,7 +6996,15 @@ export function createBlockTextures(THREE, onTextureUpdated = null) {
     return true;
   }
 
-  return { getTexture, refreshAll, animateStripTile };
+  function dispose() {
+    mcAssetState.sourceListeners.delete(refreshAll);
+    for (const entry of cache.values()) {
+      try { entry.tex?.dispose?.(); } catch {}
+    }
+    cache.clear();
+  }
+
+  return { getTexture, refreshAll, animateStripTile, dispose };
 }
 
 /**
@@ -7100,6 +7368,248 @@ function drawIsoSlab(ctx, topTex, sideTex) {
   drawFace(sideTex, s, -0.52 * s, 0, 0.58 * s, 24, 15.5 + 16.64 * s, 0.34);
 }
 
+/**
+ * W20-V1: Painter's-order isometric multi-box renderer in 16px Minecraft coordinates -> 48x48 crisp icon!
+ * Each box: { from: [x1,y1,z1], to: [x2,y2,z2], top, left, right, uvTop?, uvLeft?, uvRight? }
+ */
+function drawIsoBoxes(ctx, boxes) {
+  const s = 1.08;
+  const isoX = (x, z) => 24 + (x - z) * s;
+  const isoY = (x, y, z) => 6.5 + (x + z) * 0.52 * s + (16 - y) * 1.18 * s;
+
+  const drawQuad = (texKey, sx0, sy0, ax, ay, bx, by, uv, shade) => {
+    if (!texKey) return;
+    const src = typeof texKey === 'string' ? makeMiniTex(texKey) : texKey;
+    const [u0, v0, u1, v1] = uv || [0, 0, 16, 16];
+    const sw = Math.max(0.1, u1 - u0);
+    const sh = Math.max(0.1, v1 - v0);
+    ctx.save();
+    ctx.transform(ax / sw, ay / sw, bx / sh, by / sh, sx0, sy0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(src, u0, v0, sw, sh, 0, 0, sw, sh);
+    if (shade > 0) {
+      ctx.fillStyle = `rgba(0,0,0,${shade})`;
+      ctx.fillRect(0, 0, sw, sh);
+    }
+    ctx.restore();
+  };
+
+  const sorted = boxes.slice().sort((a, b) => {
+    const ka = (a.from[0] + a.to[0]) + (a.from[2] + a.to[2]) + (a.from[1] + a.to[1]) * 0.85;
+    const kb = (b.from[0] + b.to[0]) + (b.from[2] + b.to[2]) + (b.from[1] + b.to[1]) * 0.85;
+    return ka - kb;
+  });
+
+  for (let i = 0; i < sorted.length; i++) {
+    const b = sorted[i];
+    const [x1, y1, z1] = b.from;
+    const [x2, y2, z2] = b.to;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dz = z2 - z1;
+    if (dx <= 0 || dy <= 0 || dz <= 0) continue;
+    const topTex = b.top || b.tex;
+    const leftTex = b.left || b.side || b.tex;
+    const rightTex = b.right || b.side || b.tex;
+    // Left face (+Z at z=z2): x goes x1->x2, y goes y2->y1
+    drawQuad(
+      leftTex,
+      isoX(x1, z2), isoY(x1, y2, z2),
+      dx * s, dx * 0.52 * s,
+      0, dy * 1.18 * s,
+      b.uvLeft || [x1, 16 - y2, x2, 16 - y1],
+      0.20,
+    );
+    // Right face (+X at x=x2): z goes z2->z1, y goes y2->y1
+    drawQuad(
+      rightTex,
+      isoX(x2, z2), isoY(x2, y2, z2),
+      dz * s, -dz * 0.52 * s,
+      0, dy * 1.18 * s,
+      b.uvRight || [16 - z2, 16 - y2, 16 - z1, 16 - y1],
+      0.34,
+    );
+    // Top face (+Y at y=y2): x goes x1->x2, z goes z1->z2
+    drawQuad(
+      topTex,
+      isoX(x1, z1), isoY(x1, y2, z1),
+      dx * s, dx * 0.52 * s,
+      -dz * s, dz * 0.52 * s,
+      b.uvTop || [x1, z1, x2, z2],
+      0.0,
+    );
+  }
+}
+
+const HEAD_TEX = {
+  skeleton_skull: { face: 'mob_skeleton_face', head: 'mob_skeleton_head' },
+  skeleton_wall_skull: { face: 'mob_skeleton_face', head: 'mob_skeleton_head' },
+  wither_skeleton_skull: { face: 'mob_wither_skeleton_face', head: 'mob_wither_skeleton_head' },
+  wither_skeleton_wall_skull: { face: 'mob_wither_skeleton_face', head: 'mob_wither_skeleton_head' },
+  zombie_head: { face: 'mob_zombie_face', head: 'mob_zombie_head' },
+  zombie_wall_head: { face: 'mob_zombie_face', head: 'mob_zombie_head' },
+  creeper_head: { face: 'mob_creeper_face', head: 'mob_creeper_head' },
+  creeper_wall_head: { face: 'mob_creeper_face', head: 'mob_creeper_head' },
+  player_head: { face: 'mob_player_face', head: 'mob_player_head' },
+  player_wall_head: { face: 'mob_player_face', head: 'mob_player_head' },
+  dragon_head: { face: 'mob_dragon_face', head: 'mob_dragon_head' },
+  dragon_wall_head: { face: 'mob_dragon_face', head: 'mob_dragon_head' },
+  piglin_head: { face: 'mob_piglin_face', head: 'mob_piglin_head' },
+  piglin_wall_head: { face: 'mob_piglin_face', head: 'mob_piglin_head' },
+};
+
+const ICON_SPRITES = new Set([
+  'ladder', 'chain', 'iron_bars', 'pointed_dripstone', 'cobweb', 'vine',
+  'torch', 'wall_torch', 'soul_torch', 'soul_wall_torch', 'redstone_torch', 'redstone_wall_torch',
+  'rail', 'powered_rail', 'detector_rail', 'activator_rail',
+  'lantern', 'soul_lantern', 'tripwire_hook', 'lever', 'bamboo', 'sugar_cane', 'kelp',
+  'lily_pad', 'glow_lichen', 'sculk_vein', 'seagrass', 'dead_bush', 'fern', 'short_grass', 'tall_grass',
+  'brown_mushroom', 'red_mushroom', 'crimson_fungus', 'warped_fungus', 'nether_wart', 'sweet_berry_bush',
+]);
+
+const ICON_BOXES = {
+  cauldron: (kind) => {
+    const boxes = [
+      { from: [0, 0, 0], to: [4, 3, 4], tex: 'cauldron_side' },
+      { from: [12, 0, 0], to: [16, 3, 4], tex: 'cauldron_side' },
+      { from: [0, 0, 12], to: [4, 3, 16], tex: 'cauldron_side' },
+      { from: [12, 0, 12], to: [16, 3, 16], tex: 'cauldron_side' },
+      { from: [2, 3, 2], to: [14, 4, 14], top: 'cauldron_inner', side: 'cauldron_side' },
+      { from: [0, 3, 0], to: [16, 16, 2], top: 'cauldron_top', side: 'cauldron_side' },
+      { from: [0, 3, 2], to: [2, 16, 14], top: 'cauldron_top', side: 'cauldron_side' },
+    ];
+    if (kind === 'water_cauldron' || kind === 'lava_cauldron' || kind === 'powder_snow_cauldron' || kind === 'potion_cauldron') {
+      const ftex = kind === 'lava_cauldron' ? 'lava' : (kind === 'powder_snow_cauldron' ? 'powder_snow' : 'water');
+      boxes.push({ from: [2, 4, 2], to: [14, 13, 14], top: ftex, side: ftex });
+    }
+    boxes.push(
+      { from: [14, 3, 2], to: [16, 16, 14], top: 'cauldron_top', side: 'cauldron_side' },
+      { from: [0, 3, 14], to: [16, 16, 16], top: 'cauldron_top', side: 'cauldron_side' },
+    );
+    return boxes;
+  },
+  composter: () => [
+    { from: [2, 0, 2], to: [14, 2, 14], top: 'composter_compost', side: 'composter_side' },
+    { from: [0, 0, 0], to: [16, 16, 2], top: 'composter_top', side: 'composter_side' },
+    { from: [0, 0, 2], to: [2, 16, 14], top: 'composter_top', side: 'composter_side' },
+    { from: [14, 0, 2], to: [16, 16, 14], top: 'composter_top', side: 'composter_side' },
+    { from: [0, 0, 14], to: [16, 16, 16], top: 'composter_top', side: 'composter_side' },
+  ],
+  anvil: (kind) => {
+    const topT = kind === 'chipped_anvil' ? 'chipped_anvil_top' : (kind === 'damaged_anvil' ? 'damaged_anvil_top' : 'anvil_top');
+    return [
+      { from: [2, 0, 2], to: [14, 4, 14], tex: 'anvil' },
+      { from: [3, 4, 4], to: [13, 5, 12], tex: 'anvil' },
+      { from: [4, 5, 6], to: [12, 10, 10], tex: 'anvil' },
+      { from: [0, 10, 3], to: [16, 16, 13], top: topT, side: 'anvil' },
+    ];
+  },
+  bell: () => [
+    { from: [0, 0, 6], to: [2, 16, 10], tex: 'stone' },
+    { from: [14, 0, 6], to: [16, 16, 10], tex: 'stone' },
+    { from: [2, 13, 7], to: [14, 15, 9], tex: 'dark_oak_planks' },
+    { from: [4, 3, 4], to: [12, 5, 12], tex: 'gold_block' },
+    { from: [5, 5, 5], to: [11, 12, 11], tex: 'gold_block' },
+  ],
+  grindstone: () => [
+    { from: [2, 0, 6], to: [4, 7, 10], tex: 'stone' },
+    { from: [12, 0, 6], to: [14, 7, 10], tex: 'stone' },
+    { from: [2, 7, 6], to: [4, 12, 10], tex: 'dark_oak_planks' },
+    { from: [12, 7, 6], to: [14, 12, 10], tex: 'dark_oak_planks' },
+    { from: [4, 4, 2], to: [12, 16, 14], top: 'grindstone_round', left: 'grindstone_round', right: 'grindstone_side' },
+  ],
+  campfire: (kind) => {
+    const isSoul = kind.includes('soul');
+    const log = isSoul ? 'soul_campfire_log_lit' : 'campfire_log_lit';
+    const fire = isSoul ? 'soul_campfire_fire' : 'campfire_fire';
+    return [
+      { from: [0, 0, 1], to: [16, 4, 5], tex: log },
+      { from: [0, 0, 11], to: [16, 4, 15], tex: log },
+      { from: [1, 3, 0], to: [5, 7, 16], tex: log },
+      { from: [11, 3, 0], to: [15, 7, 16], tex: log },
+      { from: [5, 5, 5], to: [11, 14, 11], tex: fire },
+    ];
+  },
+  brewing_stand: () => [
+    { from: [9, 0, 5], to: [15, 2, 11], tex: 'brewing_stand_base' },
+    { from: [1, 0, 1], to: [7, 2, 7], tex: 'brewing_stand_base' },
+    { from: [1, 0, 9], to: [7, 2, 15], tex: 'brewing_stand_base' },
+    { from: [7, 0, 7], to: [9, 14, 9], tex: 'brewing_stand', uvTop: [7, 7, 9, 9], uvLeft: [7, 2, 9, 16], uvRight: [7, 2, 9, 16] },
+  ],
+  enchanting_table: () => [
+    { from: [0, 0, 0], to: [16, 12, 16], top: 'enchanting_table_top', side: 'enchanting_table_side', uvLeft: [0, 4, 16, 16], uvRight: [0, 4, 16, 16] },
+    { from: [4, 13, 5], to: [12, 15.5, 11], top: 'enchanting_book_page', side: 'enchanting_book_cover' },
+  ],
+  sculk_sensor: (kind) => {
+    const boxes = [
+      { from: [0, 0, 0], to: [16, 8, 16], top: 'sculk_sensor_top', side: 'sculk_sensor_side', uvLeft: [0, 8, 16, 16], uvRight: [0, 8, 16, 16] },
+      { from: [2, 8, 2], to: [5, 15, 5], tex: 'sculk_sensor_tendril_active' },
+      { from: [11, 8, 2], to: [14, 15, 5], tex: 'sculk_sensor_tendril_active' },
+      { from: [2, 8, 11], to: [5, 15, 14], tex: 'sculk_sensor_tendril_active' },
+      { from: [11, 8, 11], to: [14, 15, 14], tex: 'sculk_sensor_tendril_active' },
+    ];
+    if (kind === 'calibrated_sculk_sensor') {
+      boxes.push({ from: [6, 8, 6], to: [10, 16, 10], tex: 'amethyst_block' });
+    }
+    return boxes;
+  },
+  daylight_detector: () => [
+    { from: [0, 0, 0], to: [16, 6, 16], top: 'daylight_detector_top', side: 'daylight_detector_side', uvLeft: [0, 10, 16, 16], uvRight: [0, 10, 16, 16] },
+  ],
+  heavy_core: () => [
+    { from: [4, 2, 4], to: [12, 10, 12], top: 'heavy_core_top', side: 'heavy_core_side', uvTop: [0, 0, 16, 16], uvLeft: [0, 0, 16, 16], uvRight: [0, 0, 16, 16] },
+  ],
+  cake: () => [
+    { from: [1, 0, 1], to: [15, 8, 15], top: 'cake_top', side: 'cake_side', uvTop: [1, 1, 15, 15], uvLeft: [1, 8, 15, 16], uvRight: [1, 8, 15, 16] },
+  ],
+  piston: (kind) => {
+    const face = kind === 'sticky_piston' ? 'sticky_piston_face' : 'piston_face';
+    return [
+      { from: [0, 0, 0], to: [16, 12, 16], top: 'piston_back', side: 'piston_side', uvLeft: [0, 4, 16, 16], uvRight: [0, 4, 16, 16] },
+      { from: [0, 12, 0], to: [16, 16, 16], top: face, side: 'piston_side', uvLeft: [0, 0, 16, 4], uvRight: [0, 0, 16, 4] },
+    ];
+  },
+  stairs: (kind) => {
+    const [top, left, right] = resolveCatalogFaceKeys(kind);
+    return [
+      { from: [0, 0, 0], to: [16, 8, 16], top, left, right },
+      { from: [0, 8, 0], to: [16, 16, 8], top, left, right },
+    ];
+  },
+  slab: (kind) => {
+    if (kind === 'top_slab' || kind === 'smooth_stone_slab') {
+      return [{ from: [0, 0, 0], to: [16, 8, 16], top: 'smooth_stone', side: 'smooth_stone_slab_side', uvLeft: [0, 8, 16, 16], uvRight: [0, 8, 16, 16] }];
+    }
+    const [top, left, right] = resolveCatalogFaceKeys(kind);
+    return [{ from: [0, 0, 0], to: [16, 8, 16], top, left, right }];
+  },
+  fence: (kind) => {
+    const [tex] = resolveCatalogFaceKeys(kind);
+    return [
+      { from: [6, 0, 1], to: [10, 16, 5], tex },
+      { from: [6, 0, 11], to: [10, 16, 15], tex },
+      { from: [7, 12, 5], to: [9, 15, 11], tex },
+      { from: [7, 6, 5], to: [9, 9, 11], tex },
+    ];
+  },
+  wall: (kind) => {
+    const [tex] = resolveCatalogFaceKeys(kind);
+    return [
+      { from: [4, 0, 4], to: [12, 16, 12], tex },
+      { from: [5, 0, 0], to: [11, 13, 4], tex },
+      { from: [5, 0, 12], to: [11, 13, 16], tex },
+    ];
+  },
+  trapdoor: (kind) => {
+    const tex = kind === 'trapdoor' ? 'oak_trapdoor' : kind.replace(/^waxed_/, '');
+    return [{ from: [0, 0, 0], to: [16, 3, 16], tex, uvTop: [0, 0, 16, 16], uvLeft: [0, 13, 16, 16], uvRight: [0, 13, 16, 16] }];
+  },
+  pressure_plate: (kind) => {
+    const [tex] = resolveCatalogFaceKeys(kind === 'pressure_plate' ? 'stone' : kind);
+    return [{ from: [1, 0, 1], to: [15, 2, 15], tex }];
+  },
+};
+
 function makeMiniTex(kind) {
   if (_activeHotbarRenderKey) {
     let set = miniTexIconDeps.get(kind);
@@ -7229,10 +7739,49 @@ export function renderHotbarIcon(kind) {
       if (kind === 'repeater') { drawPeg(16, 20, true); drawPeg(28, 14, true); }
       else { drawPeg(15, 22, true); drawPeg(22, 25, true); drawPeg(29, 16, true); }
       ctx.restore();
-    } else if (kind === 'piston') {
-      drawIsoCube(ctx, makeMiniTex('piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
-    } else if (kind === 'sticky_piston') {
-      drawIsoCube(ctx, makeMiniTex('sticky_piston_face'), makeMiniTex('piston_side'), makeMiniTex('piston_side'));
+    } else if (kind === 'piston' || kind === 'sticky_piston') {
+      drawIsoBoxes(ctx, ICON_BOXES.piston(kind));
+    } else if (HEAD_TEX[kind]) {
+      const ht = HEAD_TEX[kind];
+      drawIsoBoxes(ctx, [{
+        from: [3, 2, 3], to: [13, 12, 13],
+        top: ht.head, left: ht.face, right: ht.head,
+        uvTop: [0, 0, 16, 16], uvLeft: [0, 0, 16, 16], uvRight: [0, 0, 16, 16],
+      }]);
+    } else if (kind === 'cauldron' || kind === 'water_cauldron' || kind === 'lava_cauldron' || kind === 'powder_snow_cauldron' || kind === 'potion_cauldron') {
+      drawIsoBoxes(ctx, ICON_BOXES.cauldron(kind));
+    } else if (kind === 'composter') {
+      drawIsoBoxes(ctx, ICON_BOXES.composter(kind));
+    } else if (kind === 'anvil' || kind === 'chipped_anvil' || kind === 'damaged_anvil') {
+      drawIsoBoxes(ctx, ICON_BOXES.anvil(kind));
+    } else if (kind === 'bell') {
+      drawIsoBoxes(ctx, ICON_BOXES.bell(kind));
+    } else if (kind === 'grindstone') {
+      drawIsoBoxes(ctx, ICON_BOXES.grindstone(kind));
+    } else if (kind === 'campfire' || kind === 'soul_campfire') {
+      drawIsoBoxes(ctx, ICON_BOXES.campfire(kind));
+    } else if (kind === 'brewing_stand') {
+      drawIsoBoxes(ctx, ICON_BOXES.brewing_stand(kind));
+    } else if (kind === 'enchanting_table') {
+      drawIsoBoxes(ctx, ICON_BOXES.enchanting_table(kind));
+    } else if (kind === 'sculk_sensor' || kind === 'calibrated_sculk_sensor') {
+      drawIsoBoxes(ctx, ICON_BOXES.sculk_sensor(kind));
+    } else if (kind === 'daylight_detector') {
+      drawIsoBoxes(ctx, ICON_BOXES.daylight_detector(kind));
+    } else if (kind === 'heavy_core') {
+      drawIsoBoxes(ctx, ICON_BOXES.heavy_core(kind));
+    } else if (kind === 'cake') {
+      drawIsoBoxes(ctx, ICON_BOXES.cake(kind));
+    } else if (kind === 'trapdoor' || kind.endsWith('_trapdoor') || catEntry?.shape === 'trapdoor') {
+      drawIsoBoxes(ctx, ICON_BOXES.trapdoor(kind));
+    } else if (kind === 'pressure_plate' || kind.endsWith('_pressure_plate') || catEntry?.shape === 'plate') {
+      drawIsoBoxes(ctx, ICON_BOXES.pressure_plate(kind));
+    } else if (catEntry?.shape === 'stairs' || kind.endsWith('_stairs')) {
+      drawIsoBoxes(ctx, ICON_BOXES.stairs(kind));
+    } else if (catEntry?.shape === 'fence' || kind.endsWith('_fence')) {
+      drawIsoBoxes(ctx, ICON_BOXES.fence(kind));
+    } else if (catEntry?.shape === 'wall' || kind.endsWith('_wall')) {
+      drawIsoBoxes(ctx, ICON_BOXES.wall(kind));
     } else if (kind === 'observer') {
       drawIsoCube(ctx, makeMiniTex('observer_top_icon'), makeMiniTex('observer_face'), makeMiniTex('observer_side'));
     } else if (kind === 'lamp' || kind === 'redstone_lamp') {
@@ -7286,12 +7835,16 @@ export function renderHotbarIcon(kind) {
     } else if (kind.endsWith('_bed')) {
       const col = kind.slice(0, -4);
       drawIsoSlab(ctx, makeMiniTex(`bed_${col}_head_top`), makeMiniTex(`bed_${col}_side`));
-    } else if (kind === 'top_slab' || catEntry?.shape === 'slab') {
-      const [top, side] = resolveCatalogFaceKeys(kind === 'top_slab' ? 'smooth_stone' : kind);
-      drawIsoSlab(ctx, makeMiniTex(top), makeMiniTex(side));
-    } else if (catEntry && ['cross', 'torch', 'lantern', 'chain', 'rod', 'rail', 'pane', 'door', 'candle', 'pot'].includes(catEntry.shape)) {
-      const [texKey] = resolveCatalogFaceKeys(kind);
-      ctx.drawImage(makeMiniTex(texKey), 4, 4, 40, 40);
+    } else if (kind === 'top_slab' || catEntry?.shape === 'slab' || kind.endsWith('_slab')) {
+      drawIsoBoxes(ctx, ICON_BOXES.slab(kind));
+    } else if (
+      ICON_SPRITES.has(kind) ||
+      kind.endsWith('_door') || kind.endsWith('_sapling') || kind.endsWith('_coral') || kind.endsWith('_coral_fan') ||
+      kind.endsWith('_pane') || kind.endsWith('_bars') || kind.endsWith('_torch') || kind.endsWith('_rail') ||
+      (catEntry && ['cross', 'torch', 'lantern', 'chain', 'rod', 'rail', 'pane', 'door', 'candle', 'pot', 'ladder'].includes(catEntry.shape))
+    ) {
+      const spriteKey = kind.endsWith('_door') ? `item_${kind}` : resolveCatalogFaceKeys(kind)[0];
+      ctx.drawImage(makeMiniTex(spriteKey), 4, 4, 40, 40);
     } else if (catEntry) {
       const [topK, leftK, rightK] = resolveCatalogFaceKeys(kind);
       drawIsoCube(ctx, makeMiniTex(topK), makeMiniTex(leftK), makeMiniTex(rightK));
