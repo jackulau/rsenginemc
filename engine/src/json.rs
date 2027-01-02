@@ -2552,12 +2552,10 @@ pub fn entity_from_json(j: &Json, default_id: u32) -> Result<Entity, String> {
         "tnt_minecart" | "minecart_tnt" => parse_minecart(MinecartKind::Tnt)?,
         "furnace_minecart" | "minecart_furnace" => parse_minecart(MinecartKind::Furnace)?,
         "mob" => {
-            let mk = j
-                .get("mob")
-                .and_then(Json::as_str)
-                .and_then(MobKind::from_str)
-                .unwrap_or(MobKind::Sheep);
-            parse_mob(mk)
+            parse_mob(match j.get("mob").and_then(Json::as_str) {
+                Some(name) => MobKind::from_str(name).ok_or_else(|| format!("unknown mob '{}'", name))?,
+                None => MobKind::Sheep,
+            })
         }
         "boat" | "oak_boat" | "spruce_boat" | "birch_boat" | "jungle_boat" | "acacia_boat" | "dark_oak_boat"
         | "chest_boat" | "oak_chest_boat" | "spruce_chest_boat" | "birch_chest_boat" | "jungle_chest_boat" | "acacia_chest_boat" | "dark_oak_chest_boat" => {

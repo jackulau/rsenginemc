@@ -15,14 +15,19 @@ import test_live_golden as base
 SAME_TEST = ("test_enchanting_table", "test_conduit_hits_drowned", "test_camel_getting_up_holds_it", "test_hurt_camel_stands_at_once")
 # Recorded circuits that the engine plays differently, and why.
 DIFFERENT = {"fuzz_dynamic_5014": base.PLACED, "fuzz_hoppers_5010": base.PLACED, "fuzz_sticky_5018": base.PLACED}
-# Not in the engine: nautiluses, and the looks that cows, pigs, chickens, cats and wolves got over time.
-NOT_MODELLED = ("nautilus",)
+# The command that filled the hopper woke no comparator, so the one behind it stays dark in the recording.
+DIFFERENT_1_16 = {"fuzz_hoppers_5004": base.PLACED}
+# Not in the engine: nautiluses, pandas, and the looks that cows, pigs, chickens, cats and wolves got over time.
+NOT_MODELLED = ("nautilus", "panda")
 BY_BRAIN = ("goat", "hoglin", "axolotl", "frog", "armadillo", "sniffer", "camel")
 STEEDS = ("donkey", "horse_donkey", "camel")
 
 
 class _Version(base.LiveGoldenTests):
     game = ""
+    different: Dict[str, str] = DIFFERENT
+    least_circuits, least_kinds = 35, 23
+    by_goal, by_brain = (58, 59), (61, 129)  # ticks until the young one comes
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -33,11 +38,11 @@ class _Version(base.LiveGoldenTests):
         return [p["observed"] for p in self.named(prefix)]
 
     def test_circuits(self) -> None:
-        self.assertGreaterEqual(self.replay_circuits("versions_" + self.game, "fuzz_", DIFFERENT), 35)
+        self.assertGreaterEqual(self.replay_circuits("versions_" + self.game, "fuzz_", self.different), self.least_circuits)
 
     def test_breeding(self) -> None:
         kinds = sorted({n[6:-2] for n in self.probes if n.startswith("breed_") and n[-2] == "_" and "colour" not in n} - {*NOT_MODELLED})
-        self.assertGreaterEqual(len(kinds), 23)
+        self.assertGreaterEqual(len(kinds), self.least_kinds)
         for name in kinds:
             game = self.many(f"breed_{name}_")[:3] if name not in ("horse", "llama") else [self.seen(f"breed_{name}_{n}") for n in range(3)]
             pair = {"trader_llama_llama": ("trader_llama", "llama"), "llama_trader_llama": ("llama", "trader_llama"), "horse_donkey": ("horse", "donkey")}.get(name, (name, name))
@@ -45,7 +50,7 @@ class _Version(base.LiveGoldenTests):
             tame = {"tamed": True, "llama_strength": 3} if "llama" in name else {"tamed": True} if name in ("wolf", "cat") else {}
             tick, state = self._breed(pair) if name in STEEDS else self._pair(pair, each=[tame] * 2)
             with self.subTest(name):
-                low, high = (61, 129) if name in BY_BRAIN else (58, 59)
+                low, high = self.by_brain if name in BY_BRAIN else self.by_goal
                 self.assertTrue(all(low <= t <= high for t in (tick, *(o["birth_tick"] for o in game))), (tick, game))
                 babies = self._babies(state)
                 seen = {o["child_Health"] for o in game if o.get("child_Health") is not None and name not in STEEDS[:2]}
@@ -165,6 +170,8 @@ class _Version(base.LiveGoldenTests):
         tank = lambda fill: [{"type": "glass", "pos": [x, y, z]} for x in (-1, 0, 1) for z in (-1, 0, 1) for y in range(4) if (x, z) != (0, 0)] + [
             {"type": "glass", "pos": [0, 4, 0]}] + [{**fill, "pos": [0, y, 0]} for y in range(4)]
         for mob, to, fill in (("zombie", "drowned", {"type": "water", "level": 0}), ("skeleton", "stray", {"type": "powder_snow"}), ("piglin", "zombified_piglin", None)):
+            if mob == "skeleton" and self.game == "1.16.5":
+                continue  # powder snow came with 1.17
             with self.subTest(mob), self.world(tank(fill) if fill else [], [base._mob(1, mob, [0.5, 0, 0.5])]) as tl:
                 self.assertEqual(self._until(tl, 1, to, 1000), 5 + self.seen(f"{mob}_to_{to}")[f"ticks_to_{to}_after_5"])
 
@@ -212,6 +219,15 @@ for _name in dir(base.LiveGoldenTests):
         setattr(_Version, _name, None)
 
 
+class Java1165Tests(_Version):
+    game, version = "1.16.5", "java_1_16"
+    different, least_circuits, least_kinds = DIFFERENT_1_16, 20, 19
+    by_goal, by_brain = (60, 60), (61, 320)  # goals are looked at in every tick
+    # These came later, or were not recorded on this version.
+    test_allays_dance = test_warden = test_camel_getting_up_holds_it = test_hurt_camel_stands_at_once = None
+    test_crias_and_lambs = test_trader_that_came_by_itself = None
+
+
 class Java1204Tests(_Version):
     game, version = "1.20.4", "java_1_18"
 
@@ -224,7 +240,7 @@ class Java261Tests(_Version):
     game, version = "26.1", "java_26_1"
 
 
-VERSIONS: Sequence[type] = (Java1204Tests, Java1211Tests, Java261Tests)
+VERSIONS: Sequence[type] = (Java1165Tests, Java1204Tests, Java1211Tests, Java261Tests)
 
 
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Any) -> unittest.TestSuite:

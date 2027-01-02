@@ -142,6 +142,16 @@ impl MinecraftVersion {
         )
     }
 
+    /// How far above the bottom of its cell a falling block starts. It is 0.98 tall, and older versions put it in the
+    /// middle. (Recorded on 1.16.5 and on 1.20.4; 1.17 is filed under `Java1_16`.)
+    pub const fn falling_block_lift(self) -> f64 {
+        if self.goals_every_second_tick() || self.is_bedrock() {
+            0.0
+        } else {
+            0.01
+        }
+    }
+
     pub const fn rules(self) -> VersionRules {
         match self {
             MinecraftVersion::JavaBeta1_7 => VersionRules {

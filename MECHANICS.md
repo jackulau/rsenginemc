@@ -173,7 +173,7 @@ Breeding rules and trade tables are from the Java server code and data; the vers
 - **Crafters** face north unless `orientation` or `facing` says otherwise.
 - **Parrots** follow their owner from 5 blocks away, flying a block above the ground, and teleport from 12. They may land on leaves, wolves and cats may not. One seed in ten tames a parrot.
 - **On 26.1** walking animals are 2 % faster, and spears and the Lunge enchantment are in the enchanting tables. Before 1.21 an allay still dances in the tenth block from the jukebox.
-- Not modelled: nautiluses, and the looks that farm animals, cats and wolves got over time.
+- Not modelled: nautiluses, pandas, and the looks that farm animals, cats and wolves got over time.
 
 ### Rules settled by watching the real game
 

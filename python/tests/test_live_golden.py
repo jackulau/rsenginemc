@@ -601,9 +601,11 @@ class LiveGoldenTests(unittest.TestCase):
                 offers = self.engine.enchanting_offers(o["item"], xp_seed=o["XpSeed"], bookshelves=o["shelves"], version=self.version)["offers"]
                 clues = [(f["clue"] or {"id": None, "level": -1}) for f in offers]
                 renamed = {"minecraft:sweeping": "minecraft:sweeping_edge"}  # until 1.20.4
-                self.assertEqual([[f["level"], c["id"] and "minecraft:" + c["id"], c["level"]] for f, c in zip(offers, clues)], [[n, renamed.get(i, i), level] for n, i, level in o["offers"]])
+                self.assertEqual([[f["level"], c["id"] and "minecraft:" + c["id"], c["level"]] for f, c in zip(offers, clues)], [[n or 0, renamed.get(i, i), level] for n, i, level in o["offers"]])
                 result = o["result"] or {}
                 levels = (result.get("minecraft:enchantments") or result.get("minecraft:stored_enchantments") or {}).get("levels")
+                old = result.get("Enchantments") or result.get("StoredEnchantments") or []  # before 1.20.5
+                levels = levels or {renamed.get(e["id"], e["id"]): e["lvl"] for e in old}
                 if levels:
                     self.assertEqual({"minecraft:" + e["id"]: e["level"] for e in offers[o["clicked"] - 1]["enchants"]}, levels)
 

@@ -8857,6 +8857,32 @@ mod tests {
     }
 
     #[test]
+    fn test_wave26_falling_blocks_start_in_the_middle_before_1_18() {
+        use crate::versions::MinecraftVersion::*;
+        for (version, want) in [(Java1_16, [2.97, 2.8908, 2.773184]), (Java1_18, [2.96, 2.8808, 2.763184])] {
+            let mut c = w24_lawn(3, WorldEnvironment::default());
+            c.set(Pos::new(0, 3, 0), Block::Falling { kind: GravityKind::Sand });
+            let mut sim = Simulator::from_circuit_version(&c, version);
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                sim.step_tick();
+                seen.extend(sim.entities.iter().filter(|e| e.kind_name() == "falling_block").map(|e| e.pos[1]));
+            }
+            assert!(seen.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6) && seen.len() > 3, "{version:?}: {seen:?}");
+            assert!(matches!(sim.blocks.get(&Pos::new(0, 1, 0)), Some(Block::Falling { .. })), "it lands all the same");
+        }
+    }
+
+    #[test]
+    fn test_wave26_unknown_mobs_are_errors() {
+        let parse = |json: &str| crate::json::entity_from_json(&crate::json::Json::parse(json).unwrap(), 1);
+        assert!(parse(r#"{"type":"mob","mob":"minecraft:cow","pos":[0,0,0]}"#).is_ok());
+        assert!(parse(r#"{"type":"mob","mob":"panda","pos":[0,0,0]}"#).unwrap_err().contains("panda"), "not a sheep");
+        let mut sim = w21_open(&w24_lawn(3, WorldEnvironment::default()));
+        assert!(sim.bucket_mob("release", None, Some([0.5, 1.0, 0.5]), Some("salmon"), None).is_err(), "not an axolotl");
+    }
+
+    #[test]
     fn test_wave25_crafter_looks_north_unless_told() {
         use crate::storage::{Inventory, ItemStack};
         let crafter = |json: &str| crate::json::block_from_json(&crate::json::Json::parse(json).unwrap()).unwrap();

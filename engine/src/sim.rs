@@ -10568,7 +10568,7 @@ impl Simulator {
                     self.next_entity_id += 1;
                     self.entities.push(Entity {
                         id,
-                        pos: [p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5],
+                        pos: [p.x as f64 + 0.5, p.y as f64 + self.rules.version.falling_block_lift(), p.z as f64 + 0.5],
                         vel: [0.0, 0.0, 0.0],
                         kind: EntityKind::FallingBlock { kind },
                         age: 0,
@@ -10619,7 +10619,7 @@ impl Simulator {
                             self.next_entity_id += 1;
                             self.entities.push(Entity {
                                 id: sid,
-                                pos: [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5],
+                                pos: [pos.x as f64 + 0.5, pos.y as f64 + self.rules.version.falling_block_lift(), pos.z as f64 + 0.5],
                                 vel: [0.0, 0.0, 0.0],
                                 kind: EntityKind::FallingBlock {
                                     kind: GravityKind::Scaffolding,
@@ -18048,7 +18048,7 @@ impl Simulator {
             "release" => {
                 let rpos = pos.unwrap_or([0.5, 1.0, 0.5]);
                 let mstr = mob_type.unwrap_or("axolotl");
-                let mk = MobKind::from_str(mstr).unwrap_or(MobKind::Axolotl);
+                let mk = MobKind::from_str(mstr).ok_or_else(|| format!("unknown mob '{}'", mstr))?;
                 let bp = Pos::new(rpos[0].floor() as i32, rpos[1].floor() as i32, rpos[2].floor() as i32);
                 if self.environment.dimension != Dimension::Nether && get_block(&self.blocks, bp).is_air() {
                     self.set_block_sync(bp, Block::Fluid { kind: FluidKind::Water, level: 0 });
