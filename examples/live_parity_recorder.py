@@ -194,7 +194,7 @@ class Helper:
         env = dict(os.environ, NODE_PATH=str(ROOT / "minecraft_bridge" / "node_modules"))
         self.proc = subprocess.Popen(
             ["node", str(ROOT / "examples" / "live_parity_helper.js"), str(port), HELPER, game_version],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
         )
         self.n = 0
         self.port = port
