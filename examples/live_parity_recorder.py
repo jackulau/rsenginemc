@@ -151,6 +151,7 @@ class Helper:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
         )
         self.n = 0
+        self.port = port
         self._read({"ready": True})
 
     def _read(self, want: Dict[str, Any], timeout: float = 40.0) -> Dict[str, Any]:
@@ -1601,6 +1602,120 @@ def section_h(lab: Lab) -> List[Dict[str, Any]]:
     return out
 
 
+# ------------------------------------------------------------------------------------------------ i. pets and owner
+
+PETS = ("wolf", "cat", "parrot")
+PET = "@e[tag=p,limit=1]"
+ME = "@a[tag=helper,limit=1]"
+PET_READS = {"Pos": f"data get entity {PET} Pos", "OnGround": f"data get entity {PET} OnGround"}
+
+
+class PetProbe(Probe):
+    """A tamed pet whose owner is the helper in creative mode. Positions are rounded to 4 decimals to keep the file small;
+    a missing Pos means that the parrot sits on the owner's shoulder."""
+
+    def __init__(self, lab: Lab, name: str, note: Optional[str] = None):
+        super().__init__(lab, name, 5, note)
+        lab.rcon.command(f"gamemode spectator {HELPER}")  # shakes a parrot off the shoulder
+        lab.rcon.command("kill @e[type=parrot]")
+        step_exact(lab.rcon, 21)
+
+    def pos(self, sel: str) -> Optional[List[float]]:
+        p = super().pos(sel)
+        return p and [round(c, 4) for c in p]
+
+    def place(self, kind: str, pet: Tuple[float, float], owner: Tuple[float, float, float], data: str = "", ground: Sequence[str] = ()) -> None:
+        """The pet stands on the floor at x, z; its first tick is the first tick of the steps."""
+        body = f"Tags:[p],{OWNER},Age:0,OnGround:1b,PersistenceRequired:1b{',' + data if data else ''}"
+        self.setup(*ground, "gamemode creative @a[tag=helper]", f"tp @a[tag=helper] ~{owner[0]:g} ~{owner[1]:g} ~{owner[2]:g}")
+        if kind.endswith("_in_boat"):
+            self.setup(f"summon oak_boat ~{pet[0]:g} ~ ~{pet[1]:g} {{Passengers:[{{id:\"minecraft:{kind[:-8]}\",{body}}}]}}")
+        else:
+            self.setup(f"summon {kind} ~{pet[0]:g} ~ ~{pet[1]:g} {{{body}}}")
+        self.setup(f"data modify entity {PET} Owner set from entity {ME} UUID")
+        self.read("owner_Pos", f"data get entity {ME} Pos")
+
+    def teleport(self, limit: int = 200) -> None:
+        """Wait for the pet to appear within 8 blocks of the owner, who is further away than it can walk in a tick."""
+        tick = self.until("teleport_tick", f"execute at {ME} if entity @e[tag=p,distance=..8]", limit)
+        self.read("Pos", f"data get entity {PET} Pos")
+        if tick and self.observed["Pos"]:
+            own = [int(c // 1) for c in self.observed["owner_Pos"]]
+            self.observed["landing_offset"] = [int(c // 1) - o for c, o in zip(self.observed["Pos"], own)]
+
+
+def section_i(lab: Lab) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for kind in PETS:
+        for d in (4, 6, 9, 9.9, 10.1, 11, 11.9, 12.1, 15, 30):
+            for i in range(5):
+                p = PetProbe(lab, f"pet_follow_{kind}_{d:g}_{i}", "distance along x, centre to centre; the owner stands still")
+                p.place(kind, (0.5 - d / 2, 0.5), (0.5 + d / 2, 0, 0.5))
+                p.each_tick(200, PET_READS)
+                out.append(p.done())
+        for i in range(5):
+            p = PetProbe(lab, f"pet_walk_{kind}_{i}", "the owner moves 0.2 blocks along x before every tick; owner_Pos is where it starts")
+            p.place(kind, (-20.5, 0.5), (-18.5, 0, 0.5))
+            p.each_tick(200, PET_READS, before=["execute as @a[tag=helper] at @s run tp @s ~0.2 ~ ~"])
+            p.read("owner_Pos_end", f"data get entity {ME} Pos")
+            out.append(p.done())
+        for i in range(40):
+            p = PetProbe(lab, f"pet_teleport_{kind}_{i:02d}", "landing_offset = block of the pet minus block of the owner after the teleport tick")
+            p.place(kind, (-9.5, 0.5), (10.5, 0, 0.5))
+            p.teleport()
+            out.append(p.done())
+        places = {
+            "hole": (-2.0, ["fill ~10 ~-2 ~ ~10 ~-1 ~ air"]),
+            "pillar": (6.0, ["fill ~10 ~ ~ ~10 ~5 ~ stone"]),
+            "leaves": (0.0, ["fill ~5 ~ ~-5 ~15 ~ ~5 oak_leaves[persistent=true]", "setblock ~10 ~ ~ air"]),
+            "water": (0.0, ["fill ~5 ~-1 ~-5 ~15 ~-1 ~5 water", "setblock ~10 ~-1 ~ stone"]),
+        }
+        for where, (y, ground) in places.items():
+            for i in range(5):
+                p = PetProbe(lab, f"pet_teleport_{kind}_{where}_{i}", {
+                    "hole": "the owner stands in a 1x1 hole, 2 deep", "pillar": "the owner stands on a single 6 high pillar",
+                    "leaves": "the owner stands in a gap in an 11x11 field of leaves, one block high",
+                    "water": "the owner stands on one block in an 11x11 pool, one block deep"}[where])
+                p.place(kind, (-9.5, 0.5), (10.5, y, 0.5), ground=ground)
+                p.each_tick(150, PET_READS)
+                if where == "hole":
+                    p.cmd("fill ~10 ~-2 ~ ~10 ~-1 ~ smooth_stone")
+                out.append(p.done())
+        for i in range(2):
+            p = PetProbe(lab, f"pet_sitting_{kind}_{i}")
+            p.place(kind, (-9.5, 0.5), (10.5, 0, 0.5), "Sitting:1b")
+            p.each_tick(100, {**PET_READS, "Sitting": f"data get entity {PET} Sitting"})
+            out.append(p.done())
+            for how, k, data in (("leashed", kind, f"leash:{{UUID:[I;1,2,9,{i}]}}"), ("in_boat", kind + "_in_boat", "")):
+                p = PetProbe(lab, f"pet_{how}_{kind}_{i}", "leashed to a pig without AI, 2 blocks away" if how == "leashed" else None)
+                if how == "leashed":
+                    p.setup(f"summon pig ~-9.5 ~ ~2.5 {{NoAI:1b,UUID:[I;1,2,9,{i}]}}")
+                p.place(k, (-9.5, 0.5), (10.5, 0, 0.5), data)
+                p.each_tick(200, PET_READS)
+                if how == "leashed":
+                    p.read("leashed", f"execute if data entity {PET} leash")
+                out.append(p.done())
+        for i in range(2):
+            p = PetProbe(lab, f"pet_owner_leaves_returns_{kind}_{i}", "the owner stands 3 blocks away, logs out for 100 ticks and comes back 15 blocks away")
+            p.place(kind, (-7.5, 0.5), (-4.5, 0, 0.5))
+            reads = {**PET_READS, "Sitting": f"data get entity {PET} Sitting"}
+            p.each_tick(20, {f"{k}_before": q for k, q in reads.items()})
+            assert lab.helper is not None
+            port = lab.helper.port
+            lab.helper.close()
+            p.steps.append({"helper": "logs out"})
+            p.each_tick(100, {f"{k}_away": q for k, q in reads.items()})
+            lab.helper = Helper(port)
+            p.steps.append({"helper": "logs in"})
+            lab.rcon.command(f"tag {HELPER} add helper")
+            p.cmd("gamemode creative @a[tag=helper]", "tp @a[tag=helper] ~7.5 ~ ~0.5")
+            p.each_tick(200, {f"{k}_back": q for k, q in reads.items()})
+            out.append(p.done())
+    lab.rcon.command(f"gamemode spectator {HELPER}")
+    lab.rcon.command(f"gamemode creative {HELPER}")
+    return out
+
+
 # --------------------------------------------------------------------------------------------------- output, main
 
 SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
@@ -1612,6 +1727,7 @@ SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
     "f": ("wave21_mechanics", section_f),
     "g": ("older_mechanics", section_g),
     "h": ("wave23_mechanics", section_h),
+    "i": ("pets", section_i),
 }
 
 
@@ -1672,6 +1788,7 @@ def main() -> int:
     rcon = LongRcon(host=args.host, port=args.rcon_port, **auth)
     rcon.connect()
     helper: Optional[Helper] = None
+    lab: Optional[Lab] = None
     try:
         player = wait_for_headed_client(rcon, args.player, timeout_s=args.wait, mc_host=args.host, mc_port=args.port)
         configure_headed_studio(rcon)
@@ -1694,7 +1811,7 @@ def main() -> int:
             print(f"section {key}: {len(probes)} probes, {path.stat().st_size} bytes, {time.time() - t:.0f} s", flush=True)
     finally:
         if helper:
-            helper.close()
+            ((lab and lab.helper) or helper).close()  # a probe may have replaced it
         rcon.command("tick rate 20")
         rcon.command("tick unfreeze")
         rcon.close()
