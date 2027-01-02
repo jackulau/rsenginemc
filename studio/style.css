@@ -65,6 +65,9 @@
 [data-theme="light"] .compass-disc { fill: rgba(255, 255, 255, 0.78); }
 [data-theme="light"] .inv-slot { background: #e6e9f0; box-shadow: inset 1px 1px 0 rgba(0, 0, 0, 0.12); }
 [data-theme="light"] .inv-slot.filled { background: #dce1eb; }
+[data-theme="light"] .wl-bc-badge.active, [data-theme="light"] .ent-badge.eff-pos { color: #166534; }
+[data-theme="light"] .wl-bc-badge.accent { color: #075985; }
+[data-theme="light"] .wl-bc-badge.warn { color: #92400e; }
 [data-theme="light"] .inv-slot.locked {
   background: repeating-linear-gradient(-45deg, #d8dde8, #d8dde8 4px, #c6cddc 4px, #c6cddc 8px);
 }
@@ -1759,8 +1762,13 @@ kbd {
 .wl-bc-item {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 5px;
   width: 100%;
+  height: auto;
+  line-height: 1.45;
+  white-space: normal;
   text-align: left;
   padding: 8px 9px;
   border-radius: 5px;
@@ -1796,7 +1804,7 @@ kbd {
   border-radius: 3px;
   border: 1px solid var(--line);
   background: var(--chrome, #161b26);
-  color: var(--muted, #94a3b8);
+  color: var(--text-2);
 }
 .wl-bc-badge.active {
   border-color: rgba(34, 197, 94, 0.45);
@@ -1818,7 +1826,7 @@ kbd {
   flex-wrap: wrap;
   gap: 6px 10px;
   font-size: 10.5px;
-  color: var(--muted, #94a3b8);
+  color: var(--text-2);
 }
 .wl-bc-swatch {
   display: inline-block;
@@ -1932,7 +1940,7 @@ kbd {
 }
 .bp-hit-phase {
   font-size: 10.5px;
-  color: var(--muted, #94a3b8);
+  color: var(--text-2);
 }
 
 .finder-body {
@@ -1993,7 +2001,7 @@ kbd {
   padding: 1px 4px;
   border-radius: 3px;
   border: 1px solid var(--line);
-  color: var(--muted, #94a3b8);
+  color: var(--text-2);
   text-transform: uppercase;
   flex: none;
 }
@@ -2005,7 +2013,7 @@ kbd {
 }
 .finder-state {
   font-size: 10.5px;
-  color: var(--muted, #94a3b8);
+  color: var(--text-2);
   white-space: nowrap;
 }
 .finder-pos {
