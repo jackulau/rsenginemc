@@ -574,6 +574,7 @@ class OldLab(Lab):
         self.owner = str(name) if self.v.old else "[I;" + ",".join(map(str, struct.unpack(">4i", name.bytes))) + "]"
         self.playerdata = self.world / "playerdata" / f"{name}.dat"
         self.tick_lag: List[int] = []
+        self.only: Optional["re.Pattern[str]"] = None
 
     def prepare(self, time_of_day: int = 6000) -> None:
         rules = {"doMobSpawning": "false", "doDaylightCycle": "false", "doWeatherCycle": "false", "doMobLoot": "true", "mobGriefing": "true",
@@ -638,6 +639,10 @@ class OldLab(Lab):
 
     def run(self, jobs: Sequence[Job], grid: Sequence[R.Pos] = GRID, r: int = 15, h: int = 15) -> List[Dict[str, Any]]:
         """Run the jobs side by side. Nothing of it counts unless the rendered client was online from start to end."""
+        if self.only:
+            jobs = [j for j in jobs if self.only.fullmatch(j.name)]
+            if not jobs:
+                return []
         self.check_headed()
         stop, lost = threading.Event(), []  # type: ignore[var-annotated]
         watcher = threading.Thread(target=self.watch, args=(stop, lost), daemon=True)
@@ -855,6 +860,9 @@ def enchanting(lab: OldLab) -> List[Dict[str, Any]]:
             r = yield from p.helper("enchant", item=item, slot=3 if i % 2 == 0 else 1 + i // 2 % 2, lapis=lapis)
             p.observed.update(offers=r["offers"], clicked=r["clicked"], seed_shown_to_client=r["seed"])
             yield 2
+            if v.n == 8:  # closing the table throws the items on the ground, and they cannot be picked up for 40 ticks
+                p.cmd(f"tp {v.sel('item', many=True)} ~0.5 ~ ~1.5")
+                yield 50
             got = "enchanted_book" if item == "book" else item
             yield from p.me({"result": f"Inventory[id=minecraft:{got}].tag", "XpSeed_after": "XpSeed", "XpLevel_after": "XpLevel", "lapis_after": f"Inventory[id=minecraft:{lapis}].Count"})
             p.cmd(f"clear {HELPER}", f"gamemode creative {HELPER}", OldLab.park)
@@ -1358,6 +1366,21 @@ GROUPS: Dict[str, Callable[[OldLab], List[Dict[str, Any]]]] = {
 }
 
 
+def replace_probes(path: Path, probes: Sequence[Dict[str, Any]], player: str) -> None:
+    """Put these probes in the place of the ones with the same names."""
+    head, *lines, end = path.read_text(encoding="utf-8").rstrip("\n").split("\n")
+    new = {p["name"]: json.dumps(p, separators=(",", ":")) for p in probes}
+    names = [json.loads(line.rstrip(","))["name"] for line in lines]
+    missing = set(new) - set(names)
+    if missing:
+        raise RuntimeError(f"not in {path.name}: {sorted(missing)}")
+    text = head + "\n" + ",\n".join(new.get(n, line.rstrip(",")) for n, line in zip(names, lines)) + f"\n{end}\n"
+    json.loads(text)
+    if player.lower() in text.lower() or str(Path.home()) in text:
+        raise RuntimeError("refusing to save: the output contains the player name or a local path")
+    path.write_text(text, encoding="utf-8")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--game-version", choices=sorted(PROFILES), required=True)
@@ -1367,6 +1390,7 @@ def main() -> int:
     ap.add_argument("--rcon-password-file", type=Path, required=True)
     ap.add_argument("--player", help="name of the headed client's player (default: whoever is online)")
     ap.add_argument("--wait", type=float, default=180.0, help="seconds to wait for the headed client")
+    ap.add_argument("--only", help="record just the probes (not circuits) whose whole name matches this pattern, and replace them in the existing file")
     args = ap.parse_args()
 
     rcon = LongRcon(host="127.0.0.1", port=args.rcon_port, password=args.rcon_password_file.read_text().strip())
@@ -1381,12 +1405,19 @@ def main() -> int:
         lab.check_headed()
         print("headed client confirmed", flush=True)
         lab.prepare()
+        lab.only = re.compile(args.only) if args.only else None
         probes: List[Dict[str, Any]] = []
         for name, run in GROUPS.items():
+            if lab.only and name == "circuits":
+                continue
             got = run(lab)
             print(f"  {name}: {len(got)} probes", flush=True)
             probes += got
         lab.check_headed()
+        if lab.only:
+            replace_probes(R.OUT_DIR / f"versions_{args.game_version}.json", probes, player)
+            print("replaced: " + ", ".join(p["name"] for p in probes), flush=True)
+            return 0
         lab.summary["format_notes"] = NOTES
         lab.summary["not_recorded"] = NOT_RECORDED[args.game_version]
         path = R.write_section("versions_{version}", probes, player, lab.summary, args.game_version)
