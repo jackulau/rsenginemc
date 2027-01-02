@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -51,9 +52,10 @@ sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "examples"))
 
 from rsforge import RconClient, RedstoneEngine, configure_headed_studio, mc_server, wait_for_headed_client
+from rsforge.export import to_minecraft_blockstate
 from rsforge.mc_server import HeadedVerificationRequiredError, assert_headed_client_online, game_time, tick_step_and_sync
 
-GAME_VERSION = "1.21.4"
+GAME_VERSION = "1.21.4"  # the commands below are written for this version; `dialect` spells them for others
 OUT_DIR = ROOT / "python" / "tests" / "live_golden"
 HELPER = "RedstoneAgent"
 SLOT_SPACING = 256  # blocks between arenas: further than any mob, sound or bell range used here
@@ -105,10 +107,54 @@ def parse_snbt(text: str) -> Any:
     return value()
 
 
+def dialect(cmd: str, version: str) -> str:
+    """Spell a command written for Java 1.21.4 in the way another version wants it."""
+    v = tuple(map(int, version.split(".")))
+    if v < (1, 21, 2):
+        cmd = re.sub(r"minecraft:(max_health|movement_speed|jump_strength)\b", r"minecraft:generic.\1", cmd)
+    if v < (1, 20, 5):  # items had no components yet
+        cmd = cmd.replace("minecraft:generic.jump_strength", "minecraft:horse.jump_strength")
+        cmd = re.sub(r'\{id:("minecraft:(?:generic|horse)\.\w+"),base:', r"{Name:\1,Base:", cmd).replace("attributes:[", "Attributes:[")
+        pages = re.search(r'components:\{"minecraft:writable_book_content":\{pages:\[([^]]*)\]\}\}', cmd)
+        if pages:
+            cmd = cmd.replace(pages.group(), "tag:{pages:[" + re.sub(r"\{raw:(\"\w*\")\}", r"\1", pages.group(1)) + "]}")
+        cmd = re.sub(r"\[repair_cost=(\d+)\]", r"{RepairCost:\1}", cmd)
+        cmd = re.sub(r"\[repair_cost=(\d+),stored_enchantments=\{levels:\{(\w+):(\d+)\}\}\]",
+                     r'{RepairCost:\1,StoredEnchantments:[{id:"minecraft:\2",lvl:\3s}]}', cmd)
+        cmd = re.sub(r"\.components$", ".tag", re.sub(r"\bcount:(\d+)", r"Count:\1b", cmd))
+        cmd = re.sub(r"\.count$", ".Count", re.sub(r"(?<=[ ,{])leash(:\{|$|\.UUID)", r"Leash\1", cmd))
+    if v >= (1, 21, 5):
+        cmd = re.sub(r"(?<= )FallDistance$", "fall_distance", cmd.replace("HandItems[0]", "equipment.mainhand").replace("HasEgg", "has_egg"))
+        cmd = re.sub(r'SaddleItem:(\{[^}]*\})', r"equipment:{saddle:\1}", cmd)
+        cmd = cmd.replace("stored_enchantments={levels:{sharpness:1}}", "stored_enchantments={sharpness:1}")
+    if v >= (1, 21, 11):
+        for old, new in GAMERULES.items():
+            cmd = cmd.replace(f"gamerule {old}", f"gamerule {new}")
+    return cmd
+
+
+GAMERULES = {
+    "sendCommandFeedback": "send_command_feedback", "commandBlockOutput": "command_block_output", "doDaylightCycle": "advance_time",
+    "doWeatherCycle": "advance_weather", "doMobSpawning": "spawn_mobs", "doTraderSpawning": "spawn_wandering_traders",
+    "doFireTick false": "fire_spread_radius_around_player 0", "randomTickSpeed": "random_tick_speed",
+}
+
+
 class LongRcon(RconClient):
-    """RconClient that also reads answers longer than one 4096 character packet."""
+    """RconClient that also reads answers longer than one 4096 character packet, and speaks the dialect of the server."""
+
+    game_version = GAME_VERSION
+
+    def spell(self, step: Any) -> Any:
+        """The recorded form of a step: every command in it as it was really sent."""
+        if isinstance(step, dict):
+            return step if "deploy_circuit" in step else {k: self.spell(v) for k, v in step.items()}
+        if isinstance(step, list):
+            return [self.spell(v) for v in step]
+        return dialect(step, self.game_version) if isinstance(step, str) else step
 
     def command(self, cmd: str) -> str:
+        cmd = dialect(cmd, self.game_version)
         if len(cmd.encode("utf-8")) > 1440:
             raise ValueError("command is longer than the 1446 bytes vanilla RCON accepts")
         text = super().command(cmd)
@@ -144,14 +190,15 @@ def step_exact(rcon: RconClient, ticks: int) -> None:
 class Helper:
     """Optional Mineflayer player for the few things commands cannot do (trading, using an item on a mob)."""
 
-    def __init__(self, port: int):
+    def __init__(self, port: int, game_version: str = GAME_VERSION):
         env = dict(os.environ, NODE_PATH=str(ROOT / "minecraft_bridge" / "node_modules"))
         self.proc = subprocess.Popen(
-            ["node", str(ROOT / "examples" / "live_parity_helper.js"), str(port), HELPER],
+            ["node", str(ROOT / "examples" / "live_parity_helper.js"), str(port), HELPER, game_version],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
         )
         self.n = 0
         self.port = port
+        self.game_version = game_version
         self._read({"ready": True})
 
     def _read(self, want: Dict[str, Any], timeout: float = 40.0) -> Dict[str, Any]:
@@ -194,9 +241,10 @@ class Helper:
 # ----------------------------------------------------------------------------------------------------- the lab
 
 class Lab:
-    def __init__(self, rcon: RconClient, player: str, engine: RedstoneEngine, helper: Optional[Helper]):
+    def __init__(self, rcon: LongRcon, player: str, engine: RedstoneEngine, helper: Optional[Helper]):
         self.rcon, self.player, self.engine, self.helper = rcon, player, engine, helper
         self.slot: Optional[int] = None
+        self.summary: Dict[str, Any] = {}  # extra fields for the head of the section's file
 
     def check_headed(self) -> None:
         assert_headed_client_online(self.rcon, self.player)
@@ -285,8 +333,9 @@ class Probe:
             return False
         if "has the following" in out:
             return self.clean_value(parse_snbt(out.split(": ", 1)[1]))
-        if out.startswith("The time is "):
-            return int(out.split()[-1])
+        m = re.match(r"The (?:game )?time is (\d+)", out)
+        if m:
+            return int(m.group(1))
         m = re.search(r" is (-?[\d.]+(?:E-?\d+)?)$", out)
         return float(m.group(1)) if m else None
 
@@ -351,7 +400,8 @@ class Probe:
         out: Dict[str, Any] = {"name": self.name}
         if self.note:
             out["note"] = self.note
-        out.update(setup=self.setup_cmds, steps=self.steps, observed=self.observed)
+        spell = self.lab.rcon.spell
+        out.update(setup=spell(self.setup_cmds), steps=spell(self.steps), observed=self.observed)
         return out
 
 
@@ -728,7 +778,10 @@ def conduit_frame() -> List[Tuple[int, int, int]]:
     return cells
 
 
-def conduit_probes(lab: Lab) -> List[Dict[str, Any]]:
+def conduit_probes(
+    lab: Lab, hits: Sequence[Tuple[int, int]] = ((41, 3), (42, 3)),
+    power: Sequence[Tuple[int, int]] = ((15, 3), (16, 3), (42, 3), (16, 30), (16, 31), (16, 33), (16, 34), (21, 47), (21, 49), (42, 94), (42, 97)),
+) -> List[Dict[str, Any]]:
     """The conduit is at ~ ~6 ~ in a 7x7x7 water cube; frame blocks are prismarine in the order of conduit_frame()."""
     out = []
     frame = conduit_frame()
@@ -737,8 +790,8 @@ def conduit_probes(lab: Lab) -> List[Dict[str, Any]]:
         p.setup("fill ~-4 ~2 ~-4 ~4 ~10 ~4 glass", "fill ~-3 ~3 ~-3 ~3 ~9 ~3 water",
                 *(f"setblock ~{x} ~{y + 6} ~{z} prismarine" for x, y, z in frame[:n]), "setblock ~ ~6 ~ conduit")
 
-    for n in (41, 42):
-        for i in range(3):
+    for n, trials in hits:
+        for i in range(trials):
             p = Probe(lab, f"conduit_hits_drowned_frame_{n}_{i}", 4)
             build(p, n)
             p.setup("time set 18000", "summon drowned ~3.5 ~6 ~3.5 {Tags:[v],NoAI:1b,PersistenceRequired:1b,Health:1000f,attributes:[{id:\"minecraft:max_health\",base:1000d}]}")
@@ -746,7 +799,7 @@ def conduit_probes(lab: Lab) -> List[Dict[str, Any]]:
             out.append(p.done())
     if lab.helper:
         effect = "data get entity @a[tag=helper,limit=1] active_effects[{id:\"minecraft:conduit_power\"}]"
-        for n, d in ((15, 3), (16, 3), (42, 3), (16, 30), (16, 31), (16, 33), (16, 34), (21, 47), (21, 49), (42, 94), (42, 97)):
+        for n, d in power:
             p = Probe(lab, f"conduit_power_frame_{n}_distance_{d}", 4, "helper stands in water d blocks away along x")
             build(p, n)
             if d > 3:
@@ -758,7 +811,7 @@ def conduit_probes(lab: Lab) -> List[Dict[str, Any]]:
     return out
 
 
-def anvil_use_probes(lab: Lab) -> List[Dict[str, Any]]:
+def anvil_use_probes(lab: Lab, uses: int = 200) -> List[Dict[str, Any]]:
     """Repair cost after combining, and wear per use, with the helper working the anvil."""
     out = []
     near = ["gamemode survival @a[tag=helper]", "clear @a[tag=helper]", "tp @a[tag=helper] ~0.5 ~ ~2.5", "setblock ~ ~ ~ anvil"]
@@ -774,7 +827,7 @@ def anvil_use_probes(lab: Lab) -> List[Dict[str, Any]]:
     p = Probe(lab, "anvil_wear_per_use", 3, "one rename per use, a fresh anvil each time; what the anvil is afterwards")
     p.setup(*near)
     counts = {"anvil": 0, "chipped_anvil": 0}
-    for i in range(200):
+    for i in range(uses):
         p._do("setblock ~ ~ ~ anvil")
         p._do("xp set @a[tag=helper] 100 levels")
         p._do("clear @a[tag=helper]")
@@ -783,7 +836,7 @@ def anvil_use_probes(lab: Lab) -> List[Dict[str, Any]]:
             raise RuntimeError("the helper could not rename an item")
         for k in counts:
             counts[k] += bool(p.get(f"execute if block ~ ~ ~ {k}"))
-    p.steps.append({"helper": {"action": "anvil", "first": "stick", "name": "<new name>"}, "times": 200, "as": "counts"})
+    p.steps.append({"helper": {"action": "anvil", "first": "stick", "name": "<new name>"}, "times": uses, "as": "counts"})
     p.observed["counts"] = counts
     out.append(p.done())
     lab.rcon.command("clear @a[tag=helper]")
@@ -1035,8 +1088,8 @@ PALETTE: Dict[str, int] = {}
 
 
 class CircuitProbe(Probe):
-    def __init__(self, lab: Lab, name: str, circuit: Dict[str, Any], note: Optional[str] = None):
-        super().__init__(lab, name, 6, note)
+    def __init__(self, lab: Lab, name: str, circuit: Dict[str, Any], note: Optional[str] = None, slot: int = 6):
+        super().__init__(lab, name, slot, note)
         step_exact(lab.rcon, 20)  # a removed repeater leaves its scheduled tick behind for up to 8 ticks
         self.circuit = circuit
         self.off = mc_server.deploy_circuit(lab.rcon, circuit, origin=self.o)
@@ -1047,6 +1100,43 @@ class CircuitProbe(Probe):
         self.box = lo, hi
         self.snaps: List[Dict[Pos, Tuple[str, Dict[str, Any]]]] = []
         self.engine: Dict[str, Any] = {}
+        for inv in circuit.get("inventories", []):
+            for s in inv["slots"]:
+                lab.rcon.command(f"item replace block {self.cell(inv['pos'])} container.{s['slot']} with {s['item']} {s['count']}")
+            locked = [i for i in range(9) if inv.get("locked_slots", 0) >> i & 1]
+            if locked:
+                lab.rcon.command(f"data merge block {self.cell(inv['pos'])} {{disabled_slots:[I;{','.join(map(str, locked))}]}}")
+        by_pos = {tuple(b["pos"]): b for b in circuit["blocks"]}
+        for x, y, z in circuit.get("waterlogged", []):
+            lab.rcon.command(f"setblock {self.cell((x, y, z))} {to_minecraft_blockstate(by_pos[x, y, z], waterlogged=True, by_pos=by_pos)}")
+            # Only a block update makes the water of a block set by a command flow.
+            spot, tmp, back = ((x, y - 1, z), "crying_obsidian", "obsidian") if y == 1 else ((x, y + 1, z), "stone", "air")
+            for block in (tmp, back):
+                lab.rcon.command(f"setblock {self.cell(spot)} {block}")
+        for e in circuit.get("entities", []):
+            kind = "chest_minecart" if e["variant"] == "chest" else "minecart"
+            lab.rcon.command(f"summon {kind} {self.cell(e['pos'])} {{Tags:[lp],Motion:[{e['vel'][0]}d,0d,0d]}}")
+
+    def cell(self, pos: Sequence[float]) -> str:
+        return " ".join(f"{a + b:g}" if isinstance(a, int) else f"{a + b:.4f}" for a, b in zip(pos, self.off))
+
+    def read_contents(self) -> Dict[str, Any]:
+        """What lies in every container of the circuit, slot by slot, and where the cart is."""
+        out: Dict[str, Any] = {}
+        boxes = [tuple(b["pos"]) for b in self.circuit["blocks"] if b["type"] in ("hopper", "barrel", "chest", "dropper") or b.get("kind") == "crafter"]
+        if boxes:
+            out["inventories"] = {}
+            for pos in sorted(boxes):
+                items = self.get(f"data get block {self.cell(pos)} Items") or []
+                if items:
+                    out["inventories"][",".join(map(str, pos))] = [[i["Slot"], i["id"].removeprefix("minecraft:"), i.get("count", i.get("Count"))] for i in items]
+        if self.circuit.get("entities"):
+            raw = self.get(f"execute positioned {self.cell([0, 0, 0])} run data get entity @e[tag=lp,limit=1,sort=nearest] Pos")
+            out["cart_pos"] = raw and [round(c - o, 4) for c, o in zip(raw, self.off)]
+        if out:
+            self.steps.append({"read_contents": "contents"})
+            self.observed.setdefault("contents", []).append(out)
+        return out
 
     def inputs(self, values: Dict[str, int]) -> None:
         for port, value in values.items():
@@ -1075,8 +1165,10 @@ class CircuitProbe(Probe):
             if None not in got and self.confirm(cells, [block_state(*g) for g in got]):
                 break
             time.sleep(0.05)
-        else:
-            raise RuntimeError(f"{self.name}: helper and server disagree about the blocks")
+        else:  # the server does not send every change of a wire's shape or of a piston, so ask it about these cells
+            for i, (c, g) in enumerate(zip(cells, got)):
+                if not g or not self.confirm([c], [block_state(*g)]):
+                    got[i] = self.server_state(c, [x[0] for x in [g, *got] if x])
         snap = dict(zip(cells, got))
         self.snaps.append(snap)
         num = lambda c: PALETTE.setdefault(block_state(*snap[c]), len(PALETTE))
@@ -1085,6 +1177,21 @@ class CircuitProbe(Probe):
         self.steps.append({"read_cells": key})
         self.observed.setdefault(key, []).append(
             {"blocks": [num(c) for c in own], "elsewhere": {",".join(map(str, c)): num(c) for c in sorted(rest)}})
+
+    def server_state(self, cell: Pos, names: Sequence[str]) -> List[Any]:
+        """Find a block state by asking the server about every block of the circuit and every value of its properties."""
+        names = [*dict.fromkeys([*names, "moving_piston", "piston_head", "water"])]
+        name = next((n for n in names if self.confirm([cell], [n])), None)
+        if name is None:
+            raise RuntimeError(f"{self.name}: cannot tell what is at {cell}")
+        props: Dict[str, Any] = {}
+        for k, values in STATE_VALUES.items():
+            if k in ("north", "east", "south", "west") and name != "redstone_wire":
+                values = ("true", "false", "none", "low", "tall")
+            found = next((v for v in values if self.confirm([cell], [f"{name}[{k}={v}]"])), None)
+            if found is not None:
+                props[k] = {"true": True, "false": False}.get(found, found)  # type: ignore[call-overload]
+        return [name, props]
 
     def confirm(self, cells: List[Pos], states: List[str]) -> bool:
         tests = [f" if block {c[0] + self.off[0]} {c[1] + self.off[1]} {c[2] + self.off[2]} {s}" for c, s in zip(cells, states)]
@@ -1109,47 +1216,132 @@ class CircuitProbe(Probe):
         return dict(super().done(), engine=self.engine)
 
 
+BOOLS = ("true", "false")
+STATE_VALUES: Dict[str, Sequence[Any]] = {
+    "facing": ("north", "east", "south", "west", "up", "down"), "power": range(16), "delay": range(1, 5), "level": range(16),
+    "powered": BOOLS, "extended": BOOLS, "short": BOOLS, "lit": BOOLS, "locked": BOOLS, "waterlogged": BOOLS, "open": BOOLS, "enabled": BOOLS,
+    "triggered": BOOLS, "crafting": BOOLS, "has_book": BOOLS, "has_record": BOOLS, "in_wall": BOOLS, "inverted": BOOLS, "occupied": BOOLS,
+    "up": BOOLS, "down": BOOLS, **{d: ("none", "side", "up") for d in ("north", "east", "south", "west")},
+    "type": ("normal", "sticky", "single", "left", "right", "top", "bottom", "double"), "half": ("top", "bottom", "upper", "lower"),
+    "mode": ("compare", "subtract"), "face": ("floor", "wall", "ceiling"), "sculk_sensor_phase": ("inactive", "active", "cooldown"),
+    "shape": ("north_south", "east_west", "ascending_east", "ascending_west", "ascending_north", "ascending_south", "south_east",
+              "south_west", "north_west", "north_east", "straight", "inner_left", "inner_right", "outer_left", "outer_right"),
+    "hinge": ("left", "right"), "note": range(25), "instrument": ("harp", "basedrum", "snare", "hat", "bass"), "axis": ("x", "y", "z"),
+    "orientation": ("north_up", "east_up", "south_up", "west_up", "up_north", "down_north"),
+}
+
+
 def block_state(name: str, props: Dict[str, Any]) -> str:
     text = ",".join(f"{k}={str(v).lower()}" for k, v in sorted(props.items()))
     return f"{name}[{text}]" if text else name
 
 
-def engine_run(eng: RedstoneEngine, circuit: Dict[str, Any], settle: int, steps: Sequence[Tuple[Dict[str, int], int]], upto: int) -> Dict[str, Any]:
+def engine_run(eng: RedstoneEngine, circuit: Dict[str, Any], settle: int, steps: Sequence[Tuple[Dict[str, int], int]], upto: int, version: Optional[str] = None) -> Dict[str, Any]:
     """The engine after the first `upto` steps, on the same schedule as the live server."""
     t, schedule = settle, []
     for inp, dt in steps[:upto]:
         schedule += [{"tick": t + 1, "port": k, "value": v} for k, v in inp.items()]
         t += dt
-    return eng.simulate(circuit, ticks=t, schedule=schedule)
+    return eng.simulate(circuit, ticks=t, schedule=schedule, **({"version": version} if version else {}))
 
 
-def fuzz_probe(lab: Lab, mode: str, seed: int) -> Dict[str, Any]:
+def compare_contents(circuit: Dict[str, Any], final: Dict[str, Any], game: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Differences between the containers and the cart of the engine's final circuit and what `read_contents` saw."""
+    kept = {",".join(map(str, i["pos"])): [[s["slot"], s["item"], s["count"]] for s in i["slots"]] for i in final.get("inventories", []) if i["slots"]}
+    seen = game.get("inventories", {})
+    bad = [{"pos": [int(c) for c in k.split(",")], "rs": kept.get(k, []), "mc": seen.get(k, [])}
+           for k in sorted({*kept, *seen}) if kept.get(k, []) != seen.get(k, [])]
+    if circuit.get("entities"):
+        cart = next((e["pos"] for e in final.get("entities", [])), None)
+        real = game["cart_pos"]
+        if (cart is None) != (real is None) or (cart and max(abs(a - b) for a, b in zip(cart, real)) > 0.01):
+            bad.append({"pos": "cart", "rs": cart and [round(c, 4) for c in cart], "mc": real})
+    return bad
+
+
+def many_fuzz_probes(lab: Lab, counts: Dict[str, int], first_seed: int, keep_bad: int, keep_good: int, version: Optional[str] = None, prefix: str = "rare") -> List[Dict[str, Any]]:
+    """Run many random circuits, each differing one twice, and keep the differing ones and a sample of the rest.
+
+    The totals per mode and the seed of every circuit that differed end up in the head of the file."""
+    rng = random.Random(first_seed)
+    good: Dict[str, List[Dict[str, Any]]] = {m: [] for m in counts}
+    bad: List[Dict[str, Any]] = []
+    totals: Dict[str, Dict[str, int]] = {}
+    for mode, count in counts.items():
+        row = totals[mode] = {"compared": 0, "never_settle": 0, "differ": 0, "differ_but_never_settle": 0, "unstable": 0}
+        for seed in range(first_seed, first_seed + count):
+            p = fuzz_probe(lab, mode, seed, version)
+            p["name"] = f"{prefix}_{mode}_{seed}"
+            row["compared"] += 1
+            row["never_settle"] += not p["engine"]["settles"]
+            if not p["engine"]["diffs"]:
+                good[mode].append(p)
+                continue
+            again = fuzz_probe(lab, mode, seed, version)
+            p["unstable"] = again["observed"] != p["observed"]
+            row["differ" if p["engine"]["settles"] else "differ_but_never_settle"] += 1
+            row["unstable"] += p["unstable"]
+            bad.append(p)
+        print(f"  {mode}: {row}", flush=True)
+    lab.summary["totals"] = totals
+    lab.summary["differing"] = [[p["name"], len(p["engine"]["diffs"])] for p in bad]
+
+    # Smallest first, but one of each kind of difference before the second of any kind.
+    size = lambda p: (not p["engine"]["settles"], len(p["setup"][0]["deploy_circuit"]["blocks"]) + 5 * len(p["engine"]["diffs"]))
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for p in sorted(bad, key=size):
+        d = p["engine"]["diffs"][0]
+        what = d["pos"] if d["pos"] == "cart" else [d[k].get("name", list(d[k])) if isinstance(d[k], dict) else type(d[k]).__name__ for k in ("engine", "game")]
+        groups.setdefault(f"{p['name'].split('_')[1]} {what}", []).append(p)
+    rounds = [g[i] for i in range(max(map(len, groups.values()), default=0)) for g in groups.values() if i < len(g)]
+    kept = sorted(rounds[:keep_bad], key=size)
+    per_mode = -(-keep_good // len(counts))
+    return kept + [p for m in counts for p in rng.sample(good[m], min(per_mode, len(good[m])))]
+
+
+def section_j(lab: Lab) -> List[Dict[str, Any]]:
+    import differential_fuzzer as fuzz
+
+    return many_fuzz_probes(lab, {"static": 300, "dynamic": 150, "chaos": 150, **{m: 60 for m in fuzz.FEATURES}}, 1000, 60, 60)
+
+
+def fuzz_case(mode: str, seed: int) -> Tuple[Dict[str, Any], int, List[Tuple[Dict[str, int], int]]]:
+    """Circuit, ticks to settle and input steps of one random circuit."""
     import differential_fuzzer as fuzz
 
     if mode == "static":
         circuit, vectors = fuzz.generate_random_circuit(seed)
-        settle, steps = 24, [(v, 28) for v in vectors]
-    else:
-        make = fuzz.generate_random_chaos_circuit if mode == "chaos" else fuzz.generate_random_dynamic_circuit
-        circuit, steps = make(seed)
-        settle = 16
-    p = CircuitProbe(lab, f"fuzz_{mode}_{seed}", circuit)
+        return circuit, 24, [(v, 28) for v in vectors]
+    if mode in fuzz.FEATURES:
+        circuit, steps = fuzz.generate_random_feature_circuit(mode, seed)
+        return circuit, 40, steps
+    make = fuzz.generate_random_chaos_circuit if mode == "chaos" else fuzz.generate_random_dynamic_circuit
+    circuit, steps = make(seed)
+    return circuit, 16, steps
+
+
+def fuzz_probe(lab: Lab, mode: str, seed: int, version: Optional[str] = None, slot: int = 6) -> Dict[str, Any]:
+    import differential_fuzzer as fuzz
+
+    circuit, settle, steps = fuzz_case(mode, seed)
+    p = CircuitProbe(lab, f"fuzz_{mode}_{seed}", circuit, slot=slot)
     p.tick(settle)
-    settled, checked, diffs = True, 0, []
+    settled, diffs = True, []
     for i, (inp, dt) in enumerate(steps, 1):
         p.inputs(inp)
         p.tick(dt)
         if dt < 10:
             continue  # the fuzzer only compares where the circuit had time to settle
         p.read_cells()
-        eng = engine_run(lab.engine, circuit, settle, steps, i)
+        eng = engine_run(lab.engine, circuit, settle, steps, i, version)
         settled &= bool(eng.get("quiescent")) and not int(eng.get("burnout_count", 0))
         blocks = eng["final_circuit"]["blocks"]
         if mode == "static":
             bad = fuzz.compare_all_cells(blocks, p, p.off)
+        elif mode in fuzz.FEATURES:
+            bad = fuzz.compare_states(blocks, p.snaps[-1]) + compare_contents(circuit, eng["final_circuit"], p.read_contents())
         else:
-            n, bad = fuzz.compare_3d_volume(blocks, p, p.off)
-            checked += n
+            bad = fuzz.compare_3d_volume(blocks, p, p.off)[1]
         if bad and not diffs:
             diffs = [{"snapshot": len(p.snaps) - 1, "pos": d["pos"], "engine": d["rs"], "game": d["mc"]} for d in bad]
     # A circuit that never settles has no single right answer at a checkpoint; the fuzzer skips those.
@@ -1314,7 +1506,7 @@ def mob_breed_probe(lab: Lab, name: str, kind: str, a: Tuple[str, str], b: Tuple
         note = "the owner is the helper, who stands in the room" if owner_near else "the owner is not online; such a pet sits down by itself"
     p = Probe(lab, name, 5, note)
     p.setup(*room(4, 4, 4))
-    if kind == "axolotl":
+    if kind in ("axolotl", "nautilus"):
         p.setup("fill ~-4 ~ ~-4 ~4 ~1 ~4 water")
     for tag, x, (mob, extra) in (("a", -0.5, a), ("b", 1.5, b)):
         p.setup(f"summon {mob} ~{x:g} ~ ~0.5 {{Tags:[lp,{tag}],Age:0,InLove:600,PersistenceRequired:1b{',' + extra if extra else ''}}}")
@@ -1540,13 +1732,15 @@ def bat_probes(lab: Lab) -> List[Dict[str, Any]]:
     return out
 
 
-def enchant_probes(lab: Lab) -> List[Dict[str, Any]]:
+def enchant_probes(
+    lab: Lab, shelf_counts: Sequence[int] = (0, 1, 5, 9, 14, 15),
+    items: Sequence[str] = ("diamond_sword", "iron_pickaxe", "bow", "golden_chestplate", "book", "leather_boots", "trident", "fishing_rod", "mace", "crossbow"),
+) -> List[Dict[str, Any]]:
     """One table use per sample. Every sample also enchants, because that is what gives the player a new seed."""
     out = []
     ring = [(x, y, z) for y in (0, 1) for x in range(-2, 3) for z in range(-2, 3) if 2 in (abs(x), abs(z))][:15]
-    items = ("diamond_sword", "iron_pickaxe", "bow", "golden_chestplate", "book", "leather_boots", "trident", "fishing_rod", "mace", "crossbow")
     me = "@a[tag=helper,limit=1]"
-    for i, (shelves, item) in enumerate((s, it) for it in items for s in (0, 1, 5, 9, 14, 15)):
+    for i, (shelves, item) in enumerate((s, it) for it in items for s in shelf_counts):
         p = Probe(lab, f"enchant_{i:02d}", 5, "offers = [cost, clue enchantment, clue level] of the three slots; clicked = the slot (1 to 3); "
                   "an offer with a cost but no clue sells nothing, and the seed then stays the same")
         p.setup("setblock ~ ~ ~ enchanting_table", *(f"setblock ~{x} ~{y} ~{z} bookshelf" for x, y, z in ring[:shelves]),
@@ -1705,7 +1899,7 @@ def section_i(lab: Lab) -> List[Dict[str, Any]]:
             lab.helper.close()
             p.steps.append({"helper": "logs out"})
             p.each_tick(100, {f"{k}_away": q for k, q in reads.items()})
-            lab.helper = Helper(port)
+            lab.helper = Helper(port, lab.helper.game_version)
             p.steps.append({"helper": "logs in"})
             lab.rcon.command(f"tag {HELPER} add helper")
             p.cmd("gamemode creative @a[tag=helper]", "tp @a[tag=helper] ~7.5 ~ ~0.5")
@@ -1728,6 +1922,7 @@ SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
     "g": ("older_mechanics", section_g),
     "h": ("wave23_mechanics", section_h),
     "i": ("pets", section_i),
+    "j": ("rare_cases", section_j),
 }
 
 
@@ -1750,9 +1945,9 @@ def load_golden(path: Path) -> Dict[str, Any]:
     return data
 
 
-def write_section(name: str, probes: List[Dict[str, Any]], player: str) -> Path:
+def write_section(name: str, probes: List[Dict[str, Any]], player: str, summary: Dict[str, Any], game_version: str = GAME_VERSION) -> Path:
     """One probe per line, so that files stay small and diffs stay readable."""
-    head_fields: Dict[str, Any] = {"game_version": GAME_VERSION, "mode": "headed"}
+    head_fields: Dict[str, Any] = {"game_version": game_version, "mode": "headed", **summary}
     if any("read_cells" in step for p in probes for step in p["steps"]):
         head_fields["palette"] = list(PALETTE)
     kinds: Dict[str, int] = {}
@@ -1767,7 +1962,7 @@ def write_section(name: str, probes: List[Dict[str, Any]], player: str) -> Path:
     if player.lower() in text.lower() or str(Path.home()) in text:
         raise RuntimeError("refusing to save: the output contains the player name or a local path")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / f"{name}.json"
+    path = OUT_DIR / f"{name.format(version=game_version)}.json"
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -1780,12 +1975,14 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=25565)
     ap.add_argument("--rcon-port", type=int, default=25575)
+    ap.add_argument("--game-version", default=GAME_VERSION, help="the version that the server and the client run")
     ap.add_argument("--rcon-password-file", type=Path, help="default: the SDK's default password")
     ap.add_argument("--no-helper", action="store_true", help="skip the probes that need the Mineflayer helper player")
     args = ap.parse_args()
 
     auth = {"password": args.rcon_password_file.read_text().strip()} if args.rcon_password_file else {}
     rcon = LongRcon(host=args.host, port=args.rcon_port, **auth)
+    rcon.game_version = args.game_version
     rcon.connect()
     helper: Optional[Helper] = None
     lab: Optional[Lab] = None
@@ -1796,7 +1993,7 @@ def main() -> int:
         rcon.command("tick rate 1000")
         rcon.command("tick freeze")
         if not args.no_helper:
-            helper = Helper(args.port)
+            helper = Helper(args.port, args.game_version)
             rcon.command(f"tag {HELPER} add helper")
             rcon.command(f"gamemode creative {HELPER}")
         lab = Lab(rcon, player, RedstoneEngine().start(), helper)
@@ -1805,9 +2002,10 @@ def main() -> int:
         for key in args.sections:
             name, run = SECTIONS[key]
             t = time.time()
+            lab.summary = {}
             probes = run(lab)
             lab.check_headed()
-            path = write_section(name, probes, player)
+            path = write_section(name, probes, player, lab.summary, args.game_version)
             print(f"section {key}: {len(probes)} probes, {path.stat().st_size} bytes, {time.time() - t:.0f} s", flush=True)
     finally:
         if helper:

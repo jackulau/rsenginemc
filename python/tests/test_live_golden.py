@@ -52,7 +52,8 @@ class LiveGoldenTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.engine = RedstoneEngine().start()
         cls.files = {p.stem: load_golden(p) for p in sorted(GOLDEN.glob("*.json"))}
-        cls.probes = {p["name"]: p for f in cls.files.values() for p in f["probes"]}
+        # versions_<version>.json holds other game versions; the tests below replay Java 1.21.4
+        cls.probes = {p["name"]: p for name, f in cls.files.items() if not name.startswith("versions_") for p in f["probes"]}
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -108,7 +109,8 @@ class LiveGoldenTests(unittest.TestCase):
 
     def test_every_recording_was_headed(self) -> None:
         for name, data in self.files.items():
-            self.assertEqual((data["mode"], data["game_version"]), ("headed", "1.21.4"), name)
+            version = name.removeprefix("versions_") if name.startswith("versions_") else "1.21.4"
+            self.assertEqual((data["mode"], data["game_version"]), ("headed", version), name)
         self.assertGreaterEqual(len(self.probes), 845)
 
     def test_quirks_and_templates(self) -> None:

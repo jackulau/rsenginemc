@@ -35,6 +35,7 @@ from rsforge import (
     show_title,
     wait_for_headed_client,
 )
+from rsforge.export import to_minecraft_blockstate
 from rsforge.mc_server import deploy_circuit, set_live_input, tick_step_and_sync
 
 DIRS = ["north", "east", "south", "west"]
@@ -550,6 +551,166 @@ def generate_random_chaos_circuit(seed: int, w: int = 5, d: int = 4) -> Tuple[Di
         ({"A": 0, "B": 0}, 16),
     ]
     return b.build(), steps
+
+
+# One weighted list of blocks per feature. Each entry is (weight, maker); a maker gets the random source.
+def _slab(r: random.Random) -> Dict[str, Any]:
+    return {"type": r.choice(["oak_slab", "stone_brick_slab"]), "props": {"type": r.choice(["top", "bottom", "double"])}}
+
+
+def _stairs(r: random.Random) -> Dict[str, Any]:
+    return {"type": r.choice(["oak_stairs", "stone_brick_stairs"]), "props": {"facing": r.choice(DIRS), "half": r.choice(["top", "bottom"])}}
+
+
+def _hopper(r: random.Random) -> Dict[str, Any]:
+    return {"type": "hopper", "facing": r.choice(["down", "down", *DIRS]), "items": 0, "cooldown": 0, "locked": False}
+
+
+def _piston(r: random.Random) -> Dict[str, Any]:
+    return {"type": r.choice(["sticky_piston", "sticky_piston", "piston"]), "facing": r.choice(["east", "up", "north", "south"]), "extended": False}
+
+
+def _wet(r: random.Random) -> Dict[str, Any]:
+    blk = r.choice([_slab(r), _stairs(r), {"type": "oak_fence"}, {"type": "cobblestone_wall"}, {"type": "iron_bars"},
+                    {"type": "sculk_sensor"}, {"type": "trapdoor", "open": False}, {"type": "rail", "kind": "powered", "axis": "east_west"}])
+    if blk.get("props", {}).get("type") == "double":
+        blk["props"]["type"] = "bottom"
+    return dict(blk, waterlogged=True)
+
+
+def _of(*kinds: str) -> Any:
+    return lambda r: {"type": r.choice(kinds)}
+
+
+FEATURES: Dict[str, List[Tuple[float, Any]]] = {
+    "shapes": [(3, _slab), (3, _stairs), (2, _of("glass", "tinted_glass", "red_stained_glass")), (2, _of("cobblestone_wall", "oak_fence", "iron_bars")), (1, lambda r: {"type": "oak_leaves", "props": {"persistent": "true"}})],
+    "sticky": [(4, _piston), (4, _of("slime", "honey")), (1, _of("glazed_terracotta", "solid", "obsidian")), (1, lambda r: {"type": "observer", "facing": r.choice([*DIRS, "up"]), "powered": False})],
+    "hoppers": [(4, _hopper), (2, _of("barrel", "chest")), (1, lambda r: {"type": "dropper", "facing": r.choice([*DIRS, "up"]), "items": 0, "triggered": False}), (2, lambda r: {"type": "comparator", "facing": r.choice(DIRS), "mode": r.choice(["compare", "subtract"])})],
+    "rails": [(1, _of("solid", "glass")), (2, lambda r: {"type": "comparator", "facing": r.choice(DIRS), "mode": r.choice(["compare", "subtract"])})],
+    "lecterns": [(3, lambda r: {"type": "container", "kind": "lectern", "signal": r.randint(0, 15)}), (3, lambda r: {"type": "comparator", "facing": r.choice(DIRS), "mode": r.choice(["compare", "subtract"])}), (1, _of("solid", "target"))],
+    "sculk": [(3, lambda r: {"type": r.choice(["sculk_sensor", "sculk_sensor", "calibrated_sculk_sensor"]), "facing": r.choice(DIRS)}), (2, _piston), (2, lambda r: {"type": "trapdoor", "open": False}), (1, lambda r: {"type": "note_block", "powered": False, "note": 0}), (1, lambda r: {"type": "comparator", "facing": r.choice(DIRS), "mode": "compare"})],
+    "bulbs": [(6, lambda r: {"type": r.choice(["copper_bulb", "copper_bulb", "waxed_oxidized_copper_bulb", "waxed_exposed_copper_bulb"]), "lit": False, "powered": False}), (2, lambda r: {"type": "observer", "facing": r.choice([*DIRS, "up"]), "powered": False}), (2, lambda r: {"type": "comparator", "facing": r.choice(DIRS), "mode": r.choice(["compare", "subtract"])})],
+    "crafters": [(4, lambda r: {"type": "container", "kind": "crafter", "signal": 0}), (2, lambda r: {"type": "comparator", "facing": r.choice(DIRS), "mode": "compare"}), (1, _hopper), (1, _of("barrel"))],
+    "waterlogged": [(3, _wet), (2, _slab), (1, _of("glass", "oak_fence"))],
+}
+FEATURE_STURDY = STURDY_TYPES | {"barrel", "red_stained_glass", "tinted_glass", "note_block", "observer", "slime", "glazed_terracotta", "waxed_oxidized_copper_bulb", "waxed_exposed_copper_bulb"}
+
+
+def _dust_can_stand_on(b: Dict[str, Any]) -> bool:
+    props = b.get("props", {})
+    return b["type"] in FEATURE_STURDY or props.get("type") in ("top", "double") or props.get("half") == "top" or b.get("kind") == "crafter"
+
+
+def generate_random_feature_circuit(feature: str, seed: int, w: int = 5, d: int = 4) -> Tuple[Dict[str, Any], List[Tuple[Dict[str, int], int]]]:
+    """Random wiring around the blocks of one feature (see FEATURES), on an obsidian floor and driven by two inputs.
+
+    Containers come with items in `inventories`, carts are in `entities`."""
+    rng = random.Random(f"{feature}_{seed}")
+    b = CircuitBuilder(f"{feature}_{seed}")
+    grid: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+
+    def place(x: int, y: int, z: int, blk: Dict[str, Any]) -> None:
+        b.set(x, y, z, blk)
+        grid[(x, y, z)] = blk
+
+    for x in range(-1, w + 2):
+        for z in range(-1, d + 2):
+            b.obsidian(x, 0, z)
+    if feature == "waterlogged":  # a basin, so that the water stays inside
+        for x in range(-1, w + 1):
+            for z in range(-1, d + 1):
+                if x in (-1, w) or z in (-1, d):
+                    b.obsidian(x, 1, z)
+                    b.obsidian(x, 2, z)
+    analog = feature == "lecterns"
+    for name, z in (("A", 0), ("B", d - 1)):
+        place(0, 1, z, {"type": "container", "kind": "lectern", "signal": 0} if analog else {"type": "lever", "attached": "down", "powered": False})
+        b.input_port(name, 0, 1, z, kind="analog" if analog else "digital")
+
+    carts = []
+    if feature == "rails":
+        z = rng.choice([1, 2])
+        for x in range(-1, w + 2):
+            kind = rng.choice(["powered", "powered", "normal", "detector", "activator"])
+            end = x in (-1, w + 1)
+            place(x, 1, z, {"type": "solid"} if end else {"type": "rail", "kind": kind, "axis": "east_west", "powered": False})
+        carts = [{"type": "minecart", "variant": rng.choice(["rideable", "rideable", "chest"]), "axis": "east_west",
+                  "pos": [rng.randrange(w) + 0.5, 1.0625, z + 0.5], "vel": [rng.choice([0.0, 0.1, -0.2]), 0.0, 0.0]}]
+
+    weights, makers = zip(*FEATURES[feature])
+
+    def wire(r: random.Random) -> Dict[str, Any]:
+        return r.choice([
+            {"type": "dust"}, {"type": "dust"}, {"type": "dust"},
+            {"type": "repeater", "facing": r.choice(["east", "east", "north", "south"]), "delay": r.randint(1, 4)},
+            {"type": "torch", "attached": "down", "lit": True}, {"type": "lamp", "lit": False}])
+
+    for x in range(w):
+        for z in range(d):
+            r = rng.random()
+            if (x, 1, z) not in grid and r > 0.2:
+                place(x, 1, z, wire(rng) if r < 0.58 or x == 0 else rng.choices(makers, weights)[0](rng))
+    for x in range(1, w):
+        for z in range(d):
+            below, r = grid.get((x, 1, z)), rng.random()
+            if below is None or r > 0.4:
+                continue
+            if _dust_can_stand_on(below):
+                place(x, 2, z, wire(rng) if r < 0.28 else rng.choices(makers, weights)[0](rng))
+            elif below["type"] in ("hopper", "chest", "dust") and r < 0.15:
+                blk = rng.choices(makers, weights)[0](rng)
+                if blk["type"] not in ("comparator", "rail"):  # these fall off
+                    place(x, 2, z, blk)
+
+    circuit = b.build()
+    inventories = []
+    for pos, blk in grid.items():
+        size = {"hopper": 5, "barrel": 27, "chest": 27, "dropper": 9, "crafter": 9}.get(blk.get("kind", blk["type"]))
+        if size is None or rng.random() < 0.3:
+            continue
+        slots, locked = [], 0
+        if size == 9 and blk["type"] == "container":  # crafter: some slots filled, some locked, sometimes a recipe
+            item = rng.choice(["iron_ingot", "stick", "redstone", "oak_log"])
+            slots = [{"slot": i, "item": item, "count": rng.randint(1, 3)} for i in range(9) if rng.random() < 0.25]
+        else:
+            item = rng.choice(["cobblestone", "redstone", "ender_pearl"])
+            slots = [{"slot": 0, "item": item, "count": rng.randint(1, 16)}]
+            locked = sum(1 << i for i in range(9) if i not in [s["slot"] for s in slots] and rng.random() < 0.2)
+        if slots:
+            inventories.append({"pos": list(pos), "size": size, "slots": slots, **({"locked_slots": locked} if locked else {})})
+    if inventories:
+        circuit["inventories"] = inventories
+    if carts:
+        circuit["entities"] = carts
+
+    if analog:
+        return circuit, [({"A": rng.randint(1, 15)}, 20), ({"B": rng.randint(1, 15)}, 20), ({"A": rng.randint(0, 15)}, 20), ({"A": 0, "B": 0}, 20)]
+    hold = 60 if feature == "sculk" else 20
+    return circuit, [({"A": 1}, hold), ({"A": 0}, 3), ({"A": 1}, 2), ({"A": 0}, hold), ({"B": 1}, hold), ({"A": 1}, hold), ({"A": 0, "B": 0}, hold)]
+
+
+def compare_states(rs_blocks: List[Dict[str, Any]], cells: Dict[Tuple[int, int, int], Tuple[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Compare the block id and every block state that the engine keeps, in every cell of `cells` above the floor."""
+    rs_map = {tuple(b["pos"]): b for b in rs_blocks}
+    diffs = []
+    for pos, (mname, mprops) in sorted(cells.items()):
+        if pos[1] < 1:
+            continue
+        blk = rs_map.get(pos, {"type": "air"})
+        name, _, tail = to_minecraft_blockstate(blk).removeprefix("minecraft:").partition("[")
+        props = dict(kv.split("=") for kv in tail.rstrip("]").split(",") if kv)
+        game = {k: str(v).lower() for k, v in mprops.items()}
+        if "waterlogged" in game:
+            props.setdefault("waterlogged", "false")
+        # The engine does not say whether a crafter was triggered, nor whether a silent sensor is cooling down.
+        for k in ("triggered", "crafting") if name == "crafter" else ("sculk_sensor_phase", "distance"):
+            props.pop(k, None)
+        if name in ("moving_piston", "piston_head"):
+            props.pop("type", None)
+        both = {k: v for k, v in props.items() if k in game}
+        if name != mname.replace("cave_air", "air") or any(game[k] != v for k, v in both.items()):
+            diffs.append({"pos": list(pos), "rs": {"name": name, **both}, "mc": {"name": mname, **{k: game[k] for k in (both if name == mname else game)}}})
+    return diffs
 
 
 def main() -> None:

@@ -5,9 +5,9 @@ const mineflayer = require('mineflayer');
 const { Vec3 } = require('vec3');
 const readline = require('readline');
 
-const [port, username] = process.argv.slice(2);
+const [port, username, version] = process.argv.slice(2);
 const say = (o) => process.stdout.write(JSON.stringify(o) + '\n');
-const bot = mineflayer.createBot({ host: '127.0.0.1', port: Number(port), username, version: '1.21.4', auth: 'offline', physicsEnabled: false });
+const bot = mineflayer.createBot({ host: '127.0.0.1', port: Number(port), username, version, auth: 'offline', physicsEnabled: false });
 let enchantments = []; // names in the order of the numbers the game uses in its messages
 bot._client.on('registry_data', (p) => { if (p.id === 'minecraft:enchantment') enchantments = p.entries.map((e) => e.key); });
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -18,6 +18,9 @@ const seen = async (type) => {
   return nearest(type);
 };
 const nearest = (name) => bot.nearestEntity((e) => e.name === name);
+let sounds = [];
+bot.on('soundEffectHeard', (name) => sounds.push(name));
+bot.on('hardcodedSoundEffectHeard', (id) => sounds.push((bot.registry.sounds[id] || { name: String(id) }).name));
 
 const actions = {
   // Names and properties of every block in a box, in x, y, z order.
@@ -88,7 +91,8 @@ const actions = {
       await put('lapis_lazuli', 1);
       await put(item, 0);
       await pause(80);
-      const offers = [0, 1, 2].map((i) => [data[i], enchantments[data[4 + i]] || null, data[7 + i]]);
+      const clue = (n) => enchantments[n] || (n >= 0 && bot.registry.enchantments[n] && 'minecraft:' + bot.registry.enchantments[n].name) || null;
+      const offers = [0, 1, 2].map((i) => [data[i], clue(data[4 + i]), data[7 + i]]);
       const seed = data[3];
       let clicked = slot;
       while (clicked > 0 && !offers[clicked - 1][0]) clicked--;
@@ -109,6 +113,30 @@ const actions = {
   },
   async mount({ type }) {
     bot.mount(await seen(type));
+    await pause(50);
+    return true;
+  },
+  // What the game tells clients about every mob of a type: [x, y, z, value of a metadata field that commands cannot read].
+  async metadata({ type, key }) {
+    await pause(40);
+    const index = bot.registry.entitiesByName[type].metadataKeys.indexOf(key);
+    return Object.values(bot.entities).filter((e) => e.name === type).map((e) => [e.position.x, e.position.y, e.position.z, e.metadata[index]]);
+  },
+  // Names of the sounds heard since the last call.
+  async sounds() {
+    await pause(40);
+    const heard = sounds;
+    sounds = [];
+    return heard;
+  },
+  // The jump key with a full charge while riding.
+  async riding_jump() {
+    bot._client.write('entity_action', { entityId: bot.entity.id, actionId: 'start_riding_jump', jumpBoost: 100 });
+    await pause(50);
+    return true;
+  },
+  async dismount() {
+    bot.dismount();
     await pause(50);
     return true;
   },
