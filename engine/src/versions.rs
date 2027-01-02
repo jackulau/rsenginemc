@@ -142,14 +142,22 @@ impl MinecraftVersion {
         )
     }
 
-    /// How far above the bottom of its cell a falling block starts. It is 0.98 tall, and older versions put it in the
-    /// middle. (Recorded on 1.16.5 and on 1.20.4; 1.17 is filed under `Java1_16`.)
+    /// How far above the bottom of its cell a falling block starts. It is 0.98 tall, and from 1.11 to 1.17 the game put
+    /// it in the middle. (Recorded on 1.8.9, 1.12.2, 1.16.5 and 1.20.4; 1.17 is filed under `Java1_16`.)
     pub const fn falling_block_lift(self) -> f64 {
-        if self.goals_every_second_tick() || self.is_bedrock() {
-            0.0
-        } else {
-            0.01
+        match self {
+            MinecraftVersion::Java1_11 | MinecraftVersion::Java1_13 | MinecraftVersion::Java1_16 => 0.01,
+            _ => 0.0,
         }
+    }
+
+    /// From 12 blocks a pet teleports to its owner at once. In older versions it did so only if it found no way.
+    /// (Recorded on 1.8.9, 1.12.2 and 1.16.5; nothing in between.)
+    pub const fn pets_walk_from_afar(self) -> bool {
+        matches!(
+            self,
+            MinecraftVersion::JavaBeta1_7 | MinecraftVersion::Java1_5 | MinecraftVersion::Java1_8 | MinecraftVersion::Java1_11
+        )
     }
 
     /// How far something must reach into the cell of a pressure plate to press it. Recorded on 1.21.4; the value for

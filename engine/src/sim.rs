@@ -14472,7 +14472,7 @@ impl Simulator {
                 }
             }
             let blk = get_block(blocks, pos);
-            let Some(sup_dir) = blk.support_dir() else {
+            let Some(sup_dir) = blk.support_dir_in(rules) else {
                 return false;
             };
             let sup_blk = get_block(blocks, pos.offset(sup_dir));
@@ -14485,6 +14485,11 @@ impl Simulator {
                             "jungle_log" | "stripped_jungle_log" | "jungle_wood" | "stripped_jungle_wood"
                         )
                 )
+            } else if matches!(blk, Block::Custom { id, .. } if id.ends_with("_trapdoor")) {
+                // Slabs and stairs hold a trapdoor as well, whichever way they stand.
+                sup_blk.has_sturdy_face_in(sup_dir.opposite(), rules)
+                    || sup_blk.kind_name().ends_with("slab")
+                    || sup_blk.kind_name().ends_with("stairs")
             } else if sup_dir == Dir::Down {
                 if matches!(blk, Block::Torch { .. }) {
                     sup_blk.has_center_top_in(rules)

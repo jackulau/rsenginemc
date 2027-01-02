@@ -356,6 +356,8 @@ def _region(pos: Sequence[float]) -> str:
 
 
 def verdict(row: Dict[str, Any], base: Dict[str, Any]) -> str:
+    if base["working_seeds"] == 0:
+        return "no farm"
     if row["working_seeds"] == 0:
         return "breaks"
     if row["working_seeds"] < base["working_seeds"]:
@@ -365,15 +367,18 @@ def verdict(row: Dict[str, Any], base: Dict[str, Any]) -> str:
     return "no change"
 
 
-def run_sweep(hours: float, seeds: Sequence[int], depth: Optional[int], count: int, distances: Sequence[int], jobs: int) -> Dict[str, Any]:
-    """Farm (and hall, if `depth` is given) without decoration, then every kind, direction and distance."""
+def run_sweep(hours: float, runs: int, depth: Optional[int], count: int, distances: Sequence[int], jobs: int) -> Dict[str, Any]:
+    """Farm (and hall, if `depth` is given) without decoration, then every kind, direction and distance.
+
+    Only seeds whose undecorated farm works are used: the question is what breaks a working farm.
+    """
     def scene() -> CircuitBuilder:
         return build_farm() if depth is None else add_trading_hall(build_farm(), depth)
 
     cases = [None, *((k, d, n) for k in SWEEP_KINDS for d in SWEEP_DIRECTIONS for n in distances)]
     engines: "Queue[RedstoneEngine]" = Queue()
 
-    def one(case: Optional[Tuple[str, str, int]]) -> Dict[str, Any]:
+    def one(case: Optional[Tuple[str, str, int]], seeds: Sequence[int]) -> Dict[str, Any]:
         farm = scene()
         if case:
             add_decoration(farm, case[0], case[2], case[1], count)
@@ -388,12 +393,15 @@ def run_sweep(hours: float, seeds: Sequence[int], depth: Optional[int], count: i
         for e in pool:
             engines.put(e)
         with ThreadPoolExecutor(jobs) as threads:
-            base, *rows = threads.map(one, cases)
+            tried = [(s, threads.submit(one, None, [s])) for s in range(1, 4 * runs + 1)]
+            works = [s for s, r in tried if r.result()["working_seeds"]]
+            seeds = works[:runs] or [s for s, _ in tried][:runs]
+            base, *rows = threads.map(lambda case: one(case, seeds), cases)
     finally:
         for e in pool:
             e.close()
     table = [{"kind": k, "direction": d, "distance": n, **r, "verdict": verdict(r, base)} for (k, d, n), r in zip(cases[1:], rows)]
-    return {"hours": hours, "hall_depth": depth, "decorations": count, "baseline": base, "rows": table}
+    return {"hours": hours, "hall_depth": depth, "decorations": count, "orders_that_work": [len(works), len(tried)], "baseline": base, "rows": table}
 
 
 def format_table(report: Dict[str, Any]) -> str:
@@ -404,6 +412,7 @@ def format_table(report: Dict[str, Any]) -> str:
 
     hall = "no trading hall" if report["hall_depth"] is None else f"trading hall {report['hall_depth']} blocks below"
     lines = [f"Bedrock iron farm, {hall}, {report['decorations']} decorations, {report['hours']} h a run",
+             "Works without decoration in {} of {} villager orders; only those are used below.".format(*report["orders_that_work"]),
              f"{'':<38} {'platform':>8} {'elsewhere':>9} {'iron':>7} {'works':>8} verdict    why not", line("without decoration", report["baseline"])]
     return "\n".join(lines + [line(f"{r['kind']} {r['direction']} {r['distance']}", r) for r in report["rows"]])
 
@@ -419,7 +428,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", dest="as_json", action="store_true")
     a = parser.parse_args(argv)
     distances, seeds = ((0, 32, 64, 96, 128), 2) if a.quick else (SWEEP_DISTANCES, a.seeds)
-    report = run_sweep(a.hours, range(1, seeds + 1), a.depth, a.count, distances, a.jobs)
+    report = run_sweep(a.hours, seeds, a.depth, a.count, distances, a.jobs)
     print(json.dumps(report, indent=2) if a.as_json else format_table(report))
     return 0
 

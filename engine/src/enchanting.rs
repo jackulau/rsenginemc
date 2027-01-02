@@ -124,6 +124,22 @@ fn since(id: &str) -> MinecraftVersion {
     }
 }
 
+/// The number of an enchantment before 1.13.
+fn old_number(id: &str) -> u32 {
+    const ARMOR: [&str; 9] = [
+        "protection", "fire_protection", "feather_falling", "blast_protection", "projectile_protection", "respiration",
+        "aqua_affinity", "thorns", "depth_strider",
+    ];
+    const SWORD: [&str; 7] = ["sharpness", "smite", "bane_of_arthropods", "knockback", "fire_aspect", "looting", "sweeping_edge"];
+    const DIGGER: [&str; 4] = ["efficiency", "silk_touch", "unbreaking", "fortune"];
+    const BOW: [&str; 4] = ["power", "punch", "flame", "infinity"];
+    const ROD: [&str; 2] = ["luck_of_the_sea", "lure"];
+    [(0, &ARMOR[..]), (16, &SWORD), (32, &DIGGER), (48, &BOW), (61, &ROD)]
+        .iter()
+        .find_map(|(first, ids)| ids.iter().position(|&i| i == id).map(|n| first + n as u32))
+        .unwrap_or(u32::MAX)
+}
+
 /// `enchantable` component: how well an item takes enchantments. `None` = the table refuses it.
 pub fn enchantability(item: &str, version: MinecraftVersion) -> Option<i32> {
     match item {
@@ -238,21 +254,36 @@ fn roll_enchants(
         .iter()
         .filter(|e| version >= since(e.id) && (item == "book" || (takes(e.on, item, version) && !(e.id == "sweeping_edge" && item.ends_with("_spear")))))
         .filter_map(|e| {
+            // Protections reached further up before 1.9.
+            let wider = match e.id {
+                "protection" | "projectile_protection" if version <= MinecraftVersion::Java1_8 => 9,
+                "fire_protection" | "feather_falling" | "blast_protection" if version <= MinecraftVersion::Java1_8 => 4,
+                _ => 0,
+            };
             (1..=max_level_of(e.id))
                 .rev()
                 .find(|&l| {
-                    power >= enchant_min_cost(e.id, l) as i32 && power <= e.max_base + e.max_step * (l as i32 - 1)
+                    power >= enchant_min_cost(e.id, l) as i32 && power <= e.max_base + wider + e.max_step * (l as i32 - 1)
                 })
                 .map(|l| (e.id, l, e.weight))
         })
         .collect();
+    if version <= MinecraftVersion::Java1_8 {
+        // A hash map by number: 16 buckets, doubled when it is three quarters full, lower numbers first in each.
+        let buckets = if open.len() > 24 { 64 } else if open.len() > 12 { 32 } else { 16 };
+        open.sort_by_key(|e| (old_number(e.0) % buckets, old_number(e.0)));
+    }
     let mut out: Vec<(&'static str, u8)> = Vec::new();
     out.extend(pick(rng, &open));
     while !out.is_empty() && rng.next_int(50) <= power {
         let last = out[out.len() - 1].0;
         open.retain(|e| compatible_ids(e.0, last));
-        let Some(next) = pick(rng, &open) else { break };
-        out.push(next);
+        match pick(rng, &open) {
+            Some(next) => out.push(next),
+            // Before 1.9 the game kept rolling with nothing left to add, which moves the clue.
+            None if version <= MinecraftVersion::Java1_8 => {}
+            None => break,
+        }
         power /= 2;
     }
     if item == "book" && out.len() > 1 {
@@ -261,10 +292,10 @@ fn roll_enchants(
     out
 }
 
-/// True when the roll itself matches the game: Java 1.9 and later. Older versions shuffle the list or the seed,
+/// True when the roll itself matches the game: Java 1.8 and later. Before that the player had no fixed seed,
 /// and Bedrock's generator is another one; there the costs and odds hold but not each single result.
 pub fn rolls_match_game(version: MinecraftVersion) -> bool {
-    (MinecraftVersion::Java1_11..=MinecraftVersion::Java26_1).contains(&version)
+    (MinecraftVersion::Java1_8..=MinecraftVersion::Java26_1).contains(&version)
 }
 
 /// The three offers for `item` with a player's enchantment seed (`XpSeed`) and a number of powering bookshelves.

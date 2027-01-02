@@ -241,7 +241,7 @@ impl Simulator {
         }
         let home = Pos::new(owner[0].floor() as i32, owner[1].floor() as i32, owner[2].floor() as i32);
         self.entity_meta.entry(id).or_default().walk_target = Some(home);
-        if d2 >= TELEPORT * TELEPORT {
+        if d2 >= TELEPORT * TELEPORT && !(self.rules.version.pets_walk_from_afar() && self.pet_can_come_closer(idx, owner)) {
             if !walking || age % 2 == 0 {
                 self.teleport_to_owner(idx, home, mob == MobKind::Parrot);
             }
@@ -256,14 +256,31 @@ impl Simulator {
         self.stroll(idx, to, speed, near);
     }
 
+    /// Is there room for the pet one step nearer to its owner, or is it a parrot? Stands in for the game's search for a path.
+    fn pet_can_come_closer(&self, idx: usize, owner: [f64; 3]) -> bool {
+        let ent = &self.entities[idx];
+        if ent.mob_kind() == Some(MobKind::Parrot) {
+            return true;
+        }
+        let feet = ent.block_pos();
+        let height = |p: Pos| get_block(&self.blocks, p).collision_aabb_in(&self.blocks, p).map_or(0.0, |b| b.1[1]);
+        let goal = [owner[0].floor() as i32, owner[2].floor() as i32];
+        Dir::HORIZONTAL.iter().map(|&d| feet.offset(d)).any(|to| {
+            let nearer = (to.x - goal[0]).abs() + (to.z - goal[1]).abs() < (feet.x - goal[0]).abs() + (feet.z - goal[1]).abs();
+            let up = to.offset(Dir::Up);
+            nearer && height(up) == 0.0 && (height(to) <= 1.0) && (1..=3).any(|n| height(to.add(0, 1 - n, 0)) > 0.0)
+        })
+    }
+
     /// Speeds up as in the 1.21.4 recordings: to 0.088 blocks per tick, a block above the ground, and down near the owner.
     fn fly_to_owner(&mut self, idx: usize, owner: [f64; 3]) {
         // 0.0877 up to 1.21.4, 0.0895 on 26.1.
         let top_speed = 0.0877 / 0.98 * self.walk_drag();
+        let least = if self.rules.version.pets_walk_from_afar() { 0.007 } else { 0.029 };
         let ent = &mut self.entities[idx];
         let d = [owner[0] - ent.pos[0], owner[2] - ent.pos[2]];
         let flat = crate::detmath::hypot(d[0], d[1]);
-        let speed = (crate::detmath::hypot(ent.vel[0], ent.vel[2]) + top_speed * 0.09).clamp(0.029, top_speed);
+        let speed = (crate::detmath::hypot(ent.vel[0], ent.vel[2]) + top_speed * 0.09).clamp(least, top_speed);
         if flat > 1e-6 {
             (ent.vel[0], ent.vel[2]) = (d[0] / flat * speed, d[1] / flat * speed);
         }
@@ -363,7 +380,17 @@ impl Simulator {
             }
             _ => {}
         }
-        self.spawn_baby(mob, pos, hp, meta);
+        // Recorded on 1.8.9, 1.12.2 and 1.16.5: a pup was born with the health of a wild one, and rabbits had more.
+        let version = self.rules.version;
+        if mob == MobKind::Rabbit && version <= MinecraftVersion::Java1_8 {
+            hp = 10.0;
+        }
+        let id = self.spawn_baby(mob, pos, hp, meta);
+        if mob == MobKind::Wolf && version.pets_walk_from_afar() {
+            if let Some(EntityKind::Mob { health, .. }) = self.entities.iter_mut().find(|e| e.id == id).map(|e| &mut e.kind) {
+                *health = mob.max_health();
+            }
+        }
     }
 
     pub(super) fn spawn_baby(&mut self, mob: MobKind, pos: [f64; 3], hp: f32, meta: EntityMeta) -> u32 {

@@ -2290,10 +2290,6 @@ impl Block {
     pub fn breaks_when_pushed_in(&self, rules: VersionRules) -> bool {
         match self {
             Block::Trapdoor { .. } => rules.trapdoor_breaks_when_pushed,
-            Block::Rail { .. } => matches!(
-                rules.version,
-                MinecraftVersion::JavaBeta1_7 | MinecraftVersion::Java1_5 | MinecraftVersion::Java1_8
-            ),
             Block::Container {
                 kind: ContainerKind::ShulkerBox,
                 ..
@@ -2397,6 +2393,8 @@ impl Block {
                     Some(("snowball", layers))
                 }
                 "dragon_egg" => Some(("dragon_egg", 1)),
+                "iron_trapdoor" => Some(("iron_trapdoor", 1)),
+                "oak_trapdoor" => Some(("oak_trapdoor", 1)),
                 "scaffolding" => Some(("scaffolding", 1)),
                 "cocoa" => {
                     let age = props.get("age").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
@@ -2504,6 +2502,16 @@ impl Block {
                         && props.get("type").map(|s| s.as_str()) != Some("top"))
             }
             _ => false,
+        }
+    }
+
+    /// `support_dir`, and before 1.9 a trapdoor too: it breaks without the block its hinge hangs on.
+    pub fn support_dir_in(&self, rules: VersionRules) -> Option<Dir> {
+        match self {
+            Block::Custom { id, props, .. } if rules.trapdoor_breaks_when_pushed && id.ends_with("_trapdoor") => {
+                props.get("facing").and_then(|s| Dir::from_str(s)).map(Dir::opposite)
+            }
+            _ => self.support_dir(),
         }
     }
 

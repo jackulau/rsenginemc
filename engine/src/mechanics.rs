@@ -463,13 +463,7 @@ impl FastCell {
                     RailKind::Detector => 2,
                     RailKind::Activator => 3,
                 };
-                let brk = matches!(
-                    rules.version,
-                    MinecraftVersion::JavaBeta1_7 | MinecraftVersion::Java1_5 | MinecraftVersion::Java1_8
-                );
-                let f = FC_BIT_PISTON_MOVABLE
-                    | FC_BIT_DEPENDENT
-                    | if brk { FC_BIT_PISTON_BREAKS } else { FC_BIT_PISTON_PULLABLE };
+                let f = FC_BIT_PISTON_MOVABLE | FC_BIT_DEPENDENT | FC_BIT_PISTON_PULLABLE;
                 Self::pack(FC_RAIL, 0, 0, if *powered { FC_BIT_B0 } else { 0 }, sub, f)
             }
             Block::PressurePlate { power, .. } => Self::pack(FC_PLATE, 0, *power & 15, 0, 0, BREAKABLE_DEP),
@@ -682,7 +676,7 @@ impl FastCell {
                 } else if id == "honey_block" {
                     flags |= FC_BIT_HONEY_STICKY;
                 }
-                if blk.support_dir().is_some() {
+                if blk.support_dir_in(rules).is_some() {
                     flags |= FC_BIT_DEPENDENT;
                 }
                 // Wave 19 Perf: O(1) first-byte filter covering 100% of `Block::analog_output()` custom IDs!

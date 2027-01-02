@@ -57,8 +57,20 @@ RARE_BUT_DIFFERENT: Dict[str, str] = {
 }
 
 
+# Enchantments by number, as items stored them before 1.13.
+OLD_NUMBERS = {
+    first + n: "minecraft:" + name
+    for first, names in (
+        (0, "protection fire_protection feather_falling blast_protection projectile_protection respiration aqua_affinity thorns depth_strider"),
+        (16, "sharpness smite bane_of_arthropods knockback fire_aspect looting sweeping_edge"),
+        (32, "efficiency silk_touch unbreaking fortune"), (48, "power punch flame infinity"), (61, "luck_of_the_sea lure"))
+    for n, name in enumerate(names.split())
+}
+
+
 class LiveGoldenTests(unittest.TestCase):
     version = "java_1_21_4"
+    observers_pulse_when_placed = False
     engine: RedstoneEngine
     probes: Dict[str, Dict[str, Any]]
 
@@ -145,6 +157,8 @@ class LiveGoldenTests(unittest.TestCase):
             if not probe["name"].startswith(prefix) or probe["name"] in skip:
                 continue
             circuit, seen, steps, settle = probe["setup"][0]["deploy_circuit"], iter(probe["observed"]["cells"]), [], None
+            if self.observers_pulse_when_placed:
+                circuit = {**circuit, "blocks": [{**b, "powered": True} if b["type"] == "observer" else b for b in circuit["blocks"]]}
             kind, contents = probe["name"].split("_")[1], iter(probe["observed"].get("contents", ()))
             inputs: Dict[str, int] = {}
             for s in probe["steps"]:
@@ -165,6 +179,8 @@ class LiveGoldenTests(unittest.TestCase):
                         blocks = eng["final_circuit"]["blocks"]
                         if kind == "static":
                             bad = fuzz.compare_all_cells(blocks, snap, (0, 0, 0))
+                            if "repeater" in self.files[recording].get("states_not_stored", ()):  # its `locked`, before 1.13
+                                bad = [b for b in bad if set(b["rs"]) != {"powered", "locked"} or b["rs"]["powered"] != b["mc"]["powered"]]
                         elif kind in fuzz.FEATURES:
                             game = {at: "air" for at in (tuple(b["pos"]) for b in (*circuit["blocks"], *blocks))} | snap.cells
                             states = {at: _parse_state(text) for at, text in game.items()}
@@ -605,7 +621,7 @@ class LiveGoldenTests(unittest.TestCase):
                 result = o["result"] or {}
                 levels = (result.get("minecraft:enchantments") or result.get("minecraft:stored_enchantments") or {}).get("levels")
                 old = result.get("Enchantments") or result.get("StoredEnchantments") or []  # before 1.20.5
-                levels = levels or {renamed.get(e["id"], e["id"]): e["lvl"] for e in old}
+                levels = levels or {OLD_NUMBERS.get(e["id"]) or renamed.get(e["id"], e["id"]): e["lvl"] for e in old}
                 if levels:
                     self.assertEqual({"minecraft:" + e["id"]: e["level"] for e in offers[o["clicked"] - 1]["enchants"]}, levels)
 

@@ -17,6 +17,9 @@ SAME_TEST = ("test_enchanting_table", "test_conduit_hits_drowned", "test_camel_g
 DIFFERENT = {"fuzz_dynamic_5014": base.PLACED, "fuzz_hoppers_5010": base.PLACED, "fuzz_sticky_5018": base.PLACED}
 # The command that filled the hopper woke no comparator, so the one behind it stays dark in the recording.
 DIFFERENT_1_16 = {"fuzz_hoppers_5004": base.PLACED}
+# The circuit does not say which block the iron trapdoor hangs on. Before 1.9 it fell off, if there was none on that side.
+NO_HINGE = "the trapdoor hung on nothing when it was placed"
+DIFFERENT_1_8 = {**DIFFERENT_1_16, **dict.fromkeys([f"fuzz_dynamic_{n}" for n in (5002, 5003, 5013, 5014, 5019, 5023, 5024)], NO_HINGE)}
 # Not in the engine: nautiluses, pandas, and the looks that cows, pigs, chickens, cats and wolves got over time.
 NOT_MODELLED = ("nautilus", "panda")
 BY_BRAIN = ("goat", "hoglin", "axolotl", "frog", "armadillo", "sniffer", "camel")
@@ -28,6 +31,8 @@ class _Version(base.LiveGoldenTests):
     different: Dict[str, str] = DIFFERENT
     least_circuits, least_kinds = 35, 23
     by_goal, by_brain = (58, 59), (61, 129)  # ticks until the young one comes
+    pets = {"wolf": 0.04, "cat": 0.04, "parrot": 0.15}  # how far apart the game and the engine may be on the way
+    pets_walk_from_afar = False
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -202,21 +207,41 @@ class _Version(base.LiveGoldenTests):
                 self.assertTrack(track[:-1] if speed or seen[0] != track[1] else track[1:], seen, 1e-3)
 
     def test_pets(self) -> None:
-        for kind in ("wolf", "cat", "parrot"):
+        for kind, apart_at_most in self.pets.items():
             near = [o["Pos"] for o in self.many(f"pet_follow_{kind}_11_")]
             ours = self._pet(kind, 11, 30)
             with self.subTest(kind, walks=True):
                 apart = [max(abs((at[0] - t[0][0]) - (b[0] - ours[0][0])) for at, b in zip(t, ours)) for t in near]
-                self.assertLess(min(apart), 0.15 if kind == "parrot" else 0.04)
+                self.assertLess(min(apart), apart_at_most)
             with self.subTest(kind, teleports=True):
                 start = self._pet(kind, 15, 4)
-                self.assertGreater(start[-1][0], 10)
-                self.assertTrue(all(any(abs(b[0] - a[0]) > 5 for a, b in zip(o["Pos"], o["Pos"][1:])) or o["Pos"][0][0] - o["owner_Pos"][0] > -4 for o in self.many(f"pet_follow_{kind}_15_")))
+                self.assertEqual(start[-1][0] < 2, self.pets_walk_from_afar)
+                jumped = [any(abs(b[0] - a[0]) > 5 for a, b in zip(o["Pos"], o["Pos"][1:])) or o["Pos"][0][0] - o["owner_Pos"][0] > -4 for o in self.many(f"pet_follow_{kind}_15_")]
+                self.assertEqual(set(jumped), {not self.pets_walk_from_afar})
 
 
 for _name in dir(base.LiveGoldenTests):
     if _name.startswith("test_") and _name not in SAME_TEST and _name not in _Version.__dict__:
         setattr(_Version, _name, None)
+
+
+class Java1122Tests(_Version):
+    game, version = "1.12.2", "java_1_11"
+    different, least_circuits, least_kinds = DIFFERENT_1_16, 15, 11
+    by_goal = (60, 60)
+    pets_walk_from_afar = observers_pulse_when_placed = True
+    pets = {"wolf": 0.04, "cat": 0.04, "parrot": 0.17}
+    # These came later, or were not recorded on this version.
+    test_allays_dance = test_warden = test_camel_getting_up_holds_it = test_hurt_camel_stands_at_once = None
+    test_crias_and_lambs = test_trader_that_came_by_itself = test_trader_offers_of_this_version = None
+    test_conversions_of_this_version = test_conduit_hits_drowned = test_conduit_reach = None
+
+
+class Java189Tests(Java1122Tests):
+    game, version = "1.8.9", "java_1_8"
+    different, least_kinds = DIFFERENT_1_8, 10
+    pets = {"wolf": 0.11, "cat": 0.11}  # a mob only turned 30 degrees in a tick, so it set off later; the engine has it face its owner
+    observers_pulse_when_placed = False
 
 
 class Java1165Tests(_Version):
@@ -240,7 +265,7 @@ class Java261Tests(_Version):
     game, version = "26.1", "java_26_1"
 
 
-VERSIONS: Sequence[type] = (Java1165Tests, Java1204Tests, Java1211Tests, Java261Tests)
+VERSIONS: Sequence[type] = (Java189Tests, Java1122Tests, Java1165Tests, Java1204Tests, Java1211Tests, Java261Tests)
 
 
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Any) -> unittest.TestSuite:
