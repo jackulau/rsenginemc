@@ -2036,7 +2036,8 @@ mod tests {
         let mut osim = Simulator::from_circuit(&obs_c);
         osim.set_input("IN", 1).unwrap();
         osim.step_ticks(12);
-        assert_eq!(osim.read_output("BULB"), Some(1), "Observer 2-GT pulse into Comparator must NOT be dropped!");
+        // Recorded on 1.21.4 (bulbs_1049): the pulse ends before the comparator looks. Only one that faces a diode's side is quicker.
+        assert_eq!(osim.read_output("BULB"), Some(0), "an observer's pulse does not pass a comparator into a bulb");
         assert!(osim.blocks.get(&Pos::new(3, 1, 2)).is_none(), "Java waterlogged leaves must stay self-contained!");
     }
 

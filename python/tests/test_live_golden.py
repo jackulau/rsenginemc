@@ -51,8 +51,7 @@ SPLASH = "flowing water washes items away near a sculk sensor, and where they sp
 RARE_BUT_DIFFERENT: Dict[str, str] = {
     **dict.fromkeys(("rare_hoppers_1005", "rare_hoppers_1022", "rare_hoppers_1024"), RANDOM),
     **dict.fromkeys(("rare_dynamic_1030", "rare_dynamic_1051", "rare_crafters_1009", "rare_crafters_1018", "rare_hoppers_1036"), PLACED),
-    **dict.fromkeys(("rare_sticky_1028", "rare_sticky_1045", "rare_sticky_1055", "rare_chaos_1143"), PLACED),
-    **dict.fromkeys(("rare_bulbs_1017", "rare_bulbs_1022", "rare_bulbs_1034", "rare_bulbs_1049"), PLACED),
+    **dict.fromkeys(("rare_bulbs_1017", "rare_bulbs_1022", "rare_bulbs_1034"), PLACED),
     **dict.fromkeys([f"rare_waterlogged_{n}" for n in (1008, 1014, 1016, 1020, 1021, 1022, 1032, 1033, 1057)], SPLASH),
 }
 

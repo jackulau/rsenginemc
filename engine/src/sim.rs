@@ -1025,6 +1025,10 @@ pub struct Simulator {
     phys_extra_buf: PhysicsStepExtra,
     be_changed_buf: Vec<Pos>,
     be_inv_changed_buf: Vec<Pos>,
+    /// Lit torches, and dust whose power changed while the circuit was loaded; empty once it runs.
+    lit_at_start: Vec<Pos>,
+    /// The Java piston whose push is being carried out. It counts as extended only afterwards, so it misses these updates.
+    pushing_piston: Option<Pos>,
     dep_check_buf: Vec<Pos>,
 }
 
@@ -1452,6 +1456,8 @@ impl Simulator {
             phys_extra_buf: PhysicsStepExtra::default(),
             be_changed_buf: rb.be_changed_buf,
             be_inv_changed_buf: rb.be_inv_changed_buf,
+            lit_at_start: Vec::new(),
+            pushing_piston: None,
             dep_check_buf: rb.dep_check_buf,
         };
         sim.entity_meta_flags = recompute_entity_meta_flags(&sim.entity_meta);
@@ -1924,6 +1930,8 @@ impl Simulator {
             phys_extra_buf: PhysicsStepExtra::default(),
             be_changed_buf: Vec::new(),
             be_inv_changed_buf: Vec::new(),
+            lit_at_start: Vec::new(),
+            pushing_piston: None,
             dep_check_buf: Vec::new(),
         }
     }
@@ -3601,7 +3609,9 @@ impl Simulator {
                 None,
                 None,
             );
+            self.lit_at_start = init_dust;
         }
+        self.lit_at_start.extend(all_positions.iter().filter(|&p| matches!(self.blocks.get(p), Some(Block::Torch { lit: true, .. }))));
         self.rail_cache_dirty = false;
         self.physics_cache_dirty = false;
         self.dust_graph_dirty = false;
@@ -3641,6 +3651,7 @@ impl Simulator {
         if !all_positions.is_empty() && (any_initial_power_or_active || !self.entities.is_empty()) {
             self.propagate_instant_internal(&all_positions, false, false, true);
         }
+        self.lit_at_start.clear();
         all_positions.clear();
         self.piston_changed_buf = all_positions;
         if !hook_positions.is_empty() {
@@ -11841,7 +11852,9 @@ impl Simulator {
                     causes,
                 );
                 self.pop_unsupported_dependents(&mut changed);
+                self.pushing_piston = (!self.rules.version.is_bedrock()).then_some(pos);
                 self.propagate_instant(&changed, true);
+                self.pushing_piston = None;
                 changed.clear();
                 self.piston_changed_buf = changed;
                 self.emit_vibration(pos, VIB_PISTON);
@@ -14586,6 +14599,13 @@ impl Simulator {
         }
     }
 
+    /// A circuit that starts keeps its pistons, droppers and dispensers that wait for an update (only quasi-connectivity
+    /// powers them), unless dust that has just lit up or a lit torch powers them: both update two blocks around.
+    /// Recorded on 1.21.4: such a piston is out, in whatever order the circuit is built.
+    fn lit_at_start_near(&self, p: Pos) -> bool {
+        self.lit_at_start.iter().any(|d| (d.x - p.x).abs() + (d.y - p.y).abs() + (d.z - p.z).abs() <= 2)
+    }
+
     fn propagate_instant(&mut self, initial_changed: &[Pos], trigger_observers: bool) {
         self.propagate_instant_internal(initial_changed, trigger_observers, trigger_observers, false);
     }
@@ -15724,9 +15744,8 @@ impl Simulator {
                             // Exact Mojang `DiodeBlock.shouldPrioritize`: priority bump ONLY when front is a diode facing a DIFFERENT direction!
                             let into_diode = (front_tag == FC_REPEATER || front_tag == FC_COMPARATOR)
                                 && front_cell.dir() != facing;
-                            // Mojang DiodeBlock priority: Repeater uses -3/-2/-1; Comparator uses -2 (into diode) / -1 (normal),
-                            // strictly below Repeaters into diodes (-3) and above ObserverOff (0) so 2-GT Observer pulses are never dropped!
-                            let prio = if into_diode { -2 } else { -1 };
+                            // `HIGH` into a diode, else `NORMAL`: an observer's pulse, which ends first, often goes unnoticed.
+                            let prio = if into_diode { -1 } else { 0 };
                             self.schedule_tick_caused(tpos, TickKind::Comparator, 2, prio, cause_opt);
                         }
                     }
@@ -15793,6 +15812,7 @@ impl Simulator {
                     ReactiveSnap::Dropper(triggered) => {
                         let now_pow = if !triggered && !allow_bud_qc {
                             component_power_fast(self.fast_view(), tpos, None, &self.dust_graph.pointing_masks) > 0
+                                || (is_powered_with_qc_fast(self.fast_view(), tpos, None, &self.dust_graph.pointing_masks) && self.lit_at_start_near(tpos))
                         } else {
                             is_powered_with_qc_fast(self.fast_view(), tpos, None, &self.dust_graph.pointing_masks)
                         };
@@ -15828,6 +15848,7 @@ impl Simulator {
                     ReactiveSnap::Dispenser(triggered) => {
                         let now_pow = if !triggered && !allow_bud_qc {
                             component_power_fast(self.fast_view(), tpos, None, &self.dust_graph.pointing_masks) > 0
+                                || (is_powered_with_qc_fast(self.fast_view(), tpos, None, &self.dust_graph.pointing_masks) && self.lit_at_start_near(tpos))
                         } else {
                             is_powered_with_qc_fast(self.fast_view(), tpos, None, &self.dust_graph.pointing_masks)
                         };
@@ -15863,12 +15884,13 @@ impl Simulator {
                     ReactiveSnap::Piston(facing, extended) => {
                         let want = if !extended && !allow_bud_qc {
                             component_power_fast(self.fast_view(), tpos, Some(facing), &self.dust_graph.pointing_masks) > 0
+                                || (is_powered_with_qc_fast(self.fast_view(), tpos, Some(facing), &self.dust_graph.pointing_masks) && self.lit_at_start_near(tpos))
                         } else {
                             is_powered_with_qc_fast(self.fast_view(), tpos, Some(facing), &self.dust_graph.pointing_masks)
                         };
                         if want && !extended {
                             self.queue_block_event_caused(BlockEvent::PistonExtend(tpos), cause_opt);
-                        } else if !want && extended {
+                        } else if !want && extended && self.pushing_piston != Some(tpos) {
                             self.queue_block_event_caused(BlockEvent::PistonRetract(tpos), cause_opt);
                         }
                     }

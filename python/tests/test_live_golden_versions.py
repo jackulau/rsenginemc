@@ -14,7 +14,7 @@ import test_live_golden as base
 # These tests of Java 1.21.4 need nothing that only its recordings have.
 SAME_TEST = ("test_enchanting_table", "test_conduit_hits_drowned", "test_camel_getting_up_holds_it", "test_hurt_camel_stands_at_once")
 # Recorded circuits that the engine plays differently, and why.
-DIFFERENT = {"fuzz_dynamic_5014": base.PLACED, "fuzz_hoppers_5010": base.PLACED, "fuzz_sticky_5018": base.PLACED}
+DIFFERENT = {"fuzz_dynamic_5014": base.PLACED, "fuzz_hoppers_5010": base.PLACED}
 # The command that filled the hopper woke no comparator, so the one behind it stays dark in the recording.
 DIFFERENT_1_16 = {"fuzz_hoppers_5004": base.PLACED}
 # The circuit does not say which block the iron trapdoor hangs on. Before 1.9 it fell off, if there was none on that side.
