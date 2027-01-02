@@ -19,12 +19,16 @@ How to replay a probe:
   - {"read": c, "as": k}            save the result of a query as observed[k]
   - {"each_tick": n, "read": {k: c}} n times: advance 1 tick, then save every query, giving one list per key;
                                     with "before": [c, ...] these commands run ahead of each of the n ticks
+                                    with "append": true the values go to the end of the lists that are already there
+  - "power of <pos> <block>" as a query reads the `power` of that block, which vanilla has no single command for
   - {"tick_until": c, "max": n, "as": k}  advance 1 tick at a time until the test passes; observed[k] = ticks used or null
   - {"helper": action}              an action by the optional helper player (tag=helper)
   - {"inputs": {port: v}}           set input ports: lever on/off, or lectern signal 0 to 15
   - {"read_outputs": k}             append every output port's value to observed[k]
   - {"each_tick_outputs": n}        n times: advance 1 tick, then append every output port's value
   - {"read_cells": k}               append the block state of every cell to observed[k]
+  - {"each_tick_cells": n, "as": k} n times: advance 1 tick, then append the cells that changed in that tick to observed[k],
+                                    as {"x,y,z": palette index}; "also" names more values that are read after every tick
 Circuits: a setup entry {"deploy_circuit": c} places a RedstoneForge circuit. In the file its blocks are [kind, x, y, z]
 with `kind` an index into the file's `block_kinds`; load_golden() turns them back. Snapshots of cells are
 {"blocks": [one index into the file's `palette` per circuit block, in order], "elsewhere": {"x,y,z": index}}, where
@@ -380,6 +384,9 @@ class Probe:
         return [round(c - o, 6) for c, o in zip(p, self.o)] if p else None
 
     def _query(self, q: str) -> Any:
+        if q.startswith("power of "):
+            at, _, block = q[len("power of "):].rpartition(" ")
+            return next((n for n in range(16) if self.get(f"execute if block {at} {block}[power={n}]")), None)
         if q.endswith(" Pos"):
             return self.pos(q[len("data get entity "):-4])
         return self.get(q)
@@ -405,6 +412,13 @@ class Probe:
         self.steps.append({"each_tick": done, **({"before": list(before)} if before else {}), "read": dict(reads)})
         for k, v in out.items():
             self.observed[k] = v
+
+    def track(self, n: int, reads: Dict[str, str]) -> None:
+        """Like `each_tick`, but the values follow those of the last call, so that commands can come in between."""
+        for _ in self.ticks(n):
+            for k, q in reads.items():
+                self.observed.setdefault(k, []).append(self._query(q))
+        self.steps.append({"each_tick": n, "read": dict(reads), "append": True})
 
     def until(self, key: str, test: str, limit: int) -> Optional[int]:
         self.steps.append({"tick_until": test, "max": limit, "as": key})
@@ -1155,6 +1169,7 @@ class CircuitProbe(Probe):
         self.box = lo, hi
         self.snaps: List[Dict[Pos, Tuple[str, Dict[str, Any]]]] = []
         self.engine: Dict[str, Any] = {}
+        self.silent: Dict[Pos, Tuple[Any, Any]] = {}  # cells that changed without the client being told: what it shows, what is there
         for inv in circuit.get("inventories", []):
             for s in inv["slots"]:
                 lab.rcon.command(f"item replace block {self.cell(inv['pos'])} container.{s['slot']} with {s['item']} {s['count']}")
@@ -1210,13 +1225,15 @@ class CircuitProbe(Probe):
         self.observed.setdefault(key, []).append(out)
         return out
 
-    def read_cells(self, key: str = "cells") -> None:
+    def snapshot(self, tries: int = 40) -> Dict[Pos, Any]:
         """Ask the helper for the block states, then have the server confirm every one of them in the same tick."""
         assert self.lab.helper is not None
         lo, hi = self.box
         cells = [(x, y, z) for x in range(lo[0], hi[0] + 1) for y in range(lo[1], hi[1] + 1) for z in range(lo[2], hi[2] + 1)]
-        for _ in range(40):
+        for _ in range(tries):
             got = self.lab.helper.call("box", **{"from": [a + b for a, b in zip(lo, self.off)], "to": [a + b for a, b in zip(hi, self.off)]})
+            shown = list(got)
+            got = [self.silent[c][1] if c in self.silent and self.silent[c][0] == g else g for c, g in zip(cells, got)]
             if None not in got and self.confirm(cells, [block_state(*g) for g in got]):
                 break
             time.sleep(0.05)
@@ -1224,11 +1241,16 @@ class CircuitProbe(Probe):
             for i, (c, g) in enumerate(zip(cells, got)):
                 if not g or not self.confirm([c], [block_state(*g)]):
                     got[i] = self.server_state(c, [x[0] for x in [g, *got] if x])
+                    self.silent[c] = shown[i], got[i]
         snap = dict(zip(cells, got))
         self.snaps.append(snap)
+        return snap
+
+    def read_cells(self, key: str = "cells") -> None:
+        snap = self.snapshot()
         num = lambda c: PALETTE.setdefault(block_state(*snap[c]), len(PALETTE))
         own = [tuple(b["pos"]) for b in self.circuit["blocks"]]
-        rest = {c for c in cells if snap[c][0] != "air"} - set(own)
+        rest = {c for c, s in snap.items() if s[0] != "air"} - set(own)
         self.steps.append({"read_cells": key})
         self.observed.setdefault(key, []).append(
             {"blocks": [num(c) for c in own], "elsewhere": {",".join(map(str, c)): num(c) for c in sorted(rest)}})
@@ -1977,6 +1999,231 @@ def section_i(lab: Lab) -> List[Dict[str, Any]]:
 
 # --------------------------------------------------------------------------------------------------- output, main
 
+# ------------------------------------------------------------------------------------------ k. sensors tick by tick
+
+AWAY = "~6.5 ~ ~6.5"
+STILL = "NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b"
+
+
+def on(block: str) -> str:
+    return f"execute if block {block}"
+
+
+# name: (what to build, where the visitor stands, its type, what is read after every tick, ticks between two looks of the block)
+TOUCHED: Dict[str, Tuple[List[str], str, str, Dict[str, str], int]] = {
+    "stone_plate": (["setblock ~ ~ ~ stone_pressure_plate"], "~0.5 ~ ~0.5", "pig", {"powered": on("~ ~ ~ stone_pressure_plate[powered=true]")}, 20),
+    "stone_plate_armor_stand": (["setblock ~ ~ ~ stone_pressure_plate"], "~0.5 ~ ~0.5", "armor_stand",
+                                {"powered": on("~ ~ ~ stone_pressure_plate[powered=true]")}, 20),
+    "oak_plate": (["setblock ~ ~ ~ oak_pressure_plate"], "~0.5 ~ ~0.5", "pig", {"powered": on("~ ~ ~ oak_pressure_plate[powered=true]")}, 20),
+    "light_plate": (["setblock ~ ~ ~ light_weighted_pressure_plate"], "~0.5 ~ ~0.5", "pig", {"power": "power of ~ ~ ~ light_weighted_pressure_plate"}, 10),
+    "heavy_plate": (["setblock ~ ~ ~ heavy_weighted_pressure_plate"], "~0.5 ~ ~0.5", "pig", {"power": "power of ~ ~ ~ heavy_weighted_pressure_plate"}, 10),
+    "tripwire": (
+        ["setblock ~-2 ~ ~ stone", "setblock ~2 ~ ~ stone", "setblock ~-1 ~ ~ tripwire_hook[facing=east]", "setblock ~1 ~ ~ tripwire_hook[facing=west]",
+         "setblock ~ ~ ~ tripwire"], "~0.5 ~ ~0.5", "pig",
+        {"wire": on("~ ~ ~ tripwire[powered=true,attached=true]"), "hook_west": on("~-1 ~ ~ tripwire_hook[powered=true]"),
+         "hook_east": on("~1 ~ ~ tripwire_hook[powered=true]")}, 10),
+    "detector_rail": (["setblock ~ ~ ~ detector_rail[shape=east_west]"], "~0.5 ~0.0625 ~0.5", "minecart",
+                      {"powered": on("~ ~ ~ detector_rail[powered=true]")}, 20),
+}
+
+
+def visitor(kind: str, tag: str = "v") -> str:
+    return f"summon {kind} {AWAY} {{{STILL + ',' if kind == 'pig' else ''}Tags:[{tag}]}}"
+
+
+def move(to: str, tag: str = "v") -> str:
+    return f"tp @e[tag={tag},limit=1] {to}"
+
+
+def three_times(make: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """The first of three runs; `other_runs` keeps what the other two saw, where that is not the same."""
+    first, *rest = [make() for _ in range(3)]
+    first.update(runs=3, same=all(r["observed"] == first["observed"] for r in rest))
+    if not first["same"]:
+        first["other_runs"] = [{k: v for k, v in r["observed"].items() if v != first["observed"][k]} for r in rest]
+    print(f"  {first['name']}: {'same' if first['same'] else 'DIFFERENT'}", flush=True)
+    return first
+
+
+def touch_probe(lab: Lab, kind: str, name: str, visits: Sequence[Tuple[int, bool]], total: int = 70) -> Dict[str, Any]:
+    """`visits` are (after this many ticks, on the block or away from it)."""
+    build, spot, who, reads, _ = TOUCHED[kind]
+    p = Probe(lab, f"timing_{name}")
+    p.setup(*build, visitor(who))
+    p.tick(25)
+    for (start, there), end in zip(visits, [*(v[0] for v in visits[1:]), total]):
+        p.cmd(move(spot if there else AWAY))
+        p.track(end - start, reads)
+    return p.done()
+
+
+def weighted_probe(lab: Lab, plate: str, count: int) -> Dict[str, Any]:
+    p = Probe(lab, f"timing_weighted_{plate}_{count}_to_{count + 1}", note=f"{count} on the plate at tick 0, one more after 3 ticks, one away after 13")
+    p.setup(f"setblock ~ ~ ~ {plate}_weighted_pressure_plate", *(visitor("pig", f"v{i}") for i in range(count + 1)))
+    p.tick(25)
+    reads = {"power": f"power of ~ ~ ~ {plate}_weighted_pressure_plate"}
+    p.cmd(*(move("~0.5 ~ ~0.5", f"v{i}") for i in range(count)))
+    p.track(3, reads)
+    p.cmd(move("~0.5 ~ ~0.5", f"v{count}"))
+    p.track(10, reads)
+    p.cmd(move(AWAY, "v0"))
+    p.track(37, reads)
+    return p.done()
+
+
+def comparator_probe(lab: Lab, name: str, script: Sequence[Tuple[int, Sequence[str]]], total: int = 70) -> Dict[str, Any]:
+    """A chest minecart with signal 7 comes onto a detector rail; `script` are (after this many ticks, commands)."""
+    p = Probe(lab, f"timing_comparator_{name}", note="12 of 27 slots full is signal 7, 14 is 8, 27 is 15")
+    p.setup("setblock ~ ~ ~ detector_rail[shape=east_west]", "setblock ~ ~ ~1 comparator[facing=north]", "setblock ~ ~ ~2 redstone_wire",
+            visitor("chest_minecart"), *(f"item replace entity @e[tag=v,limit=1] container.{i} with stone 64" for i in range(12)))
+    p.tick(25)
+    reads = {"rail": on("~ ~ ~ detector_rail[powered=true]"), "comparator": "data get block ~ ~ ~1 OutputSignal", "dust": "power of ~ ~ ~2 redstone_wire"}
+    script = [(0, [move("~0.5 ~0.0625 ~0.5")]), *script]
+    for (start, cmds), end in zip(script, [*(s[0] for s in script[1:]), total]):
+        p.cmd(*cmds)
+        p.track(end - start, reads)
+    return p.done()
+
+
+def approach_probe(lab: Lab, kind: str, side: str, step: int, first: int, last: int) -> Dict[str, Any]:
+    """Move the front edge of a visitor 1/`step` further into the cell of the block every 2 ticks, until the block switches on."""
+    block = {"minecart": "detector_rail"}.get(kind, "stone_pressure_plate")
+    half = {"minecart": 0.49, "pig": 0.45, "armor_stand": 0.25}[kind]
+    p = Probe(lab, f"timing_reach_{block}_{kind}_from_{side}_by_{step}", note=f"`overlap` is how far the edge of the visitor is inside the cell, in 1/{step} block; two ticks each")
+    p.setup(*([f"setblock ~{x} ~ ~ rail[shape=east_west]" for x in (-3, -2, -1, 1, 2, 3)] if kind == "minecart" else []),
+            f"setblock ~ ~ ~ {block}{'[shape=east_west]' if kind == 'minecart' else ''}", visitor(kind))
+    p.tick(25)
+    reads = {"powered": on(f"~ ~ ~ {block}[powered=true]"), "pos": "data get entity @e[tag=v,limit=1] Pos"}
+    p.observed["overlap"] = []
+    for k in range(first, last + 1):
+        x = k / step - half if side == "west" else 1 + half - k / step
+        p.cmd(move(f"~{x:.10f} ~{0.0625 if kind == 'minecart' else 0} ~0.5"))
+        p.track(2, reads)
+        p.observed["overlap"].append(k)
+        if any(p.observed["powered"]):
+            break
+    return p.done()
+
+
+class TickProbe(CircuitProbe):
+    """A random circuit whose cells, cart, sculk sensors and dropped items are written down after every single tick."""
+
+    def __init__(self, lab: Lab, name: str, circuit: Dict[str, Any], items: bool, note: str):
+        super().__init__(lab, name, circuit, note)
+        self.start = game_time(lab.rcon)
+        self.sensors = [b["pos"] for b in circuit["blocks"] if "sculk_sensor" in b["type"]]
+        self.items = items
+        self.known: List[str] = []
+
+    def local(self, v: Any, key: str = "") -> Any:
+        """Positions in cells of the circuit, times in ticks since the circuit was built, and no entity ids."""
+        if key in ("source", "projectile_owner"):
+            return True
+        if key == "tick":
+            return v - self.start if v >= 0 else None  # no vibration waits to be picked
+        if isinstance(v, dict):
+            return {k: self.local(x, k) for k, x in v.items()}
+        if key == "pos":
+            return [round(c - o, 6) for c, o in zip(v, self.off)]
+        return round(v, 6) if isinstance(v, float) else v
+
+    def ask(self, query: str) -> Any:
+        """Like `get`, with the numbers as they are."""
+        out = self.raw(query)
+        return parse_snbt(out.split(": ", 1)[1]) if "has the following" in out else None
+
+    def look(self) -> Dict[str, Any]:
+        row: Dict[str, Any] = {}
+        if self.circuit.get("entities"):
+            cart = "data get entity @e[tag=lp,limit=1]"
+            pos = self.ask(f"{cart} Pos")
+            row["cart"] = pos and [self.local(pos, "pos"), self.local(dict(m=self.ask(f"{cart} Motion")))["m"]]
+        for s in self.sensors:
+            data = self.ask(f"data get block {self.cell(s)}") or {}
+            row["sensor " + ",".join(map(str, s))] = {k: self.local(data[k], k) for k in ("last_vibration_frequency", "listener") if k in data}
+        if self.items:
+            while self.raw("tag @e[type=item,tag=!known,limit=1,sort=nearest] add new").startswith("Added"):
+                self.raw(f"tag @e[tag=new] add item{len(self.known)}")
+                self.known.append(self.ask("data get entity @e[tag=new,limit=1] Item.id").removeprefix("minecraft:"))
+                self.raw("tag @e[tag=new] add known")
+                self.raw("tag @e[tag=new] remove new")
+            row["items"] = {}
+            for i, item in enumerate(self.known):
+                pos = self.ask(f"data get entity @e[tag=item{i},limit=1] Pos")
+                if pos:
+                    row["items"][f"{i} {item}"] = self.local(pos, "pos")
+        return row
+
+    def begin(self) -> None:
+        self.read_cells("cells_at_start")
+        self.observed["changes"] = []
+        for k, v in self.look().items():
+            self.observed[k] = [v]
+
+    def each_tick_cells(self, n: int) -> None:
+        for _ in self.ticks(n):
+            old = self.snaps[-1]
+            new = self.snapshot(tries=8)
+            self.observed["changes"].append(
+                {",".join(map(str, c)): PALETTE.setdefault(block_state(*s), len(PALETTE)) for c, s in new.items() if block_state(*s) != block_state(*old[c])})
+            for k, v in self.look().items():
+                self.observed[k].append(v)
+        also = [k for k in self.observed if k not in ("cells_at_start", "changes")]
+        self.steps.append({"each_tick_cells": n, "as": "changes", "also": also})
+
+
+def replay_probe(lab: Lab, source: str, drops: bool = True) -> Dict[str, Any]:
+    _, mode, seed = source.split("_")
+    circuit, settle, steps = fuzz_case(mode, int(seed))
+    items = mode in ("waterlogged", "sculk")  # water and pistons break things there, and a sculk sensor hears the item
+    note = ("Positions are in cells of the circuit. The lists of `also` begin with the state before the first tick, so entry n is after n ticks; `changes` begins with tick 1. "
+            "`cart` is [position, motion]; `items` are the dropped items that exist, by number and name; `tick` in a listener counts from the building of the circuit, "
+            "and an `event` there is a vibration that the sensor has chosen or that is on its way.")
+    if not drops:
+        note += " Recorded with the game rule doTileDrops false: nothing that water or a piston breaks becomes an item."
+    lab.rcon.command(f"gamerule doTileDrops {str(drops).lower()}")
+    try:
+        p = TickProbe(lab, f"timing_{source}{'' if drops else '_without_drops'}", circuit, items, note)
+        p.begin()
+        p.each_tick_cells(settle)
+        for inp, dt in steps:
+            p.inputs(inp)
+            p.each_tick_cells(dt)
+        p.each_tick_cells(3)
+        out = p.done()
+    finally:
+        lab.rcon.command("gamerule doTileDrops true")
+    del out["engine"]
+    return out
+
+
+def section_k(lab: Lab) -> List[Dict[str, Any]]:
+    todo: List[Callable[[], Dict[str, Any]]] = []
+    add = lambda f, *a, **k: todo.append(functools.partial(f, lab, *a, **k))
+    for kind, (*_, period) in TOUCHED.items():
+        for n in (1, 5, 15, 19, 20, 21, 25, 39, 40, 41):
+            add(touch_probe, kind, f"hold_{kind}_{n}", [(0, True), (n, False)])
+        add(touch_probe, kind, f"return_{kind}_just_before_it_looks", [(0, True), (5, False), (period, True), (period + 5, False)])
+        add(touch_probe, kind, f"return_{kind}_just_after_it_went_off", [(0, True), (5, False), (period + 1, True), (period + 6, False)])
+    for plate, count in (("light", 1), ("heavy", 1), ("heavy", 10)):
+        add(weighted_probe, plate, count)
+    fill = lambda a, b, what: [f"item replace entity @e[tag=v,limit=1] container.{i} with {what}" for i in range(a, b)]
+    for n in (5, 25):
+        add(comparator_probe, f"cart_leaves_after_{n}", [(n, [move(AWAY)])])
+    add(comparator_probe, "items_added_while_it_stays", [(8, fill(12, 14, "stone 64")), (30, fill(14, 27, "stone 64")), (45, fill(0, 27, "air"))], 90)
+    for side in ("west", "east"):
+        for who in ("armor_stand", "pig"):
+            add(approach_probe, who, side, 64, -2, 20)
+        add(approach_probe, "minecart", side, 64, -2, 40)
+        add(approach_probe, "armor_stand", side, 1024, 56, 80)
+        add(approach_probe, "minecart", side, 1024, 190, 220)
+    for source in ("rare_rails_1011", "fuzz_rails_5008", "rare_sculk_1047", "rare_waterlogged_1014", "rare_waterlogged_1016"):
+        add(replay_probe, source)
+    for source in ("rare_sculk_1047", "rare_waterlogged_1014", "rare_waterlogged_1016"):
+        add(replay_probe, source, drops=False)
+    return [three_times(make) for make in todo]
+
+
 SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
     "a": ("redstone_circuits", section_a),
     "b": ("templates", section_b),
@@ -1988,6 +2235,7 @@ SECTIONS: Dict[str, Tuple[str, Callable[[Lab], List[Dict[str, Any]]]]] = {
     "h": ("wave23_mechanics", section_h),
     "i": ("pets", section_i),
     "j": ("rare_cases", section_j),
+    "k": ("sensor_timing", section_k),
 }
 
 
