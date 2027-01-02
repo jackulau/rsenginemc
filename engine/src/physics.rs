@@ -861,10 +861,10 @@ pub fn fluid_flow_vector(blocks: &BTreeMap<Pos, Block>, pos: Pos) -> [f64; 3] {
     }
 }
 
-/// Horizontal push of flowing water on primed TNT (vanilla `updateFluidHeightAndDoFluidPushing`): the flow of every
+/// Horizontal push of flowing water on an entity such as primed TNT (vanilla `updateFluidHeightAndDoFluidPushing`): the flow of every
 /// water cell the box touches, summed, as a unit vector times 0.014. Counts higher neighbours too, so the last cell
 /// before a wall still pushes against the wall.
-fn tnt_water_push(blocks: &BTreeMap<Pos, Block>, waterlogged: &BTreeSet<Pos>, ent: &Entity) -> [f64; 2] {
+fn box_water_push(blocks: &BTreeMap<Pos, Block>, waterlogged: &BTreeSet<Pos>, ent: &Entity) -> [f64; 2] {
     let (hw, h) = (ent.half_width() - 0.001, ent.height() - 0.001);
     let amount = |p: Pos| -> Option<i32> {
         match get_block(blocks, p) {
@@ -2782,7 +2782,7 @@ pub fn tick_entities_full_cached(
                     changed.extend(ch);
                 } else {
                     if fast_flags.has_fluids || !waterlogged.is_empty() {
-                        let flow = tnt_water_push(blocks, waterlogged, &entities[i]);
+                        let flow = box_water_push(blocks, waterlogged, &entities[i]);
                         entities[i].vel[0] += flow[0];
                         entities[i].vel[2] += flow[1];
                     }
@@ -5801,7 +5801,12 @@ pub fn tick_entities_full_cached(
                         entities[i].on_ground = false;
                     }
                     if fast_flags.has_fluids && !pre_env_clean {
-                        let flow = fluid_flow_vector(blocks, feet_bp);
+                        let mut flow = fluid_flow_vector(blocks, feet_bp);
+                        if flow[0] == 0.0 && flow[2] == 0.0 {
+                            // Water that only its sides touch pushes too, for example over the edge of a pit.
+                            let push = box_water_push(blocks, waterlogged, &entities[i]);
+                            (flow[0], flow[2]) = (push[0] * 0.018 / 0.014, push[1] * 0.018 / 0.014);
+                        }
                         entities[i].vel[0] += flow[0] * 1.15;
                         entities[i].vel[2] += flow[2] * 1.15;
                         if matches!(get_block(blocks, feet_bp), Block::BubbleColumn { .. }) {
@@ -8674,6 +8679,7 @@ pub fn tick_entities_full_cached(
                                 .unwrap_or(false);
                             let bed_cnt = blocks
                                 .iter()
+                                .take(if rules.bedrock_iron_golem_rules { 0 } else { usize::MAX })
                                 .filter(|(&bp, blk)| {
                                     matches!(blk, Block::Custom { id, props, .. } if id.ends_with("_bed") && props.get("part").map(String::as_str) != Some("foot"))
                                         && (bp.x - feet_bp.x).abs() <= 16
@@ -8693,7 +8699,7 @@ pub fn tick_entities_full_cached(
                                         && !get_block(blocks, bp.add(0, 2, 0)).is_collidable()
                                 })
                                 .count();
-                            // Wave 19 Gap #8: Java `last_slept_gt <= 24000` & 600-GT golem-seen vs Bedrock (>=10 villagers, >=20 beds, >=75% worked)!
+                            // Java: the villagers slept within the last day and saw no golem for 600 GT.
                             let slept_villager_cnt = (0..orig_len)
                                 .filter(|&j| {
                                     entities[j].alive
@@ -8708,19 +8714,9 @@ pub fn tick_entities_full_cached(
                                         }
                                 })
                                 .count();
-                            let can_summon_golem = if rules.bedrock_iron_golem_rules {
-                                let worked_cnt = (0..orig_len)
-                                    .filter(|&j| {
-                                        entities[j].alive
-                                            && matches!(entities[j].kind, EntityKind::Mob { mob_type: MobKind::Villager, .. })
-                                            && entity_meta.get(&entities[j].id).and_then(|m| m.workstation_pos).is_some()
-                                    })
-                                    .count();
-                                villager_cnt >= 10 && bed_cnt >= 20 && worked_cnt * 4 >= villager_cnt * 3
-                            } else {
-                                (has_threat && slept_villager_cnt >= 3 && bed_cnt >= 3)
-                                    || (slept_villager_cnt >= 5 && bed_cnt >= 5)
-                            };
+                            // Bedrock has villages instead (`bedrock_village.rs`).
+                            let can_summon_golem = !rules.bedrock_iron_golem_rules
+                                && ((has_threat && slept_villager_cnt >= 3 && bed_cnt >= 3) || (slept_villager_cnt >= 5 && bed_cnt >= 5));
                             if can_summon_golem && !has_golem && !golem_seen_recently {
                                 'golem_spawn: for dy in (0..=6).chain((-6..0).rev()) {
                                     for dx in -8..=8 {
@@ -8803,6 +8799,7 @@ pub fn tick_entities_full_cached(
                             }
                             if !baby {
                                 // Wave 16: Villager 13-Workstation POI Claiming, Unlocked Loss, & 2/day Work-Hours Restocking!
+                                // (On Bedrock the village hands out the workstations.)
                                 {
                                     let (cur_ws, cur_prof, total_tr) = entity_meta
                                         .get(&mob_id)
@@ -8812,7 +8809,7 @@ pub fn tick_entities_full_cached(
                                         .and_then(|wp| workstation_profession(get_block(blocks, wp)))
                                         .map(|p| cur_prof.as_deref().map(|cp| cp == p).unwrap_or(true))
                                         .unwrap_or(false);
-                                    if cur_ws.is_some() && !ws_still_valid {
+                                    if cur_ws.is_some() && !ws_still_valid && !rules.bedrock_iron_golem_rules {
                                         let m = entity_meta.entry(mob_id).or_default();
                                         m.workstation_pos = None;
                                         if total_tr == 0 {
@@ -8823,7 +8820,7 @@ pub fn tick_entities_full_cached(
                                         .get(&mob_id)
                                         .map(|m| m.workstation_pos.is_none())
                                         .unwrap_or(true);
-                                    if need_ws {
+                                    if need_ws && !rules.bedrock_iron_golem_rules {
                                         let want_prof = entity_meta
                                             .get(&mob_id)
                                             .and_then(|m| m.villager_profession.clone());

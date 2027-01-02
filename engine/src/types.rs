@@ -5346,6 +5346,7 @@ impl Circuit {
             if let Some(p) = nm.workstation_pos {
                 nm.workstation_pos = Some(p.add(dx, dy, dz));
             }
+            nm.home_pos = nm.home_pos.map(|p| p.add(dx, dy, dz));
             if let Some(wy) = nm.wind_launch_y {
                 nm.wind_launch_y = Some(wy + dy as f64);
             }

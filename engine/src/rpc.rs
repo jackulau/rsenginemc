@@ -3329,6 +3329,10 @@ fn insert_interaction_state(o: &mut Json, sim: &Simulator) {
         })
         .collect();
     o.insert("active_effects", Json::Arr(effects));
+    let villages = sim.bedrock_village_reports();
+    if !villages.is_empty() {
+        o.insert("villages", Json::Arr(villages.iter().map(|v| v.to_json()).collect()));
+    }
     o.insert("last_note_played", sim.last_note_played.as_ref().map_or(Json::Null, note_play_to_json));
     let bells = sim
         .bell_states

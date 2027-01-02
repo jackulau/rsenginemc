@@ -143,6 +143,7 @@ ENTITY_FIELDS = {
         ["barter_timer", "piglin", "@admiring_item", "true ttl", 1, 0],
         ["cure_ticks", "zombie_villager", "ConversionTime", "int", 1, 0],
         ["workstation_pos", "villager", "@job_site", "pos", 1, 0],
+        ["home_pos", "villager", "@home", "pos", 1, 0],
         ["last_slept_gt", "villager", "@last_slept", "long", 1, 0],
         ["villager_food", "villager", "FoodLevel", "byte", 1, 0],
         ["restocks_today", "villager", "RestocksToday", "int", 1, 0],

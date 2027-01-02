@@ -8873,6 +8873,103 @@ mod tests {
         }
     }
 
+    /// 20 villagers, each between its bed and its composter, on one floor at y=1. With `cells` glass keeps each at its place.
+    fn w26_bedrock_farm(beds: i32, cells: bool) -> Circuit {
+        let mut c = w24_lawn(24, WorldEnvironment { time_of_day: 1000, ..WorldEnvironment::default() });
+        for n in 0..20 {
+            let (x, z) = (-10 + 2 * (n % 10), -4 + 8 * (n / 10));
+            if n < beds {
+                c.set(Pos::new(x, 1, z - 1), Block::custom("red_bed", BTreeMap::from([("part".into(), "head".into())])));
+            }
+            c.set(Pos::new(x, 1, z + 1), Block::custom("composter", BTreeMap::new()));
+            for wall in [Pos::new(x - 1, 1, z), Pos::new(x + 1, 1, z), Pos::new(x - 1, 2, z), Pos::new(x + 1, 2, z)] {
+                if cells {
+                    c.set(wall, Block::custom("glass", BTreeMap::new()));
+                }
+            }
+            for z in [z - 1, z + 1] {
+                if cells {
+                    c.set(Pos::new(x, 2, z), Block::custom("glass", BTreeMap::new()));
+                }
+            }
+            w21_mob(&mut c, [x as f64 + 0.5, 1.0, z as f64 + 0.5], MobKind::Villager);
+        }
+        c
+    }
+
+    fn w26_golems(sim: &Simulator) -> Vec<[f64; 3]> {
+        sim.entities.iter().filter(|e| e.alive && matches!(e.kind, EntityKind::Mob { mob_type: MobKind::IronGolem, .. })).map(|e| e.pos).collect()
+    }
+
+    #[test]
+    fn test_wave26_bedrock_village_box_and_golems() {
+        use crate::versions::MinecraftVersion::Bedrock1_21;
+        let mut sim = Simulator::from_circuit_version(&w26_bedrock_farm(20, false), Bedrock1_21);
+        sim.step_ticks(400);
+        let v = sim.bedrock_village_reports();
+        assert_eq!(v.len(), 1);
+        let v = &v[0];
+        assert_eq!((v.villagers, v.with_bed, v.worked, v.claimed[2].len()), (20, 20, 20, 20), "{:?}", v.blocked_by);
+        assert_eq!(std::array::from_fn(|a| v.max[a] - v.min[a]), [64, 24, 64], "nothing stretches it");
+        assert!(v.claimed[0].contains(&v.center), "its middle is one of the beds");
+        for _ in 0..40 {
+            sim.step_ticks(200);
+        }
+        let golems = w26_golems(&sim);
+        assert_eq!(golems.len(), 2, "one for every ten villagers");
+        for g in golems {
+            assert!((g[0] - v.center.x as f64).abs() <= 9.5 && (g[2] - v.center.z as f64).abs() <= 9.5, "{g:?} around {:?}", v.center);
+        }
+        // One bed short: nobody comes, however long it takes.
+        let mut sim = Simulator::from_circuit_version(&w26_bedrock_farm(19, false), Bedrock1_21);
+        sim.step_ticks(6000);
+        assert!(w26_golems(&sim).is_empty());
+        let why = sim.bedrock_village_reports()[0].blocked_by.clone();
+        assert!(why.contains(&"a villager without a bed") && why.contains(&"fewer than 20 beds"), "{why:?}");
+        // In cells most get a composter that belongs to somebody else's cell, and never work.
+        let mut sim = Simulator::from_circuit_version(&w26_bedrock_farm(20, true), Bedrock1_21);
+        sim.step_ticks(2000);
+        let v = &sim.bedrock_village_reports()[0];
+        assert!(v.worked < 15 && v.claimed[2].len() == 20, "{} worked", v.worked);
+    }
+
+    #[test]
+    fn test_wave26_only_claimed_blocks_move_a_bedrock_village() {
+        use crate::versions::MinecraftVersion::Bedrock1_21;
+        let run = |change: &dyn Fn(&mut Circuit)| {
+            let mut c = w26_bedrock_farm(20, false);
+            change(&mut c);
+            let mut sim = Simulator::from_circuit_version(&c, Bedrock1_21);
+            sim.step_ticks(600);
+            sim.bedrock_village_reports()
+        };
+        let bed = || Block::custom("blue_bed", BTreeMap::from([("part".into(), "head".into())]));
+        // Beds and workstations that nobody needs only go on the list.
+        let plain = run(&|c| {
+            for x in 12..16 {
+                c.set(Pos::new(x, 1, 10), bed());
+                c.set(Pos::new(x, 1, 12), Block::custom("loom", BTreeMap::new()));
+            }
+        });
+        assert_eq!((plain.len(), plain[0].claimed[0].len(), plain[0].claimed[2].len()), (1, 20, 20));
+        assert!(!plain[0].free[0].is_empty() && !plain[0].free[2].is_empty());
+        assert_eq!(plain[0].max[0] - plain[0].min[0], 64);
+        // A neighbour who sleeps 80 blocks away joins the village, and drags its middle along.
+        let neighbour = |x: i32| {
+            move |c: &mut Circuit| {
+                c.set(Pos::new(x, 0, 0), Block::solid());
+                c.set(Pos::new(x, 1, 1), bed());
+                w21_mob(c, [x as f64 + 0.5, 1.0, 0.5], MobKind::Villager);
+            }
+        };
+        let near = run(&neighbour(80));
+        assert_eq!((near.len(), near[0].villagers, near[0].max[0]), (1, 21, 80));
+        assert!(near[0].center.x > 15, "{:?}", near[0].center);
+        // Far enough away it has a village of its own. The farm's last bed is at x=8, so its zone ends at 104 at most.
+        let far = run(&neighbour(106));
+        assert_eq!((far.len(), far[0].villagers.max(far[1].villagers)), (2, 20));
+    }
+
     #[test]
     fn test_wave26_unknown_mobs_are_errors() {
         let parse = |json: &str| crate::json::entity_from_json(&crate::json::Json::parse(json).unwrap(), 1);

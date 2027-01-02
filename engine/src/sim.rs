@@ -13,6 +13,8 @@ use std::hash::{Hash, Hasher};
 
 #[path = "animals.rs"]
 mod animals;
+#[path = "bedrock_village.rs"]
+pub mod bedrock_village;
 #[path = "breeding.rs"]
 mod breeding;
 #[path = "interactions.rs"]
@@ -870,6 +872,8 @@ pub struct Simulator {
     /// Bells that are shaking or resonating.
     pub bell_states: Vec<BellState>,
     pub trader_spawner: trader_spawner::TraderSpawner,
+    /// Empty unless this is Bedrock and villagers live here.
+    pub bedrock_villages: bedrock_village::Villages,
     /// The mob each full conduit has locked on to.
     pub conduit_targets: Vec<(Pos, u32)>,
     pub last_note_played: Option<NotePlay>,
@@ -1299,6 +1303,7 @@ impl Simulator {
             player_xp_collected: 0,
             bell_states: Vec::new(),
             trader_spawner: Default::default(),
+            bedrock_villages: Default::default(),
             conduit_targets: Vec::new(),
             last_note_played: None,
             player_regeneration_ticks: 0,
@@ -1606,6 +1611,7 @@ impl Simulator {
         self.player_xp_collected = base.player_xp_collected;
         self.bell_states.clone_from(&base.bell_states);
         self.trader_spawner = base.trader_spawner;
+        self.bedrock_villages.clone_from(&base.bedrock_villages);
         self.conduit_targets.clone_from(&base.conduit_targets);
         self.last_note_played = base.last_note_played;
         self.player_regeneration_ticks = base.player_regeneration_ticks;
@@ -1786,6 +1792,7 @@ impl Simulator {
             player_xp_collected: self.player_xp_collected,
             bell_states: self.bell_states.clone(),
             trader_spawner: self.trader_spawner,
+            bedrock_villages: self.bedrock_villages.clone(),
             conduit_targets: self.conduit_targets.clone(),
             last_note_played: self.last_note_played,
             player_regeneration_ticks: self.player_regeneration_ticks,
@@ -7426,6 +7433,9 @@ impl Simulator {
         }
         if !self.bell_states.is_empty() {
             self.tick_bells();
+        }
+        if self.rules.bedrock_iron_golem_rules && (self.entity_presence_mask & EPM_MOB) != 0 {
+            self.tick_bedrock_villages();
         }
         if !self.sculk_cursors.is_empty() {
             self.step_sculk_cursors(&mut changed);
