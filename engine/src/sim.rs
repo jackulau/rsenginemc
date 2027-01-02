@@ -1029,6 +1029,8 @@ pub struct Simulator {
     lit_at_start: Vec<Pos>,
     /// The Java piston whose push is being carried out. It counts as extended only afterwards, so it misses these updates.
     pushing_piston: Option<Pos>,
+    /// Pistons that a sculk sensor moves: it acts after the pistons of a tick, so they start in the next one.
+    held_block_events: Vec<BlockEvent>,
     dep_check_buf: Vec<Pos>,
 }
 
@@ -1458,6 +1460,7 @@ impl Simulator {
             be_inv_changed_buf: rb.be_inv_changed_buf,
             lit_at_start: Vec::new(),
             pushing_piston: None,
+            held_block_events: Vec::new(),
             dep_check_buf: rb.dep_check_buf,
         };
         sim.entity_meta_flags = recompute_entity_meta_flags(&sim.entity_meta);
@@ -1932,6 +1935,7 @@ impl Simulator {
             be_inv_changed_buf: Vec::new(),
             lit_at_start: Vec::new(),
             pushing_piston: None,
+            held_block_events: Vec::new(),
             dep_check_buf: Vec::new(),
         }
     }
@@ -5427,6 +5431,22 @@ impl Simulator {
         }
     }
 
+    /// `deliver_vibrations`; on Java the pistons this moves wait for the next tick (recorded on 1.21.4).
+    fn vibrations_arrive(&mut self, arrivals: Vec<PendingVibration>) {
+        let waiting = self.block_events.len();
+        self.deliver_vibrations(arrivals);
+        if !self.rules.version.is_bedrock() {
+            self.held_block_events.extend(self.block_events.drain(waiting..));
+        }
+    }
+
+    /// The block events of this tick are done: what sculk sensors asked for comes first in the next.
+    fn release_held_block_events(&mut self) {
+        for ev in self.held_block_events.drain(..).rev() {
+            self.block_events.push_front(ev);
+        }
+    }
+
     fn deliver_vibrations(&mut self, arrivals: Vec<PendingVibration>) {
         let mut all_triggered = Vec::new();
         let mut amethyst_reemit: Vec<(Pos, u8)> = Vec::new();
@@ -6119,7 +6139,7 @@ impl Simulator {
                 }
             });
             if !due_vibs.is_empty() {
-                self.deliver_vibrations(due_vibs);
+                self.vibrations_arrive(due_vibs);
             }
         }
 
@@ -6274,6 +6294,9 @@ impl Simulator {
                 guard += 1;
             }
         }
+        if !self.held_block_events.is_empty() {
+            self.release_held_block_events();
+        }
 
         // Sync entity_presence_mask in O(1) if Phase 1/2 spawned items, minecarts, boats, or ender pearls!
         if self.entities.len() != ent_len_before {
@@ -6317,7 +6340,7 @@ impl Simulator {
                     }
                 });
                 if !due_vibs.is_empty() {
-                    self.deliver_vibrations(due_vibs);
+                    self.vibrations_arrive(due_vibs);
                 }
             }
             self.pending_subtick_tiles.clear();
@@ -6362,7 +6385,7 @@ impl Simulator {
             }
             self.subtick_stage = if !self.pending_subtick_tiles.is_empty() {
                 SubTickStage::TileTicks
-            } else if !self.block_events.is_empty() {
+            } else if !self.block_events.is_empty() || !self.held_block_events.is_empty() {
                 SubTickStage::BlockEvents
             } else if self.has_moving_pistons
                 || !self.retracting_pistons.is_empty()
@@ -6433,6 +6456,7 @@ impl Simulator {
                     self.subtick_be_guard += 1;
                     let rem = self.block_events.len();
                     if rem == 0 || self.subtick_be_guard >= 256 {
+                        self.release_held_block_events();
                         self.subtick_stage = if self.has_moving_pistons
                             || !self.retracting_pistons.is_empty()
                             || !self.jukebox_state.is_empty()
@@ -6447,6 +6471,7 @@ impl Simulator {
                     }
                     (2u8, "BlockEvent", elbl, Some(epos), false, rem)
                 } else {
+                    self.release_held_block_events();
                     self.subtick_stage = if self.has_moving_pistons
                         || !self.retracting_pistons.is_empty()
                         || !self.jukebox_state.is_empty()

@@ -8946,6 +8946,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_wave26_counts_behind_sensors_as_recorded() {
+        use crate::storage::{Inventory, ItemStack};
+        // Weighted plates look every 10 ticks: one more comes after 3 ticks, one goes after 13.
+        for (kind, first, want) in [(PlateKind::LightWeighted, 1, [1, 2, 1]), (PlateKind::HeavyWeighted, 1, [1, 1, 1]), (PlateKind::HeavyWeighted, 10, [1, 2, 1])] {
+            let mut c = w24_lawn(8, WorldEnvironment::default());
+            c.set(Pos::new(0, 1, 0), Block::PressurePlate { kind, power: 0 });
+            let pigs: Vec<u32> = (0..=first).map(|_| w21_mob(&mut c, [6.5, 1.0, 6.5], MobKind::Pig)).collect();
+            for &id in &pigs {
+                c.entity_meta.insert(id, EntityMeta { no_ai: true, ..EntityMeta::default() });
+            }
+            let mut sim = w21_open(&c);
+            sim.step_ticks(25);
+            let mut seen = Vec::new();
+            for t in 0..50 {
+                for (n, &id) in pigs.iter().enumerate() {
+                    let on = if n == 0 { t < 13 } else if n < first { true } else { t >= 3 };
+                    sim.entities.iter_mut().find(|e| e.id == id).unwrap().pos = if on { [0.5, 1.0, 0.5] } else { [6.5, 1.0, 6.5] };
+                }
+                sim.step_tick();
+                seen.push(match sim.blocks[&Pos::new(0, 1, 0)] { Block::PressurePlate { power, .. } => power, _ => 0 });
+            }
+            let game: Vec<u8> = (0..50).map(|t| want[usize::min(t / 10, 2)]).collect();
+            assert_eq!(seen, game, "{kind:?} from {first}");
+        }
+
+        // A comparator reads the chest cart on a detector rail two ticks after the rail has looked, every 20 ticks.
+        for stay in [5, 25, 45] {
+            let mut c = w24_lawn(8, WorldEnvironment::default());
+            c.set(Pos::new(0, 1, 0), Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false });
+            c.set(Pos::new(0, 1, 1), Block::Comparator { facing: Dir::South, mode: ComparatorMode::Compare, output: 0 });
+            c.set(Pos::new(0, 1, 2), Block::Dust { power: 0, dot: false });
+            let full = |slots: usize| {
+                let mut inv = Inventory::new(27);
+                for s in 0..slots {
+                    inv.slots[s] = Some(ItemStack::new("stone", 64));
+                }
+                inv
+            };
+            let id = c.add_entity([6.5, 1.0, 6.5], [0.0; 3], EntityKind::Minecart { axis: RailAxis::EastWest, variant: MinecartKind::Chest, inventory: Some(full(12)), fuse: None });
+            let mut sim = w21_open(&c);
+            sim.step_ticks(25);
+            let (mut seen, mut game) = (Vec::new(), Vec::new());
+            for t in 1..=90 {
+                let cart = sim.entities.iter_mut().find(|e| e.id == id).unwrap();
+                (cart.pos, cart.vel) = (if t <= stay { [0.5, 1.0625, 0.5] } else { [6.5, 1.0, 6.5] }, [0.0; 3]);
+                if stay == 45 && (t == 9 || t == 29) {
+                    if let EntityKind::Minecart { inventory, .. } = &mut cart.kind {
+                        *inventory = Some(full(if t == 9 { 14 } else { 27 }));
+                    }
+                }
+                sim.step_tick();
+                seen.push([&Pos::new(0, 1, 1), &Pos::new(0, 1, 2)].map(|p| match sim.blocks[p] { Block::Comparator { output, .. } => output, Block::Dust { power, .. } => power, _ => 0 }));
+                let looks = (stay + 19) / 20;
+                let sig = if t < 3 || t > 20 * looks + 2 { 0 } else if stay < 45 { 7 } else { [7, 8, 15][(t as usize - 3) / 20] };
+                game.push([sig; 2]);
+            }
+            assert_eq!(seen, game, "the cart stays {stay} ticks");
+        }
+    }
+
     /// 20 villagers, each between its bed and its composter, on one floor at y=1. With `cells` glass keeps each at its place.
     fn w26_bedrock_farm(beds: i32, cells: bool) -> Circuit {
         let mut c = w24_lawn(24, WorldEnvironment { time_of_day: 1000, ..WorldEnvironment::default() });

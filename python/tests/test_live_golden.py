@@ -197,6 +197,34 @@ class LiveGoldenTests(unittest.TestCase):
     def test_rare_circuits(self) -> None:
         self.assertGreater(self.replay_circuits("rare_cases", "rare_", RARE_BUT_DIFFERENT), 30)
 
+    def test_circuits_in_any_build_order(self) -> None:
+        by_order = [n for n in (p["name"] for p in self.files["order_check"]["probes"]) if n.split("_")[2] in ("1017", "1022", "1034", "1030", "1051") or n == "order_bulbs_1049_backwards"]
+        self.assertEqual(self.replay_circuits("order_check", "order_", dict.fromkeys(by_order, PLACED)), 70)
+
+    def test_circuits_tick_by_tick(self) -> None:
+        recording = self.files["sensor_timing"]
+        ticks = 0
+        for name in ("rare_rails_1011", "fuzz_rails_5008", "rare_sculk_1047_without_drops", "rare_waterlogged_1014_without_drops", "rare_waterlogged_1016_without_drops"):
+            probe = next(p for p in recording["probes"] if p["name"] == "timing_" + name)
+            circuit, seen = probe["setup"][0]["deploy_circuit"], probe["observed"]
+            cells, schedule, t = _Snapshot(circuit, seen["cells_at_start"][0], recording["palette"]).cells, [], 0
+            for s in probe["steps"]:
+                schedule += [{"tick": t + 1, "port": k, "value": v} for k, v in s.get("inputs", {}).items()]
+                t += s.get("each_tick_cells", 0)
+            for t, change in enumerate(seen["changes"], 1):
+                cells.update({tuple(map(int, k.split(","))): recording["palette"][n] for k, n in change.items()})
+                eng = self.engine.simulate(circuit, ticks=t, schedule=[s for s in schedule if s["tick"] <= t], silent_inputs=True, version=self.version)["final_circuit"]
+                game = {at: _parse_state(text) for at, text in ({tuple(b["pos"]): "air" for b in (*circuit["blocks"], *eng["blocks"])} | cells).items()}
+                bad = fuzz.compare_states(eng["blocks"], {at: (s["name"], s["properties"]) for at, s in game.items()})
+                # While a piston comes back the game calls its base a moving piston.
+                bad = [b for b in bad if (b["rs"]["name"], b["mc"]["name"]) != ("piston", "moving_piston")]
+                with self.subTest(name, tick=t):
+                    self.assertEqual(bad, [])
+                    if "cart" in seen:
+                        self.assertTrack([eng["entities"][0]["pos"]], [seen["cart"][t][0]])
+                ticks += 1
+        self.assertEqual(ticks, 940)
+
     # ---------------------------------------------------------------------------------------------- falling and blasts
 
     def test_falling_blocks(self) -> None:
