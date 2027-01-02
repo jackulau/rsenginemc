@@ -1025,7 +1025,7 @@ pub struct Simulator {
     phys_extra_buf: PhysicsStepExtra,
     be_changed_buf: Vec<Pos>,
     be_inv_changed_buf: Vec<Pos>,
-    /// Lit torches, and dust whose power changed while the circuit was loaded; empty once it runs.
+    /// Dust whose power changed while the circuit was loaded; empty once it runs.
     lit_at_start: Vec<Pos>,
     /// The Java piston whose push is being carried out. It counts as extended only afterwards, so it misses these updates.
     pushing_piston: Option<Pos>,
@@ -3648,7 +3648,6 @@ impl Simulator {
             );
             self.lit_at_start = init_dust;
         }
-        self.lit_at_start.extend(all_positions.iter().filter(|&p| matches!(self.blocks.get(p), Some(Block::Torch { lit: true, .. }))));
         self.rail_cache_dirty = false;
         self.physics_cache_dirty = false;
         self.dust_graph_dirty = false;
@@ -14648,7 +14647,12 @@ impl Simulator {
     /// powers them), unless dust that has just lit up or a lit torch powers them: both update two blocks around.
     /// Recorded on 1.21.4: such a piston is out, in whatever order the circuit is built.
     fn lit_at_start_near(&self, p: Pos) -> bool {
-        self.lit_at_start.iter().any(|d| (d.x - p.x).abs() + (d.y - p.y).abs() + (d.z - p.z).abs() <= 2)
+        let near = |d: &Pos| (d.x - p.x).abs() + (d.y - p.y).abs() + (d.z - p.z).abs() <= 2;
+        self.lit_at_start.iter().any(near)
+            || Dir::ALL.iter().flat_map(|&a| Dir::ALL.iter().map(move |&b| (a, b))).any(|(a, b)| {
+                let q = p.offset(a);
+                [q, q.offset(b)].iter().any(|c| matches!(self.blocks.get(c), Some(Block::Torch { lit: true, .. })))
+            })
     }
 
     fn propagate_instant(&mut self, initial_changed: &[Pos], trigger_observers: bool) {
