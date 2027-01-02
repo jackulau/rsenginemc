@@ -112,6 +112,10 @@ pub fn mixed_dye(a: u8, b: u8) -> Option<u8> {
     })
 }
 
+fn is_pet(mob: MobKind) -> bool {
+    matches!(mob, MobKind::Wolf | MobKind::Cat)
+}
+
 fn rolls(rng: &mut u64, one_in: u64) -> bool {
     splitmix64(rng) % one_in == 0
 }
@@ -122,7 +126,7 @@ impl Simulator {
         let version = self.rules.version;
         let id = self.entities[idx].id;
         let tamed = self.entity_meta.get(&id).is_some_and(|m| m.tamed);
-        let pet = matches!(mob, MobKind::Wolf | MobKind::Cat);
+        let pet = is_pet(mob);
         if !tamed && (pet || mob == MobKind::Ocelot) {
             let wants = if mob == MobKind::Wolf { item == "bone" } else { is_food(mob, item, version) };
             if !wants {
@@ -163,6 +167,96 @@ impl Simulator {
         meta.in_love_ticks = LOVE_GT;
         self.entity_meta_flags |= EM_HAS_LIVING;
         Some("in_love")
+    }
+
+    /// A tamed wolf or cat on dry ground that was told to sit, or whose owner is not in the world (`SitWhenOrderedToGoal`).
+    pub(super) fn pet_sits(&self, ent: &Entity) -> bool {
+        ent.on_ground
+            && ent.mob_kind().is_some_and(is_pet)
+            && self.entity_meta.get(&ent.id).is_some_and(|m| m.tamed && (m.pet_sitting || m.owner_offline))
+            && !get_block(&self.blocks, ent.block_pos()).is_water()
+    }
+
+    /// Tell a tamed wolf or cat to `sit` or `stand`, or let its owner leave (`owner_leaves`) or come back
+    /// (`owner_returns`), which counts for all pets of the same owner. `Ok(Some(..))` says why it was ignored.
+    pub fn pet_action(&mut self, entity_id: u32, action: &str) -> Result<Option<&'static str>, String> {
+        let (_, mob) = self.mob_kind_of(entity_id)?;
+        if !is_pet(mob) {
+            return Ok(Some("only wolves and cats are pets here"));
+        }
+        let Some(meta) = self.entity_meta.get_mut(&entity_id).filter(|m| m.tamed) else {
+            return Ok(Some("tame it first"));
+        };
+        let away = match action {
+            "sit" | "stand" if meta.owner_offline => return Ok(Some("only its owner can tell it that")),
+            "sit" | "stand" => {
+                meta.pet_sitting = action == "sit";
+                meta.walk_target = None;
+                return Ok(None);
+            }
+            "owner_leaves" => true,
+            "owner_returns" => false,
+            _ => return Err(format!("Unknown pet action '{}'", action)),
+        };
+        let owner = meta.owner.clone();
+        let pets: Vec<u32> = self.entities.iter().filter(|e| e.alive && e.mob_kind().is_some_and(is_pet)).map(|e| e.id).collect();
+        for id in pets {
+            if let Some(m) = self.entity_meta.get_mut(&id).filter(|m| m.tamed && m.owner == owner) {
+                (m.owner_offline, m.walk_target) = (away, None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// `FollowOwnerGoal`: from 10 blocks away a pet walks to its owner until it is 2 blocks (cats: 5) away; from 12 it
+    /// teleports. The owner is the player of the environment. `walk_target` marks a pet on its way.
+    fn follow_owner(&mut self, idx: usize, mob: MobKind) {
+        const START: f64 = 10.0;
+        const TELEPORT: f64 = 12.0;
+        let Some(owner) = self.environment.player_pos else { return };
+        let (id, pos, age) = (self.entities[idx].id, self.entities[idx].pos, self.entities[idx].age);
+        let stop = if mob == MobKind::Cat { 5.0 } else { 2.0 };
+        let held = self.entity_meta.get(&id).is_none_or(|m| m.leash_holder.is_some() || m.leash_knot.is_some() || m.vehicle.is_some());
+        let walking = self.entity_meta.get(&id).is_some_and(|m| m.walk_target.is_some());
+        let d2 = dist2(pos, owner);
+        let near = if walking { d2 <= stop * stop } else { d2 < START * START };
+        if held || near || self.pet_sits(&self.entities[idx]) {
+            if walking {
+                self.entity_meta.entry(id).or_default().walk_target = None;
+            }
+            return;
+        }
+        let home = Pos::new(owner[0].floor() as i32, owner[1].floor() as i32, owner[2].floor() as i32);
+        self.entity_meta.entry(id).or_default().walk_target = Some(home);
+        if d2 >= TELEPORT * TELEPORT {
+            if !walking || age % 10 == 0 {
+                self.teleport_to_owner(idx, home);
+            }
+            return;
+        }
+        let speed = habits(mob).map_or(0.3, |h| h.speed);
+        let (to, near) = Self::path_step(&self.entities[idx], owner, owner);
+        self.stroll(idx, to, speed, near);
+    }
+
+    /// Ten random spots 2 to 3 blocks around the owner; the first with a floor and room for the pet is taken.
+    fn teleport_to_owner(&mut self, idx: usize, home: Pos) {
+        for _ in 0..10 {
+            let mut roll = |spread: i32| (splitmix64(&mut self.world_rng_state) % (2 * spread + 1) as u64) as i32 - spread;
+            let (dx, dz) = (roll(3), roll(3));
+            if dx.abs() < 2 && dz.abs() < 2 {
+                continue;
+            }
+            let feet = home.add(dx, roll(1), dz);
+            let floor = get_block(&self.blocks, feet.offset(Dir::Down));
+            if get_block(&self.blocks, feet).is_air() && floor.has_sturdy_top() && !floor.kind_name().ends_with("leaves") {
+                let ent = &mut self.entities[idx];
+                ent.pos = [feet.x as f64 + 0.5, feet.y as f64, feet.z as f64 + 0.5];
+                ent.vel = [0.0; 3];
+                self.entity_meta.entry(self.entities[idx].id).or_default().walk_target = None;
+                return;
+            }
+        }
     }
 
     /// Who may breed with whom, apart from both being in love.
@@ -228,6 +322,7 @@ impl Simulator {
             MobKind::Wolf | MobKind::Cat => {
                 meta.tamed = ma.is_some_and(|m| m.tamed);
                 meta.owner = ma.and_then(|m| m.owner.clone());
+                meta.owner_offline = ma.is_some_and(|m| m.owner_offline);
                 if mob == MobKind::Wolf && meta.tamed {
                     hp = tame_wolf_health(self.rules.version);
                 }
@@ -278,6 +373,7 @@ impl Simulator {
             Some(m) if m.no_ai => {}
             Some(m) if m.has_egg => self.tick_turtle_nest(idx, changed, vibs),
             Some(m) if m.frog_pregnant => self.tick_frog_spawn(idx, changed, vibs),
+            Some(m) if m.tamed && m.mate.is_none() && is_pet(mob) => self.follow_owner(idx, mob),
             _ => {}
         }
     }

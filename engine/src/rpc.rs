@@ -1173,6 +1173,9 @@ impl RpcState {
                 if let Some(raid) = params.get("raid_active").and_then(Json::as_bool) {
                     tl.sim.environment.raid_active = raid;
                 }
+                if let Some(on) = params.get("trader_spawning").and_then(Json::as_bool) {
+                    tl.sim.environment.trader_spawning = on;
+                }
                 tl.sim.set_environment_fields(
                     biome,
                     moon_phase,
@@ -1194,6 +1197,7 @@ impl RpcState {
                 o.insert("witch_hut", Json::Bool(tl.sim.environment.witch_hut));
                 o.insert("pillager_outpost", Json::Bool(tl.sim.environment.pillager_outpost));
                 o.insert("raid_active", Json::Bool(tl.sim.environment.raid_active));
+                o.insert("trader_spawning", Json::Bool(tl.sim.environment.trader_spawning));
                 o.insert("player_mending_damage", Json::Num(tl.sim.player_mending_damage as f64));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
@@ -1234,6 +1238,42 @@ impl RpcState {
                 }
                 o.insert("passenger", opt_num(m.passenger));
                 o.insert("passenger2", opt_num(m.passenger2));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_pet_action" => (|| -> Result<Json, String> {
+                let eid = params.get("entity_id").and_then(Json::as_u64).ok_or("missing entity_id")? as u32;
+                let action = params.get("action").and_then(Json::as_str).ok_or("missing 'action'")?;
+                let tl = self.timeline_param(params)?;
+                let refused = tl.sim.pet_action(eid, action)?;
+                let m = tl.sim.entity_meta.get(&eid).cloned().unwrap_or_default();
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(refused.is_none()));
+                if let Some(why) = refused {
+                    o.insert("reason", Json::Str(why.into()));
+                }
+                o.insert("entity_id", Json::Num(eid as f64));
+                o.insert("pet_sitting", Json::Bool(m.pet_sitting));
+                o.insert("owner_offline", Json::Bool(m.owner_offline));
+                o.insert("state", timeline_state_to_json(tl));
+                Ok(o)
+            })(),
+            "timeline_spawn_trader" => (|| -> Result<Json, String> {
+                let pos = match params.get("pos") {
+                    Some(v) if !matches!(v, Json::Null) => Some(vec3_from_json(v)?),
+                    _ => None,
+                };
+                let tl = self.timeline_param(params)?;
+                let around = pos.or(tl.sim.environment.player_pos).ok_or("give 'pos' or set player_pos first")?;
+                let came = tl.sim.spawn_wandering_trader(around);
+                let mut o = Json::obj();
+                o.insert("ok", Json::Bool(came.is_ok()));
+                if let Err(why) = came {
+                    o.insert("reason", Json::Str(why.into()));
+                }
+                let ids = came.unwrap_or_default();
+                o.insert("trader_id", ids.first().map_or(Json::Null, |&id| Json::Num(id as f64)));
+                o.insert("llama_ids", Json::Arr(ids.iter().skip(1).map(|&id| Json::Num(id as f64)).collect()));
                 o.insert("state", timeline_state_to_json(tl));
                 Ok(o)
             })(),
@@ -3275,6 +3315,19 @@ fn note_play_to_json(play: &NotePlay) -> Json {
 /// Raid flag, ringing bells and the last note, shared by full states and deltas.
 fn insert_interaction_state(o: &mut Json, sim: &Simulator) {
     o.insert("raid_active", Json::Bool(sim.environment.raid_active));
+    o.insert("trader_spawning", Json::Bool(sim.environment.trader_spawning));
+    let effects = sim
+        .active_effects
+        .iter()
+        .map(|e| {
+            let mut eo = Json::obj();
+            eo.insert("kind", Json::Str(e.kind.clone()));
+            eo.insert("amplifier", Json::Num(e.amplifier as f64));
+            eo.insert("ticks_left", Json::Num(e.ticks_left as f64));
+            eo
+        })
+        .collect();
+    o.insert("active_effects", Json::Arr(effects));
     o.insert("last_note_played", sim.last_note_played.as_ref().map_or(Json::Null, note_play_to_json));
     let bells = sim
         .bell_states

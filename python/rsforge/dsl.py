@@ -696,6 +696,8 @@ class CircuitBuilder:
         pillager_outpost: Optional[bool] = None,
         difficulty: Optional[str] = None,
         player_gold_armor: Optional[bool] = None,
+        trader_spawning: Optional[bool] = None,
+        raid_active: Optional[bool] = None,
     ) -> "CircuitBuilder":
         """Configure world environment (time, weather, dimension, biome, moon_phase 0..7, structure flags, player sphere, gamerules)."""
         tod = int(time_of_day) % 24000
@@ -733,6 +735,10 @@ class CircuitBuilder:
             env["difficulty"] = str(difficulty).strip().lower()
         if player_gold_armor is not None:
             env["player_gold_armor"] = bool(player_gold_armor)
+        if raid_active is not None:
+            env["raid_active"] = bool(raid_active)
+        if trader_spawning is not None:
+            env["trader_spawning"] = bool(trader_spawning)
         self._environment = env
         return self
 

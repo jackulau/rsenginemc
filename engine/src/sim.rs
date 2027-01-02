@@ -19,6 +19,8 @@ mod breeding;
 mod interactions;
 #[path = "llamas.rs"]
 mod llamas;
+#[path = "trader_spawner.rs"]
+mod trader_spawner;
 pub use animals::mixed_dye;
 pub use llamas::llama_strength;
 pub use interactions::{is_open_water, ridden_jump_scale, AnvilUse, BellState, GrindstoneUse, MountResult, NotePlay, ReelResult, BELL_REVEAL_GT};
@@ -844,6 +846,9 @@ pub struct Simulator {
     pub player_xp_collected: u32,
     /// Bells that are shaking or resonating.
     pub bell_states: Vec<BellState>,
+    pub trader_spawner: trader_spawner::TraderSpawner,
+    /// The mob each full conduit has locked on to.
+    pub conduit_targets: Vec<(Pos, u32)>,
     pub last_note_played: Option<NotePlay>,
     pub player_regeneration_ticks: u16,
     pub player_mining_fatigue_ticks: u16,
@@ -1154,6 +1159,12 @@ impl Drop for Simulator {
     }
 }
 
+/// Squared distance between two blocks.
+fn block_dist2(a: Pos, b: Pos) -> i64 {
+    let d = |x: i32, y: i32| (x as i64 - y as i64).pow(2);
+    d(a.x, b.x) + d(a.y, b.y) + d(a.z, b.z)
+}
+
 impl Simulator {
     pub fn from_circuit(circuit: &Circuit) -> Self {
         Self::from_circuit_version(circuit, circuit.version)
@@ -1265,6 +1276,8 @@ impl Simulator {
             player_mending_damage: 0,
             player_xp_collected: 0,
             bell_states: Vec::new(),
+            trader_spawner: Default::default(),
+            conduit_targets: Vec::new(),
             last_note_played: None,
             player_regeneration_ticks: 0,
             player_mining_fatigue_ticks: 0,
@@ -1550,6 +1563,8 @@ impl Simulator {
         self.player_mending_damage = base.player_mending_damage;
         self.player_xp_collected = base.player_xp_collected;
         self.bell_states.clone_from(&base.bell_states);
+        self.trader_spawner = base.trader_spawner;
+        self.conduit_targets.clone_from(&base.conduit_targets);
         self.last_note_played = base.last_note_played;
         self.player_regeneration_ticks = base.player_regeneration_ticks;
         self.player_mining_fatigue_ticks = base.player_mining_fatigue_ticks;
@@ -1730,6 +1745,8 @@ impl Simulator {
             player_mending_damage: self.player_mending_damage,
             player_xp_collected: self.player_xp_collected,
             bell_states: self.bell_states.clone(),
+            trader_spawner: self.trader_spawner,
+            conduit_targets: self.conduit_targets.clone(),
             last_note_played: self.last_note_played,
             player_regeneration_ticks: self.player_regeneration_ticks,
             player_mining_fatigue_ticks: self.player_mining_fatigue_ticks,
@@ -1907,6 +1924,7 @@ impl Simulator {
             | (self.has_daylight_detectors as u8)
             | (self.has_beacons as u8)
             | (self.has_conduits as u8)
+            | (self.environment.trader_spawning as u8)
             | (self.has_trial_spawners as u8)
             | (self.has_pale_garden_blocks as u8)
             | (self.has_vaults as u8))
@@ -6388,13 +6406,7 @@ impl Simulator {
             }
             SubTickStage::BlockEntities => {
                 self.tick_block_entities();
-                let need_phys = self.has_falling
-                    || self.has_fluids
-                    || !self.entities.is_empty()
-                    || self.has_entity_sensors
-                    || self.has_random_tickables
-                    || self.has_daylight_detectors
-                    || !self.chunk_tickets.is_empty();
+                let need_phys = self.has_phase4_static() || self.has_phase4_dynamic();
                 let finished = !need_phys;
                 self.subtick_stage = if need_phys {
                     SubTickStage::WorldPhysics
@@ -6439,6 +6451,16 @@ impl Simulator {
                 self.current_subtick = 0;
                 break;
             }
+            if self.environment.trader_spawning {
+                let quiet = self.ticks_until_trader_check().min(n);
+                if quiet > 0 {
+                    self.gt += quiet;
+                    self.current_subtick = 0;
+                    self.trader_spawner.check_in -= quiet as u16;
+                    n -= quiet;
+                    continue;
+                }
+            }
             // Wave 16 Perf P5: Exact multi-tick passive-mob leap (bit-identical `gt`, `age`, `ai_timer`, `world_rng_state`!)
             if n >= 2
                 && self.subtick_stage == SubTickStage::Idle
@@ -6456,6 +6478,7 @@ impl Simulator {
                 && !self.has_entity_sensors
                 && !self.has_beacons
                 && !self.has_conduits
+                && !self.environment.trader_spawning
                 && !self.has_trial_spawners
                 && !self.has_pale_garden_blocks
                 && !self.has_vaults
@@ -6701,11 +6724,15 @@ impl Simulator {
             && self.active_effects.is_empty()
             && !self.has_beacons
             && !self.has_conduits
+            && !self.environment.trader_spawning
             && !self.has_trial_spawners
             && !self.has_pale_garden_blocks
             && !self.has_vaults
         {
             return;
+        }
+        if self.environment.trader_spawning {
+            self.tick_trader_spawner();
         }
         let mut changed = std::mem::take(&mut self.phys_changed_buf);
         changed.clear();
@@ -16131,11 +16158,6 @@ impl Simulator {
 
     /// Tick active status effects + 80-GT Beacon pyramid aura + 40-GT Conduit aura & 42-frame hostile attack!
     fn tick_beacons_and_conduits(&mut self) {
-        for eff in &mut self.active_effects {
-            eff.ticks_left = eff.ticks_left.saturating_sub(1);
-        }
-        self.active_effects.retain(|e| e.ticks_left > 0);
-
         let refresh_effect = |effects: &mut Vec<ActiveEffect>, kind: &str, amp: u8, dur: u32| {
             if let Some(ex) = effects.iter_mut().find(|e| e.kind == kind) {
                 if amp > ex.amplifier || (amp == ex.amplifier && dur > ex.ticks_left) {
@@ -16207,64 +16229,30 @@ impl Simulator {
                 if !cd.active {
                     continue;
                 }
-                // Conduit Power only reaches players who are in water or rain.
+                // Conduit Power only reaches players who are in water or rain. Distances count from block to block.
                 let in_range = match self.environment.player_pos {
                     Some(pp) => {
-                        let dx = pp[0] - (cd.pos.x as f64 + 0.5);
-                        let dy = pp[1] - (cd.pos.y as f64 + 0.5);
-                        let dz = pp[2] - (cd.pos.z as f64 + 0.5);
-                        dx * dx + dy * dy + dz * dz <= (cd.range as f64) * (cd.range as f64)
-                            && self.is_wet_at(Pos::new(
-                                pp[0].floor() as i32,
-                                pp[1].floor() as i32,
-                                pp[2].floor() as i32,
-                            ))
+                        let cell = Pos::new(pp[0].floor() as i32, pp[1].floor() as i32, pp[2].floor() as i32);
+                        block_dist2(cell, cd.pos) < (cd.range as i64).pow(2) && self.is_wet_at(cell)
                     }
                     None => true,
                 };
                 if in_range {
                     refresh_effect(&mut self.active_effects, "conduit_power", 0, 260);
                 }
-                if cd.attacks_hostiles {
-                    let mut target_idx: Option<usize> = None;
-                    let mut best_d2 = 64.0_f64;
-                    for (idx, ent) in self.entities.iter().enumerate() {
-                        if !ent.alive {
-                            continue;
-                        }
-                        // Wave 19 Bug #1: Complete 28-hostile Conduit list + sky-sight rain check + waterlogged check!
-                        let is_hostile = matches!(
-                            ent.kind,
-                            EntityKind::Mob { mob_type, .. } if mob_type.is_hostile_for_conduit()
-                        );
-                        if !is_hostile {
-                            continue;
-                        }
-                        let ebp = ent.block_pos();
-                        if !self.is_wet_at(ebp) {
-                            continue;
-                        }
-                        let dx = ent.pos[0] - (cd.pos.x as f64 + 0.5);
-                        let dy = ent.pos[1] - (cd.pos.y as f64 + 0.5);
-                        let dz = ent.pos[2] - (cd.pos.z as f64 + 0.5);
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 <= best_d2 {
-                            best_d2 = d2;
-                            target_idx = Some(idx);
-                        }
+                let target = if cd.attacks_hostiles { self.conduit_target(cd.pos) } else { None };
+                self.conduit_targets.retain(|&(p, _)| p != cd.pos);
+                let Some(ti) = target else { continue };
+                let id = self.entities[ti].id;
+                self.conduit_targets.push((cd.pos, id));
+                if let EntityKind::Mob { health, hurt_cooldown, .. } = &mut self.entities[ti].kind {
+                    if *hurt_cooldown == 0 {
+                        *health -= 4.0;
+                        *hurt_cooldown = 10;
                     }
-                    if let Some(ti) = target_idx {
-                        if let EntityKind::Mob { health, hurt_cooldown, .. } = &mut self.entities[ti].kind {
-                            if *hurt_cooldown == 0 {
-                                *health -= 4.0;
-                                *hurt_cooldown = 10;
-                            }
-                            if *health <= 0.0 {
-                                // Settle the death now, without player-kill credit.
-                                let id = self.entities[ti].id;
-                                self.damage_mob_with_weapon(id, 0.0, false);
-                            }
-                        }
+                    if *health <= 0.0 {
+                        // Settle the death now, without player-kill credit.
+                        self.damage_mob_with_weapon(id, 0.0, false);
                     }
                 }
             }
@@ -16290,6 +16278,39 @@ impl Simulator {
                 refresh_effect(&mut self.active_effects, "mining_fatigue", 2, 6000);
             }
         }
+
+        // Players tick after beacons and conduits, so a fresh effect has already lost a tick when this one ends.
+        for eff in &mut self.active_effects {
+            eff.ticks_left = eff.ticks_left.saturating_sub(1);
+        }
+        self.active_effects.retain(|e| e.ticks_left > 0);
+    }
+
+    /// Who a full conduit hits now: the mob it locked on to while that one is within 8 blocks, or else a random hostile
+    /// mob in water or rain in the box 8 blocks around it. After losing its mob it pauses for one beat.
+    fn conduit_target(&mut self, pos: Pos) -> Option<usize> {
+        if let Some(&(_, id)) = self.conduit_targets.iter().find(|&&(p, _)| p == pos) {
+            let held = self.entities.iter().position(|e| e.alive && e.id == id);
+            return held.filter(|&i| block_dist2(self.entities[i].block_pos(), pos) < 64);
+        }
+        let in_box = |e: &Entity| {
+            let half = e.half_width();
+            let overlaps = |at: f64, below: f64, above: f64, c: i32| at + above > c as f64 - 8.0 && at - below < c as f64 + 9.0;
+            overlaps(e.pos[0], half, half, pos.x) && overlaps(e.pos[1], 0.0, e.height(), pos.y) && overlaps(e.pos[2], half, half, pos.z)
+        };
+        let near: Vec<usize> = (0..self.entities.len())
+            .filter(|&i| {
+                let e = &self.entities[i];
+                e.alive
+                    && e.mob_kind().is_some_and(|k| k.is_hostile_for_conduit())
+                    && in_box(e)
+                    && self.is_wet_at(e.block_pos())
+            })
+            .collect();
+        if near.len() < 2 {
+            return near.first().copied();
+        }
+        Some(near[(splitmix64(&mut self.world_rng_state) % near.len() as u64) as usize])
     }
 
     /// Java 1.21 Trial Spawner state machine (`waiting_for_players -> active -> waiting_for_reward_ejection -> ejecting_reward -> cooldown`)
@@ -18371,6 +18392,7 @@ impl Simulator {
                 if let Some(meta) = self.entity_meta.get_mut(&entity_id) {
                     meta.camel_sitting = false;
                     meta.camel_pose_ticks = 0;
+                    meta.camel_rest_ticks = 0;
                 }
             } else if mob_type == MobKind::Axolotl && dmg > 0.0 {
                 let abp = Pos::new(epos[0].floor() as i32, epos[1].floor() as i32, epos[2].floor() as i32);
@@ -19331,6 +19353,7 @@ impl FastRepeaterPlan {
             || sim.has_daylight_detectors
             || sim.has_beacons
             || sim.has_conduits
+            || sim.environment.trader_spawning
             || sim.has_trial_spawners
             || sim.has_pale_garden_blocks
             || sim.has_vaults

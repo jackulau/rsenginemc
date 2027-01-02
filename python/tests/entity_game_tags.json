@@ -26,6 +26,7 @@
     [{"type": "mob", "mob": "wandering_trader", "trader_offers": [{"buy": {"item": "emerald", "count": 5}, "sell": {"item": "nautilus_shell", "count": 1}, "uses": 2, "max_uses": 5, "price_multiplier": 0.05}]}, ["uses:2", "maxUses:5", "minecraft:nautilus_shell"]],
     [{"type": "boat", "wood": "bamboo"}, ["minecraft:bamboo_raft"]],
     [{"type": "mob", "mob": "llama", "llama_strength": 4, "llama_variant": 1, "temper": 9, "tamed": true, "llama_carpet": "blue_carpet"}, ["Strength:4", "Variant:1", "Temper:9", "Tame:1b", "id:minecraft:blue_carpet"]],
+    [{"type": "mob", "mob": "wolf", "tamed": true, "pet_sitting": true}, ["Sitting:1b"]],
     [{"type": "mob", "mob": "trader_llama", "trader_despawn_ticks": 400}, ["Strength:3", "DespawnDelay:400"]],
     [{"type": "mob", "mob": "bat"}, ["BatFlags:1b"]],
     [{"type": "mob", "mob": "bat", "bat_flying": true}, ["BatFlags:0b"]],

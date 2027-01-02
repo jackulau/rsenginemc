@@ -594,6 +594,163 @@ class LiveGoldenTests(unittest.TestCase):
                 want = probe["observed"]
                 self.assertEqual((100 - out["xp_level_cost"], out["new_repair_cost"]), (want["levels_left"], want["sword"]["minecraft:repair_cost"]))
 
+    # ---------------------------------------------------------------------------------------------- camels
+
+    def test_camel_getting_up_holds_it(self) -> None:
+        for probe in self.named("camel_standing_up_holds_it"):
+            game = [p[0] for p in probe["observed"]["Pos"]]
+            pair = [_mob(1, "camel", [-3.5, 0, 0.5], camel_pose_ticks=52, in_love_ticks=600),
+                    _mob(2, "camel", [3.5, 0, 0.5], no_ai=True, in_love_ticks=600)]
+            with self.subTest(probe["name"]), self.world([], pair, size=6) as tl:
+                seen = [self.find(tl.step(1), 1)["pos"][0] for _ in game]
+                first = [next(t for t, x in enumerate(xs, 1) if x != -3.5) for xs in (seen, game)]
+                # The partner is looked for every 20 ticks, so the walk may start that much later.
+                self.assertEqual(first[1], 52)
+                self.assertTrue(52 <= first[0] <= 72, first)
+
+    def test_hurt_camel_stands_at_once(self) -> None:
+        game = self.seen("camel_sitting_hurt_stands_up")
+        # `standUpInstantly`: the pose change counts as 52 ticks old, one more than it takes.
+        self.assertEqual(game["game_time_after_damage"] - game["LastPoseTick_after_damage"], 53)
+        with self.world([], [_mob(1, "camel", [0.5, 0, 0.5], camel_sitting=True)]) as tl:
+            tl.step(5)
+            tl.damage_mob(1, 1.0)
+            camel = self.find(tl.step(1), 1)
+        self.assertFalse(camel.get("camel_sitting") or camel.get("camel_pose_ticks"))
+
+    def test_idle_camel_changes_pose(self) -> None:
+        o = self.seen("camel_idle_sitting")
+        times = [abs(t) for t in o["pose_changes"][1:]]
+        game = [b - a for a, b in zip(times, times[1:])]
+        gaps: List[int] = []
+        for seed in range(4):
+            with self.world([], [_mob(1, "camel", [0.5, 0, 0.5])], seed=seed) as tl:
+                sits, last = False, None
+                for t in range(6000):
+                    now = bool(self.find(tl.step(1), 1).get("camel_sitting"))
+                    if now != sits:
+                        gaps += [t - last] if last is not None else []
+                        sits, last = now, t
+        self.assertEqual(min(game), 400)
+        self.assertGreaterEqual(min(gaps), 400)
+        self.assertLess(abs(sum(gaps) / len(gaps) - sum(game) / len(game)), 45)
+
+    # ---------------------------------------------------------------------------------------------- conduits
+
+    @staticmethod
+    def _conduit(probe: Dict[str, Any]) -> List[Block]:
+        """The recorded frame, water and glass around a conduit at (0, 6, 0)."""
+        cells: Dict[Tuple[int, int, int], Block] = {}
+        for cmd in probe["setup"]:
+            word, *rest = cmd.split()
+            if word == "fill":
+                a, b = ([int(v[1:] or 0) for v in rest[i:i + 3]] for i in (0, 3))
+                kind = rest[6]
+                spots = [(x, y, z) for x in range(a[0], b[0] + 1) for y in range(a[1], b[1] + 1) for z in range(a[2], b[2] + 1)]
+            elif word == "setblock":
+                spots, kind = [tuple(int(v[1:] or 0) for v in rest[:3])], rest[3]
+            else:
+                continue
+            for p in spots:
+                block = {"type": "water", "level": 0} if kind == "water" else {"type": "glass"} if kind == "glass" else {"type": kind}
+                cells[p] = {**block, "pos": list(p)}
+        return list(cells.values())
+
+    def test_conduit_power_reach_and_countdown(self) -> None:
+        for probe in self.named("conduit_power_frame_"):
+            o, distance = probe["observed"], int(probe["name"].rsplit("_", 1)[1])
+            want = o["conduit_power"]
+            with self.subTest(probe["name"]), self.world(self._conduit(probe), player_pos=[distance + 0.5, 6, 0.5]) as tl:
+                seen = []
+                for _ in range(120):
+                    fx = tl.step(1).get("active_effects") or []
+                    seen.append(next((e["ticks_left"] for e in fx if e["kind"] == "conduit_power"), None))
+                # Both beat every 40 ticks of the world clock; only the phase differs.
+                start = [next((t for t, v in enumerate(track) if v), None) for track in (seen, want)]
+                self.assertEqual(start[0] is None, start[1] is None)
+                if start[1] is not None:
+                    self.assertEqual(o["game_time"][start[1]] % 40, 0)
+                    n = len(want) - start[1]
+                    self.assertEqual(seen[start[0]:start[0] + n], want[start[1]:])
+
+    def test_conduit_hits_drowned(self) -> None:
+        for probe in self.named("conduit_hits_drowned_frame_"):
+            o = probe["observed"]
+            victim = _mob(1, "drowned", [3.5, 6, 3.5], health=1000, max_health=1000, no_ai=True)
+            with self.subTest(probe["name"]), self.world(self._conduit(probe), [victim]) as tl:
+                seen = [self.find(tl.step(1), 1)["health"] for _ in range(240)]
+            hits = [[t for t, (a, b) in enumerate(zip(track, track[1:]), 1) if b < a] for track in (seen, o["Health"])]
+            self.assertEqual([b - a for a, b in zip(hits[0], hits[0][1:])][:4], [b - a for a, b in zip(hits[1], hits[1][1:])])
+            self.assertEqual(bool(hits[0]), bool(hits[1]))
+            if hits[0]:
+                self.assertEqual({o["game_time"][t] % 40 for t in hits[1]}, {0})
+                self.assertEqual(seen[hits[0][0] - 1] - seen[hits[0][0]], 4.0)
+
+    # ---------------------------------------------------------------------------------------------- anvil wear
+
+    def assertSameRate(self, a: int, n: int, b: int, m: int) -> None:
+        """Two counts of the same dice: no more than 3.5 standard errors apart."""
+        p = (a + b) / (n + m)
+        self.assertLessEqual(abs(a / n - b / m), 3.5 * (p * (1 - p) * (1 / n + 1 / m)) ** 0.5 + 1e-9, (a, n, b, m))
+
+    def test_falling_anvil_wear(self) -> None:
+        for height in (3, 10, 20):
+            game = self.seen(f"anvil_wear_{height:02d}")["counts"]
+            spots = [(x, z) for x in range(-14, 15, 2) for z in range(-9, 10, 2)]
+            with self.subTest(height), self.world([{"type": "anvil", "pos": [x, height, z]} for x, z in spots], size=15) as tl:
+                kinds = [b["type"] for b in tl.step(80)["blocks"] if b["pos"][1] == 0]
+            self.assertEqual(len(kinds), len(spots))
+            self.assertEqual(game["damaged_anvil"] + game["air"] + kinds.count("damaged_anvil"), 0)
+            self.assertSameRate(kinds.count("chipped_anvil"), len(kinds), game["chipped_anvil"], 60)
+
+    def test_anvil_wear_per_use(self) -> None:
+        game = self.seen("anvil_wear_per_use")["counts"]
+        chipped, uses = 0, 400
+        with self.world([{"type": "anvil", "pos": [x, 0, z]} for x in range(-10, 10) for z in range(-10, 10)], size=10) as tl:
+            for n in range(uses):
+                chipped += tl.use_anvil((n % 20 - 10, 0, n // 20 - 10), {"item": "stick"}, rename="probe")["anvil_block_after"] == "chipped_anvil"
+        self.assertSameRate(chipped, uses, game["chipped_anvil"], sum(game.values()))
+
+    # ---------------------------------------------------------------------------------------------- pets and traders
+
+    def test_pets_without_their_owner(self) -> None:
+        for kind in ("wolf", "cat"):
+            game = self.seen(f"breed_{kind}_owner_offline")
+            self.assertIsNone(game["birth_tick"])
+            tick, state = self._pair((kind, kind), most=250, each=[{"tamed": True, "owner_offline": True}] * 2)
+            with self.subTest(kind):
+                self.assertIsNone(tick)
+                for eid, side in ((1, "a"), (2, "b")):
+                    pet = self.find(state, eid)
+                    self.assertEqual(pet["in_love_ticks"], game[side + "_InLove"])
+                    self.assertTrack([pet["pos"]], [game[side + "_Pos"]])
+
+    def test_traders_that_come_by_themselves(self) -> None:
+        spawns = self.seen("trader_natural_llamas")["spawns"]
+
+        def check(trader: Sequence[float], stay: int, llamas: Sequence[Dict[str, Any]], player: Sequence[float]) -> None:
+            self.assertEqual(stay, 47_999)
+            self.assertEqual(len(llamas), 2)
+            self.assertTrue(all(-48 <= trader[i] - 0.5 - player[i] < 48 for i in (0, 2)))
+            for m in llamas:
+                self.assertTrue(all(-4 <= m["pos"][i] - trader[i] < 4 for i in (0, 2)), m)
+                self.assertEqual((m["pos"][1], m["stay"], m["speed"], m["jump"]), (trader[1], 47_998, 0.175, 0.5))
+                self.assertTrue(1 <= m["strength"] <= 5 and 0 <= m["variant"] <= 3 and 15 <= m["hp"] <= 30)
+
+        for s in spawns:
+            check(s["trader_Pos"], s["trader_DespawnDelay"], [
+                {"pos": m["Pos"], "stay": m["DespawnDelay"], "speed": round(m["movement_speed"], 6), "jump": m["jump_strength"],
+                 "strength": m["Strength"], "variant": m["Variant"], "hp": m["Health"]} for m in s["llamas"]], (0, 0, 0))
+        for seed in range(6):
+            with self.subTest(seed), self.world(size=52, seed=seed, player_pos=[0.5, 0, 0.5]) as tl:
+                came = tl.spawn_trader()
+                state = tl.step(1)
+                trader, *llamas = (self.find(state, n) for n in (came["trader_id"], *came["llama_ids"]))
+                self.assertEqual({m["leash_holder"] for m in llamas}, {came["trader_id"]})
+                check(trader["pos"], trader["trader_despawn_ticks"], [
+                    {"pos": [round(v * 2) / 2 for v in m["pos"]], "stay": m["trader_despawn_ticks"], "speed": 0.175, "jump": 0.5,
+                     "strength": m["llama_strength"], "variant": m.get("llama_variant", 0), "hp": m["health"]} for m in llamas], (0, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

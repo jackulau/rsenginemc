@@ -45,7 +45,7 @@
     {"type": "mob", "mob": "rabbit", "rabbit_variant": 99, "rabbit_more_carrot_ticks": 40, "vehicle": 556},
     {"type": "mob", "mob": "horse", "tamed": true, "saddled": true, "horse_jump_strength": 0.75, "horse_speed": 0.25, "horse_variant": 515, "horse_armor": "iron_horse_armor", "health": 20, "max_health": 28, "passenger": 311, "vehicle": 521},
     {"type": "mob", "mob": "donkey", "vehicle": 304, "tamed": true, "has_chest": true, "mob_inventory": {"size": 15, "slots": [{"slot": 2, "item": "redstone", "count": 12}, {"slot": 14, "item": "ender_pearl", "count": 3}]}},
-    {"type": "mob", "mob": "camel", "camel_sitting": true, "camel_pose_ticks": 30, "camel_dash_cooldown": 40, "vehicle": 556},
+    {"type": "mob", "mob": "camel", "camel_sitting": true, "camel_pose_ticks": 30, "camel_rest_ticks": 437, "camel_dash_cooldown": 40, "vehicle": 556},
     {"type": "mob", "mob": "tadpole", "tadpole_age": 12000},
     {"type": "mob", "mob": "wandering_trader", "trader_despawn_ticks": 47000, "drink_timer": 12, "drinking_item": "milk_bucket"},
     {"type": "mob", "mob": "vindicator", "custom_name": "Johnny", "vindicator_johnny": true, "door_break_ticks": 100, "door_break_pos": [8, 3, 8]},
@@ -101,6 +101,7 @@
     {"type": "mob", "mob": "frog", "frog_pregnant": true, "leash_knot": [3, 3, 8]},
     {"type": "mob", "mob": "ocelot", "tamed": true},
     {"type": "mob", "mob": "villager", "no_ai": true},
-    {"type": "llama_spit", "vel": [0.5, 0.25, 0]}
-  ]
+    {"type": "llama_spit", "vel": [0.5, 0.25, 0]},
+    {"type": "mob", "mob": "cat", "tamed": true, "pet_sitting": true, "owner_offline": true}
+]
 }

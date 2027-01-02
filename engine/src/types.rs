@@ -4726,6 +4726,11 @@ pub struct EntityMeta {
     /// Remaining ticks of the sit-down (40) or stand-up (52) pose change; the camel cannot walk or dash meanwhile.
     pub camel_pose_ticks: u8,
     pub camel_dash_cooldown: u8,
+    /// Ticks until an idle camel sits down or gets up by itself (`0` = not decided yet).
+    pub camel_rest_ticks: u16,
+    /// Tamed wolves and cats: told to sit, and whether their owner has left the world (they sit down then too).
+    pub pet_sitting: bool,
+    pub owner_offline: bool,
     /// Tadpole growth `0..=24000`.
     pub tadpole_age: u16,
     /// Wandering trader: Invisibility left, current 32 GT drink, and despawn delay (`0` = never, as with a spawn egg).

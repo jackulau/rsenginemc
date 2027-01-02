@@ -1535,6 +1535,9 @@ pub fn entity_to_json_with_meta(e: &Entity, meta: Option<&EntityMeta>) -> Json {
         if m.horse_variant > 0 { o.insert("horse_variant", Json::Num(m.horse_variant as f64)); }
         if m.camel_pose_ticks > 0 { o.insert("camel_pose_ticks", Json::Num(m.camel_pose_ticks as f64)); }
         if m.camel_dash_cooldown > 0 { o.insert("camel_dash_cooldown", Json::Num(m.camel_dash_cooldown as f64)); }
+        if m.camel_rest_ticks > 0 { o.insert("camel_rest_ticks", Json::Num(m.camel_rest_ticks as f64)); }
+        if m.pet_sitting { o.insert("pet_sitting", Json::Bool(true)); }
+        if m.owner_offline { o.insert("owner_offline", Json::Bool(true)); }
         if m.tadpole_age > 0 { o.insert("tadpole_age", Json::Num(m.tadpole_age as f64)); }
         if m.invisibility_ticks > 0 { o.insert("invisibility_ticks", Json::Num(m.invisibility_ticks as f64)); }
         if m.drink_timer > 0 { o.insert("drink_timer", Json::Num(m.drink_timer as f64)); }
@@ -2111,6 +2114,18 @@ pub fn entity_meta_from_json(j: &Json) -> Option<EntityMeta> {
     }
     if j.get("has_chest").and_then(Json::as_bool) == Some(true) {
         m.has_chest = true;
+        any = true;
+    }
+    if let Some(v) = j.get("camel_rest_ticks").and_then(Json::as_u64).filter(|v| *v > 0) {
+        m.camel_rest_ticks = v.min(u16::MAX as u64) as u16;
+        any = true;
+    }
+    if j.get("pet_sitting").and_then(Json::as_bool) == Some(true) {
+        m.pet_sitting = true;
+        any = true;
+    }
+    if j.get("owner_offline").and_then(Json::as_bool) == Some(true) {
+        m.owner_offline = true;
         any = true;
     }
     if j.get("camel_sitting").and_then(Json::as_bool) == Some(true) {

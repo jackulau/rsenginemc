@@ -2325,7 +2325,7 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
         if m.portal_cooldown > 0 {
             f |= EM_HAS_PORTAL_CD;
         }
-        if m.in_love_ticks > 0 || m.has_egg || m.frog_pregnant || m.leash_holder.is_some() || m.leash_knot.is_some() {
+        if m.in_love_ticks > 0 || m.tamed || m.has_egg || m.frog_pregnant || m.leash_holder.is_some() || m.leash_knot.is_some() {
             f |= EM_HAS_LIVING;
         }
         if m.no_ai {

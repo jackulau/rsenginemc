@@ -2344,8 +2344,8 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.set_environment",
         "namespace": "timeline",
-        "summary": "Mutate live WorldEnvironment (`biome`, `moon_phase` 0..7, `weather`, `time_of_day`, `difficulty`, `witch_hut`, `pillager_outpost`, `player_pos`, `player_mending_damage`, `raid_active`) on an open timeline.",
-        "signature": "rs.timeline.set_environment(timeline_id: int, biome=None, moon_phase=None, weather=None, time_of_day=None, difficulty=None, witch_hut=None, pillager_outpost=None, player_pos=None, player_mending_damage=None, raid_active=None) -> dict",
+        "summary": "Mutate live WorldEnvironment (`biome`, `moon_phase` 0..7, `weather`, `time_of_day`, `difficulty`, `witch_hut`, `pillager_outpost`, `player_pos`, `player_mending_damage`, `raid_active`, `trader_spawning`) on an open timeline.",
+        "signature": "rs.timeline.set_environment(timeline_id: int, biome=None, moon_phase=None, weather=None, time_of_day=None, difficulty=None, witch_hut=None, pillager_outpost=None, player_pos=None, player_mending_damage=None, raid_active=None, trader_spawning=None) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
             "biome": "Optional biome (`plains`, `swamp`, `desert`, `snowy_plains`, `mushroom_fields`, `deep_dark`, `jungle`, `badlands`, `savanna`).",
@@ -2358,8 +2358,9 @@ API_CATALOG: List[Dict[str, Any]] = [
             "player_pos": "Optional `[x, y, z]` player position.",
             "player_mending_damage": "Optional player Mending gear damage counter.",
             "raid_active": "Optional raid flag (vindicators break doors only during a raid on Normal or Hard).",
+            "trader_spawning": "Optional gamerule: with a `player_pos`, a trader with two llamas may arrive once a day.",
         },
-        "returns": "Dict with ok, biome, moon_phase, weather, time_of_day, raid_active, state.",
+        "returns": "Dict with ok, biome, moon_phase, weather, time_of_day, raid_active, trader_spawning, state.",
         "tags": ["environment", "biome", "moon_phase", "witch_hut", "pillager_outpost", "weather", "timeline"],
         "example": "rs.timeline.set_environment(tid, biome='swamp', moon_phase=0, witch_hut=True)",
     },
@@ -2395,6 +2396,30 @@ API_CATALOG: List[Dict[str, Any]] = [
         "returns": "Dict with ok, reason?, entity_id, leash_holder, leash_knot, state.",
         "tags": ["lead", "leash", "llama", "caravan", "fence", "timeline"],
         "example": "rs.timeline.leash_mob(tid, llama_id, holder_id=trader_id)",
+    },
+    {
+        "name": "timeline.pet_action",
+        "namespace": "timeline",
+        "summary": "Tell a tamed wolf or cat to sit or stand, or let its owner leave or return. Without their owner pets sit down and do not breed; with one, standing pets follow `player_pos`.",
+        "signature": "rs.timeline.pet_action(timeline_id: int, entity_id: int, action: str) -> dict",
+        "params": {
+            "timeline_id": "Open timeline id.",
+            "entity_id": "Tamed wolf or cat.",
+            "action": "'sit', 'stand', 'owner_leaves' or 'owner_returns' (the last two count for all pets of that owner).",
+        },
+        "returns": "Dict with ok, reason?, entity_id, pet_sitting, owner_offline, state.",
+        "tags": ["pet", "wolf", "cat", "sit", "owner", "breeding", "timeline"],
+        "example": "rs.timeline.pet_action(tid, wolf_id, 'owner_leaves')",
+    },
+    {
+        "name": "timeline.spawn_trader",
+        "namespace": "timeline",
+        "summary": "Let a Wandering Trader with two llamas on leads arrive as in the game: on open ground within 48 blocks of a bell, or of `pos` / `player_pos`.",
+        "signature": "rs.timeline.spawn_trader(timeline_id: int, pos=None) -> dict",
+        "params": {"timeline_id": "Open timeline id.", "pos": "Optional `[x, y, z]` to arrive near (default: the environment's player_pos)."},
+        "returns": "Dict with ok, reason?, trader_id, llama_ids, state.",
+        "tags": ["wandering_trader", "trader_llama", "spawn", "bell", "timeline"],
+        "example": "rs.timeline.spawn_trader(tid, pos=[8, 1, 8])",
     },
     {
         "name": "world.enchanting_offers",
@@ -4014,6 +4039,30 @@ LEGACY_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rs_timeline_pet_action",
+        "description": "Make a tamed wolf or cat sit or stand, or let its owner leave or return, on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entity_id", "action"],
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "entity_id": {"type": "integer"},
+                "action": {"type": "string", "enum": ["sit", "stand", "owner_leaves", "owner_returns"]},
+            },
+        },
+    },
+    {
+        "name": "rs_timeline_spawn_trader",
+        "description": "Let a Wandering Trader with two llamas arrive near a bell, pos or the player on an open timeline_id or workspace circuit_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_TIMELINE_TARGET_SCHEMA,
+                "pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            },
+        },
+    },
+    {
         "name": "rs_enchanting_offers",
         "description": "The three offers of an enchanting table for an item and the player's XpSeed, with `bookshelves` shelves or those around the table at `pos` in workspace circuit_id.",
         "inputSchema": {
@@ -4300,6 +4349,8 @@ _LEGACY_TOOL_ANNOTATIONS: Dict[str, Dict[str, bool]] = {
     "rs_timeline_step_subtick": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_mount_action": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_leash_mob": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_timeline_pet_action": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    "rs_timeline_spawn_trader": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_trader_offers": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
     "rs_timeline_trader_trade": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     "rs_timeline_cast_fishing_rod": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -4316,6 +4367,8 @@ _TIMELINE_RPC_TOOLS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
         ("entity_id", "action", "power", "armor", "yaw_deg", "passenger_id"),
     ),
     "rs_timeline_leash_mob": ("timeline_leash_mob", ("entity_id", "holder_id", "fence_pos")),
+    "rs_timeline_pet_action": ("timeline_pet_action", ("entity_id", "action")),
+    "rs_timeline_spawn_trader": ("timeline_spawn_trader", ("pos",)),
     "rs_timeline_trader_offers": ("timeline_trader_offers", ("entity_id",)),
     "rs_timeline_trader_trade": ("timeline_trader_trade", ("entity_id", "offer", "times")),
     "rs_timeline_cast_fishing_rod": ("timeline_cast_fishing_rod", ("pos", "vel", "lure", "luck_of_the_sea")),
@@ -9614,6 +9667,7 @@ class _RsTimelineNs:
         player_pos: Optional[Sequence[float]] = None,
         player_mending_damage: Optional[int] = None,
         raid_active: Optional[bool] = None,
+        trader_spawning: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_set_environment(
             int(timeline_id),
@@ -9627,6 +9681,7 @@ class _RsTimelineNs:
             player_pos=player_pos,
             player_mending_damage=player_mending_damage,
             raid_active=raid_active,
+            trader_spawning=trader_spawning,
         )
 
     # --- Wave 21 Timeline RPCs ---
@@ -9659,6 +9714,12 @@ class _RsTimelineNs:
         fence_pos: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         return self._srv.engine.timeline_leash_mob(int(timeline_id), entity_id, holder_id=holder_id, fence_pos=fence_pos)
+
+    def pet_action(self, timeline_id: int, entity_id: int, action: str) -> Dict[str, Any]:
+        return self._srv.engine.timeline_pet_action(int(timeline_id), int(entity_id), action)
+
+    def spawn_trader(self, timeline_id: int, pos: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        return self._srv.engine.timeline_spawn_trader(int(timeline_id), pos=pos)
 
     def trader_offers(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
         return self._srv.engine.timeline_trader_offers(int(timeline_id), int(entity_id))

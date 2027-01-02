@@ -47,7 +47,7 @@ pub fn offspring_attribute(a: f64, b: f64, (min, max): (f64, f64), rng: &mut u64
 }
 
 /// A wild horse's rolls: health in whole points, jump and speed from three uniform draws.
-fn wild_health(rng: &mut u64) -> f64 {
+pub(super) fn wild_health(rng: &mut u64) -> f64 {
     (15 + splitmix64(rng) % 8 + splitmix64(rng) % 9) as f64
 }
 fn wild_jump(rng: &mut u64) -> f64 {
@@ -117,7 +117,9 @@ impl Simulator {
             && !baby
             && match mob_type {
                 MobKind::Mule => false,
-                MobKind::Wolf | MobKind::Cat => m.tamed,
+                // A cat may pick a partner that sits; a wolf may not.
+                MobKind::Wolf => m.tamed && !self.pet_sits(ent),
+                MobKind::Cat => m.tamed,
                 _ if mob_type.is_mount() => {
                     health >= max_health
                         && (m.tamed || mob_type == MobKind::Camel)
@@ -230,7 +232,7 @@ impl Simulator {
             meta.mate = None;
             return;
         }
-        if self.lacks_ai(idx) {
+        if self.lacks_ai(idx) || self.pet_sits(&self.entities[idx]) {
             // Only the time runs.
         } else if Self::courts_by_brain(mob) {
             self.court_by_brain(idx, mob);

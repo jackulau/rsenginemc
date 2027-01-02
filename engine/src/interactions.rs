@@ -16,6 +16,8 @@ const BELL_GLOW_RANGE: f64 = 48.0;
 const CAMEL_SIT_GT: u8 = 40;
 const CAMEL_STAND_GT: u8 = 52;
 const CAMEL_DASH_COOLDOWN: u8 = 55;
+/// An idle camel keeps a pose for at least 20 seconds.
+const CAMEL_REST_GT: u64 = 400;
 const DONKEY_CHEST_SLOTS: usize = 15;
 pub(super) const BABY_GROW_GT: u32 = 24_000;
 const DRINK_GT: u8 = 32;
@@ -612,6 +614,7 @@ impl Simulator {
                 _ => {
                     meta.camel_sitting = !meta.camel_sitting;
                     meta.camel_pose_ticks = if meta.camel_sitting { CAMEL_SIT_GT } else { CAMEL_STAND_GT };
+                    meta.camel_rest_ticks = 0;
                 }
             },
             "mount" => {
@@ -908,6 +911,9 @@ impl Simulator {
     fn tick_mount(&mut self, idx: usize, mob: MobKind) {
         self.tick_breeding(idx, mob);
         let id = self.entities[idx].id;
+        if mob == MobKind::Camel {
+            self.entity_meta.entry(id).or_default();
+        }
         let heal = splitmix64(&mut self.world_rng_state) % 900 == 0;
         let riders = self.entity_meta.get(&id).map_or([None, None], |m| [m.passenger, m.passenger2]);
         let gone = riders.map(|r| r.is_some_and(|r| !self.entities.iter().any(|e| e.alive && e.id == r)));
@@ -943,6 +949,36 @@ impl Simulator {
         if meta.camel_sitting || meta.camel_pose_ticks > 0 {
             ent.vel[0] = 0.0;
             ent.vel[2] = 0.0;
+        }
+        self.camel_rests(idx);
+    }
+
+    /// An idle camel sits down and gets up by itself (`CamelAi.RandomSitting`), but not on a lead, in water, with a
+    /// rider or while courting. 400 ticks after the last change it gets a chance every 30 to 60 ticks; that it takes
+    /// two in five of them was fitted to 49 recorded changes.
+    fn camel_rests(&mut self, idx: usize) {
+        let ent = &self.entities[idx];
+        let (fresh, grounded, cell) = (ent.age <= 1, ent.on_ground, ent.block_pos());
+        let Some(m) = self.entity_meta.get(&ent.id) else { return };
+        let busy = m.no_ai || m.passenger.is_some() || m.mate.is_some() || m.leash_holder.is_some() || m.leash_knot.is_some();
+        let (id, left) = (ent.id, m.camel_rest_ticks);
+        if left == 0 {
+            let rng = &mut self.world_rng_state;
+            // One that just appeared may move after a single pause.
+            let mut wait = if fresh { 30 } else { CAMEL_REST_GT } + splitmix64(rng) % 46;
+            while splitmix64(rng) % 5 >= 2 {
+                wait += 30 + splitmix64(rng) % 31;
+            }
+            self.entity_meta.entry(id).or_default().camel_rest_ticks = wait.clamp(1, u16::MAX as u64) as u16;
+            return;
+        }
+        if left > 1 {
+            self.entity_meta.entry(id).or_default().camel_rest_ticks = left - 1;
+        } else if !busy && grounded && !get_block(&self.blocks, cell).is_water() {
+            let meta = self.entity_meta.entry(id).or_default();
+            meta.camel_sitting = !meta.camel_sitting;
+            meta.camel_pose_ticks = if meta.camel_sitting { CAMEL_SIT_GT } else { CAMEL_STAND_GT };
+            meta.camel_rest_ticks = 0;
         }
     }
 

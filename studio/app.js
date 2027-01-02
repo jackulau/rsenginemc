@@ -578,6 +578,7 @@ const state = {
   engine: null,
   cosmetics: new Map(),
   raidActive: false,
+  traderSpawning: false,
   mountUi: { power: 100, armor: 'diamond_horse_armor', rider: '' },
   nameEdit: null,
   lastBobberId: null,
@@ -872,6 +873,7 @@ function applyDeltaState(delta) {
   state.tlState.last_note_played = delta.last_note_played ?? null;
   state.tlState.active_bells = delta.active_bells || [];
   if (delta.raid_active !== undefined) state.tlState.raid_active = delta.raid_active;
+  if (delta.trader_spawning !== undefined) state.tlState.trader_spawning = delta.trader_spawning;
   state.tlState.subtick_stage = 'idle';
   state.tlState.subtick_step = null;
 }
@@ -1180,6 +1182,8 @@ function getSelectedWorldEnvironment() {
   // Not a form field of its own here: a full environment update without it would end a running raid.
   if (state.raidActive) out.raid_active = true;
   else delete out.raid_active;
+  if (state.traderSpawning) out.trader_spawning = true;
+  else delete out.trader_spawning;
   if (mbeSel) {
     if (mbeSel.value === 'on') out.movable_block_entities = true;
     else if (mbeSel.value === 'off') out.movable_block_entities = false;
@@ -1667,6 +1671,10 @@ function _syncTimelineUi(st, blockCount, entities) {
   if (st.raid_active !== undefined) {
     state.raidActive = !!st.raid_active;
     if ($('envRaidActive')) $('envRaidActive').checked = state.raidActive;
+  }
+  if (st.trader_spawning !== undefined) {
+    state.traderSpawning = !!st.trader_spawning;
+    if ($('envTraderSpawning')) $('envTraderSpawning').checked = state.traderSpawning;
   }
   const showBranch = branches.length > 1;
   $('hudBranchWrap').hidden = !showBranch;
@@ -5002,6 +5010,8 @@ function entityStatePills(e, mobName) {
   add(e.frog_pregnant, 'PREGNANT', 'love', 'Looks for water to lay frogspawn on');
   add(e.has_chest, `CHEST ${e.mob_inventory?.slots?.length || 0}/${isLlama(mobName) ? 3 * (num('llama_strength') || 3) : 15}`, 'armor', 'Chest slots in use');
   add(e.camel_sitting, 'SITTING', 'pose');
+  add(e.owner_offline, 'OWNER AWAY', 'pose', 'Sits and does not breed until its owner is back');
+  add(e.pet_sitting && !e.owner_offline, 'SITTING', 'pose', 'Told to sit');
   add(num('camel_dash_cooldown') > 0, `DASH ${num('camel_dash_cooldown')}`, 'pose', 'Ticks until the camel can dash again');
   for (const k of ['passenger', 'passenger2']) add(e[k] !== undefined && e[k] !== null, `RIDER #${e[k]}`, 'pose');
   add(mobName === 'tadpole' || e.tadpole_age !== undefined, `GROWN ${Math.floor(num('tadpole_age') / 240)}%`, 'eff', 'Turns into a frog at 100%');
@@ -5142,6 +5152,37 @@ function buildMountBar(e, entities) {
       () => mountActionRpc(e, 'mount', { passenger_id: Number(riderSel.value) }), !riders.length),
     btn('Dismount', 'Everyone off', () => mountActionRpc(e, 'dismount'), !hasRider)));
   return h('div', { class: 'entity-quick-bar mount-bar', role: 'group', 'aria-label': `Riding controls for ${mob} #${e.id}` }, ...row);
+}
+
+/** Make a tamed wolf or cat sit or stand, or send its owner away and back. */
+function petActionRpc(e, action, label) {
+  const res = callTimelineTriggerRpc('timeline_pet_action', { entity_id: e.id, action }, '');
+  const done = { sit: 'sits down', stand: 'gets up', owner_leaves: 'sits: its owner left', owner_returns: 'has its owner back' }[action];
+  if (res) toast(`${label} #${e.id} ${res.ok ? done : `ignores that: ${res.reason}`}`);
+  return res;
+}
+
+/** Where the player stands: as the build says, else on the selected block, else in the middle of the build. */
+function playerSpot() {
+  const set = state.circuit?.environment?.player_pos;
+  if (set) return set.map(Number);
+  if (state.selectedPos) return [state.selectedPos[0] + 0.5, state.selectedPos[1] + 1, state.selectedPos[2] + 0.5];
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (const { pos } of getBlocksArray()) {
+    for (let i = 0; i < 3; i++) {
+      lo[i] = Math.min(lo[i], pos[i]);
+      hi[i] = Math.max(hi[i], pos[i] + 1);
+    }
+  }
+  return Number.isFinite(lo[0]) ? [(lo[0] + hi[0]) / 2, hi[1], (lo[2] + hi[2]) / 2] : [0.5, 1, 0.5];
+}
+
+/** A trader with two llamas arrives near the player. */
+function spawnTraderRpc() {
+  const res = callTimelineTriggerRpc('timeline_spawn_trader', { pos: playerSpot() }, '');
+  if (res) toast(res.ok ? `Trader #${res.trader_id} arrived with ${plural(res.llama_ids.length, 'llama')}` : `No trader came: ${res.reason}`);
+  return res;
 }
 
 /** Ties a mob to the selected fence, or hands its lead to the nearest mob. Takes the lead off when it has one. */
@@ -5862,6 +5903,14 @@ function renderEntitiesList(entities, force = false) {
           fire_immune: nextImm,
         }, `${nextImm ? 'Enabled' : 'Disabled'} immunity on ${label} #${e.id}`)),
       }, nextImm ? 'Toggle Immune' : 'Unset Immune'));
+    }
+    if (e.tamed && (mobName === 'wolf' || mobName === 'cat')) {
+      const sit = e.pet_sitting ? 'stand' : 'sit';
+      const owner = e.owner_offline ? 'owner_returns' : 'owner_leaves';
+      actBtns.push(
+        h('button', { type: 'button', class: 'sm', disabled: !!e.owner_offline, title: `Tell ${label} #${e.id} to ${sit}`, onclick: guard(() => petActionRpc(e, sit, label)) }, sit === 'sit' ? 'Sit' : 'Stand'),
+        h('button', { type: 'button', class: 'sm', title: 'Pets without their owner sit down and do not breed', onclick: guard(() => petActionRpc(e, owner, label)) }, e.owner_offline ? 'Owner back' : 'Owner leaves'),
+      );
     }
     if (entKind === 'mob' || mobName) {
       const onLead = (e.leash_holder ?? null) !== null || !!e.leash_knot;
@@ -14261,6 +14310,17 @@ function setRaidActive(on) {
   toast(state.raidActive ? 'Raid active' : 'Raid over');
 }
 
+function setTraderSpawning(on) {
+  // Traders only look for a player, so there has to be one.
+  const player_pos = playerSpot();
+  const res = callTimelineTriggerRpc('timeline_set_environment', on ? { trader_spawning: true, player_pos } : { trader_spawning: false }, '');
+  if (!res) return;
+  state.traderSpawning = !!res.trader_spawning;
+  if (state.circuit) state.circuit.environment = { ...(state.circuit.environment || {}), trader_spawning: state.traderSpawning, ...(on ? { player_pos } : {}) };
+  if ($('envTraderSpawning')) $('envTraderSpawning').checked = state.traderSpawning;
+  toast(state.traderSpawning ? `Traders may arrive once a day near the player at (${player_pos.map((v) => Math.floor(v)).join(', ')})` : 'No traders arrive by themselves');
+}
+
 /** Cast at the selected block, else at open water in the build, else in front of the camera. */
 function castFishingRod() {
   const isWater = (b) => b?.type === 'water';
@@ -14497,6 +14557,8 @@ function wireFishingAndWorkshopUi() {
   if ($('btnCastRod')) $('btnCastRod').onclick = guard(castFishingRod);
   if ($('btnReelRod')) $('btnReelRod').onclick = guard(reelLatestBobber);
   if ($('envRaidActive')) $('envRaidActive').onchange = guard((e) => setRaidActive(e.target.checked));
+  if ($('envTraderSpawning')) $('envTraderSpawning').onchange = guard((e) => setTraderSpawning(e.target.checked));
+  if ($('btnSpawnTrader')) $('btnSpawnTrader').onclick = guard(spawnTraderRpc);
   if (!$('workshopCard')) return;
   for (const b of $('wsModeGroup').querySelectorAll('button')) b.onclick = () => setWorkshopMode(b.dataset.wsMode);
   for (const side of ['Left', 'Right']) {
@@ -16094,6 +16156,8 @@ function buildCommandPaletteCatalog() {
   add('sim:clearTickDiff', 'Diff', 'Live Tick-Delta Ghost Diff: Clear Pin', 'Remove live GT tick-delta ghost overlay', '', () => clearTickDiff());
   add('inspect:traceNet', 'Inspect', 'Trace Signal Net (3D Redstone BFS)', 'Highlight wire SS 15-0, dead wire >15 & downstream sinks', '', () => traceRedstoneNet(state.selectedPos));
   add('world:raid', 'World', 'Toggle Raid Active', 'Start or end a raid in the live timeline', '', () => setRaidActive(!state.raidActive));
+  add('world:traders', 'World', 'Toggle Trader Spawning', 'A trader with two llamas may arrive once a day', '', () => setTraderSpawning(!state.traderSpawning));
+  add('world:trader', 'World', 'Call Wandering Trader', 'Arrives with two llamas on leads', '', () => spawnTraderRpc());
   add('fish:cast', 'World', 'Cast Fishing Rod', 'Uses Lure and Luck of the Sea from the Spawn card', '', () => castFishingRod());
   add('fish:reel', 'World', 'Reel In Fishing Rod', 'Land the catch while the bobber bites', '', () => reelLatestBobber());
   add('ws:anvil', 'Inspect', 'Open Anvil', 'Combine, repair and rename items', '', () => openWorkshop('anvil'));

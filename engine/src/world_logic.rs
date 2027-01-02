@@ -184,6 +184,8 @@ pub struct WorldEnvironment {
     pub pillager_outpost: bool,
     /// True while a raid runs here: vindicators may break wooden doors on Normal and Hard.
     pub raid_active: bool,
+    /// True if wandering traders may arrive by themselves (gamerule `doTraderSpawning`). Off unless asked for.
+    pub trader_spawning: bool,
 }
 
 /// What falls from the sky at the build.
@@ -251,6 +253,7 @@ impl Default for WorldEnvironment {
             witch_hut: false,
             pillager_outpost: false,
             raid_active: false,
+            trader_spawning: false,
         }
     }
 }
@@ -7392,6 +7395,9 @@ pub fn env_from_json(j: &Json) -> WorldEnvironment {
     if let Some(ra) = j.get("raid_active").and_then(Json::as_bool) {
         env.raid_active = ra;
     }
+    if let Some(ts) = j.get("trader_spawning").and_then(Json::as_bool) {
+        env.trader_spawning = ts;
+    }
     env
 }
 
@@ -7450,6 +7456,9 @@ pub fn env_to_json(env: &WorldEnvironment) -> Json {
     }
     if env.raid_active {
         o.insert("raid_active", Json::Bool(true));
+    }
+    if env.trader_spawning {
+        o.insert("trader_spawning", Json::Bool(true));
     }
     o
 }

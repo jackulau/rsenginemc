@@ -8176,7 +8176,7 @@ mod tests {
             let (mut sim, _) = w22_pair(Java1_21_4, kinds, 1.8);
             let (t, id) = w22_birth(&mut sim, 200).unwrap_or_else(|| panic!("{kinds:?}"));
             assert_eq!(sim.entities.iter().find(|e| e.id == id).unwrap().mob_kind(), Some(foal));
-            let due = if foal == MobKind::Camel { 58..=112 } else { 58..=62 };
+            let due = if foal == MobKind::Camel { 58..=129 } else { 58..=62 };
             assert!(due.contains(&t), "{kinds:?} took {t}");
         }
         for kinds in [[MobKind::Mule, MobKind::Mule], [MobKind::Mule, MobKind::Horse], [MobKind::Camel, MobKind::Horse]] {
@@ -8743,6 +8743,145 @@ mod tests {
     }
 
     /// `NoAI` mobs hang in the air, take no knockback and do nothing, but are still hurt and still in love.
+    use crate::world_logic::WorldEnvironment;
+
+    /// A lawn with its surface at y = 1.
+    fn w24_lawn(half: i32, env: WorldEnvironment) -> Circuit {
+        let mut c = Circuit::new("lawn");
+        for x in -half..=half {
+            for z in -half..=half {
+                c.set(Pos::new(x, 0, z), Block::solid_mat(Material::Stone));
+            }
+        }
+        c.environment = Some(WorldEnvironment { random_tick_speed: 0, ..env });
+        c
+    }
+
+    #[test]
+    fn test_wave24_traders_arrive_by_themselves() {
+        let env = WorldEnvironment { player_pos: Some([0.5, 1.0, 0.5]), trader_spawning: true, ..WorldEnvironment::default() };
+        let lawn = w24_lawn(49, env.clone());
+        // Days between ten arrivals recorded in the real game.
+        let game = [13, 5, 6, 16, 18, 27, 9, 2, 12, 7];
+        let mut sim = w21_open(&lawn);
+        let mut waits = Vec::new();
+        let mut last = 0;
+        while waits.len() < 200 {
+            sim.step_ticks(24_000);
+            if sim.entities.is_empty() {
+                continue;
+            }
+            assert_eq!(sim.gt % 24_000, 0);
+            waits.push(sim.gt / 24_000 - last);
+            last = sim.gt / 24_000;
+            sim.entities.clear();
+            sim.entity_meta.clear();
+        }
+        let mean = |days: &[u64]| days.iter().sum::<u64>() as f64 / days.len() as f64;
+        // A wait is close to geometric, so the mean of ten of them has an error of about a third.
+        assert!((mean(&waits) - mean(&game)).abs() < 1.1 * mean(&game), "{} {}", mean(&waits), mean(&game));
+        assert!((11.0..18.0).contains(&mean(&waits)), "{}", mean(&waits));
+
+        // Same arrivals whether or not the quiet ticks are skipped.
+        let (mut fast, mut slow) = (w21_open(&lawn), w21_open(&lawn));
+        fast.step_ticks(30_001);
+        for _ in 0..30_001 {
+            slow.step_tick();
+        }
+        assert_eq!((fast.gt, fast.trader_spawner, &fast.entities), (slow.gt, slow.trader_spawner, &slow.entities));
+
+        // A bell draws them to the village, and without one they come to the player.
+        let mut village = lawn.clone();
+        village.set(Pos::new(40, 1, 0), Block::custom("bell", Default::default()));
+        let mut sim = w21_open(&village);
+        let ids = (0..20).find_map(|_| sim.spawn_wandering_trader([0.5, 1.0, 0.5]).ok()).expect("the lawn has room");
+        assert_eq!(ids.len(), 3);
+        for &llama in &ids[1..] {
+            assert_eq!(sim.entity_meta[&llama].leash_holder, Some(ids[0]));
+        }
+        let mut far = w21_open(&w24_lawn(3, env.clone()));
+        assert!(far.spawn_wandering_trader([200.0, 1.0, 0.0]).is_err(), "no ground there");
+        assert!(far.entities.is_empty());
+        let mut old = Simulator::from_circuit_version(&lawn, crate::versions::MinecraftVersion::Java1_13);
+        assert!(old.spawn_wandering_trader([0.5, 1.0, 0.5]).is_err());
+    }
+
+    #[test]
+    fn test_wave24_pets_and_their_owner() {
+        let mut c = w24_lawn(24, WorldEnvironment { player_pos: Some([0.5, 1.0, 0.5]), ..WorldEnvironment::default() });
+        let pet = |owner: &str| EntityMeta { tamed: true, owner: Some(owner.into()), ..EntityMeta::default() };
+        let wolf = w21_mob(&mut c, [11.5, 1.0, 0.5], MobKind::Wolf);
+        let cat = w21_mob(&mut c, [0.5, 1.0, 11.5], MobKind::Cat);
+        let far = w21_mob(&mut c, [-20.5, 1.0, 0.5], MobKind::Wolf);
+        let other = w21_mob(&mut c, [0.5, 1.0, -11.5], MobKind::Wolf);
+        let wild = w21_mob(&mut c, [5.5, 1.0, 5.5], MobKind::Wolf);
+        for (id, owner) in [(wolf, "a"), (cat, "a"), (far, "a"), (other, "b")] {
+            c.entity_meta.insert(id, pet(owner));
+        }
+        let away = |sim: &Simulator, id| {
+            let p = sim.entities.iter().find(|e| e.id == id).unwrap().pos;
+            (p[0] - 0.5).hypot(p[2] - 0.5)
+        };
+        let mut sim = w21_open(&c);
+        assert!(sim.pet_action(wild, "sit").unwrap().is_some(), "a wild wolf does not listen");
+        assert!(sim.pet_action(wolf, "dance").is_err());
+        assert_eq!(sim.pet_action(other, "sit").unwrap(), None);
+        sim.step_ticks(3);
+        assert!(away(&sim, far) < 4.5, "from 12 blocks away it teleports");
+        sim.step_ticks(200);
+        assert!(away(&sim, wolf) < 3.0 && (3.5..5.6).contains(&away(&sim, cat)), "{} {}", away(&sim, wolf), away(&sim, cat));
+        assert!((away(&sim, other) - 12.0).abs() < 1e-6, "told to sit, it stays");
+
+        // Its owner leaves: all pets of that owner sit, and stay when the player walks off.
+        assert_eq!(sim.pet_action(wolf, "owner_leaves").unwrap(), None);
+        assert!(sim.entity_meta[&cat].owner_offline && !sim.entity_meta[&other].owner_offline);
+        assert!(sim.pet_action(wolf, "stand").unwrap().is_some(), "nobody is there to tell it");
+        sim.environment.player_pos = Some([20.5, 1.0, 0.5]);
+        let before = away(&sim, wolf);
+        sim.step_ticks(40);
+        assert!((away(&sim, wolf) - before).abs() < 0.05);
+        assert_eq!(sim.pet_action(wolf, "owner_returns").unwrap(), None);
+        sim.step_ticks(40);
+        assert!(away(&sim, wolf) > 14.0, "it follows again");
+
+        // A standing cat may breed with one that sits, a wolf may not.
+        for (kind, born) in [(MobKind::Cat, true), (MobKind::Wolf, false)] {
+            let mut c = w24_lawn(5, WorldEnvironment::default());
+            for (x, sits) in [(-0.5, false), (1.5, true)] {
+                let id = w21_mob(&mut c, [x, 1.0, 0.5], kind);
+                c.entity_meta.insert(id, EntityMeta { in_love_ticks: 600, pet_sitting: sits, ..pet("a") });
+            }
+            let mut sim = w21_open(&c);
+            sim.step_ticks(200);
+            assert_eq!(sim.entities.iter().any(|e| matches!(e.kind, EntityKind::Mob { baby: true, .. })), born, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_wave24_conduit_locks_on() {
+        let mut c = Circuit::new("conduit");
+        for (x, y, z) in (-7..=7i32).flat_map(|x| (-7..=7i32).flat_map(move |y| (-7..=7i32).map(move |z| (x, y, z)))) {
+            let far = i32::max(i32::max(x.abs(), y.abs()), z.abs());
+            let frame = far == 2 && (x == 0 || y == 0 || z == 0);
+            let block = if frame { Block::custom("prismarine", Default::default()) } else { Block::Fluid { kind: FluidKind::Water, level: 0 } };
+            c.set(Pos::new(x, y, z), if far == 0 { Block::custom("conduit", Default::default()) } else { block });
+        }
+        let ids: Vec<u32> = [[4.5, 0.0, 0.5], [-3.5, 0.0, 0.5], [0.5, 0.0, 5.5]].map(|p| w21_mob(&mut c, p, MobKind::Drowned)).to_vec();
+        for &id in &ids {
+            c.entity_meta.insert(id, EntityMeta { no_ai: true, ..EntityMeta::default() });
+        }
+        let mut sim = w21_open(&c);
+        sim.step_ticks(160);
+        let hp = |sim: &Simulator, id| sim.entities.iter().find(|e| e.id == id).map_or(0.0, |e| match e.kind {
+            EntityKind::Mob { health, .. } => health,
+            _ => 0.0,
+        });
+        let hurt: Vec<u32> = ids.iter().copied().filter(|&id| hp(&sim, id) < 20.0).collect();
+        assert_eq!(hurt.len(), 1, "it stays with the one it picked");
+        assert_eq!(hp(&sim, hurt[0]), 4.0);
+        assert_eq!(sim.conduit_targets, vec![(Pos::new(0, 0, 0), hurt[0])]);
+    }
+
     #[test]
     fn test_wave23_mobs_without_ai() {
         let mut c = w21_floor(16, 12);

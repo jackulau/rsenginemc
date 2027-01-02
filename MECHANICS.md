@@ -155,7 +155,14 @@ Breeding rules and trade tables are from the Java server code and data; the vers
 - **Copper bulbs** of every oxidation stage, waxed or not, toggle and read the same.
 - **Mobs with `NoAI`** neither move, fall nor act.
 - **Falling mobs** follow the game tick by tick (move first, then gravity and drag), so a full jump at jump strength 0.7 clears 3.12 blocks.
-- Assumed, not checked: pets breed even when their owner is offline (in the game they sit down), and natural traders are placed by hand, so they do not bring two llamas by themselves.
+
+### Wave 24: pets and their owner, traders that come by themselves, camel rests and conduits
+
+- **Pets** (tamed wolves and cats, `rs.timeline.pet_action`) sit when told to, and while their owner is out of the world. Standing ones set off when their owner is 10 blocks away, stop 2 blocks away (cats 5), and teleport from 12. A sitting cat may still breed with one that stands. Wolves that sit never breed.
+- **Wandering traders** (`trader_spawning` in the environment, off by default) may arrive once a day near the player. The chance starts at 25 % and rises to 75 %, and then 1 try in 10 works, so they come about every two weeks. Each brings two llamas on leads and stays for 48,000 GT. A bell within 48 blocks draws them to it. `rs.timeline.spawn_trader` calls one at once.
+- **Camels** sit and stand by themselves, at least 400 GT apart. Getting up holds them in place, and a hurt camel stands at once.
+- **Conduits** give their power up to 16 blocks for every 7 frame blocks, measured from block to block. A full one picks one monster at random within 8 blocks and stays on it, 4 damage every 40 GT.
+- Assumed, not recorded: how pets follow and teleport comes from the game's code, and every owner is the one player the engine has.
 
 ### Rules settled by watching the real game
 
@@ -175,7 +182,7 @@ A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,293 situations (`p
 
 The first 60 foals recorded jumped 0.644 on average where the game's formula gives 0.700. Another 120 of the same parents average 0.694, so the low average did not repeat and the engine keeps the formula.
 
-Recorded but not replayed: camel poses, conduit hits and ranges, and anvil wear counts. Only Java 1.21.4 was recorded; for other versions these rules come from the game's code (1.5.2 to 1.20.4) or are assumed to be the same (Bedrock).
+The recordings also cover camel poses, conduit reach and hits, anvil wear, pets without their owner and the days between natural traders. Only Java 1.21.4 was recorded; for other versions these rules come from the game's code (1.5.2 to 1.20.4) or are assumed to be the same (Bedrock).
 
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 
@@ -183,4 +190,4 @@ Recorded but not replayed: camel poses, conduit hits and ranges, and anvil wear 
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
 - **Replay of the real game** (`python/tests/test_live_golden.py`): the recordings from a headed 1.21.4 client, run through the engine without needing Minecraft.
-- **Automated Regression Suites**: **107/107 Rust release tests**, **35/35 WebAssembly + Browser NBT suites**, and **150/150 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Automated Regression Suites**: **110/110 Rust release tests**, **36/36 WebAssembly + Browser NBT suites**, and **163/163 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

@@ -1716,6 +1716,31 @@ async function main() {
     console.log('[PASS] Suite 34: Wave 23 (llamas, caravans, bats, breeding, enchanting offers) verified in WASM!');
   }
 
+  // 35. Wave 24: pets and their owner and traders that come by themselves
+  {
+    const blocks = [];
+    for (let x = 0; x < 30; x++) for (let z = 0; z < 30; z++) blocks.push({ type: 'stone', pos: [x, 0, z] });
+    const entities = [{ type: 'mob', mob: 'wolf', id: 1, pos: [14.5, 1, 15.5], tamed: true, owner: 'a' }];
+    const environment = { player_pos: [3.5, 1, 15.5], trader_spawning: true };
+    const { timeline_id } = eng.call('timeline_open', { circuit: { name: 'lawn', blocks, entities, environment }, version: 'java_1_21_4' });
+    const pet = (action) => eng.call('timeline_pet_action', { timeline_id, entity_id: 1, action });
+    const wolfX = (ticks) => eng.call('timeline_step', { timeline_id, ticks }).entities.find((e) => e.id === 1).pos[0];
+    assert.ok(wolfX(200) < 6.6, 'it follows its owner');
+    assert.equal(pet('sit').pet_sitting, true);
+    eng.call('timeline_set_environment', { timeline_id, player_pos: [13.5, 1, 15.5] });
+    assert.ok(wolfX(60) < 6.6, 'told to sit, it stays');
+    assert.equal(pet('owner_leaves').owner_offline, true);
+    assert.equal(pet('stand').ok, false);
+    assert.equal(pet('owner_returns').owner_offline, false);
+    let came;
+    for (let i = 0; i < 20 && !came?.ok; i++) came = eng.call('timeline_spawn_trader', { timeline_id });
+    assert.equal(came.llama_ids.length, 2);
+    assert.ok(came.llama_ids.every((id) => came.state.entities.find((e) => e.id === id).leash_holder === came.trader_id));
+    assert.equal(came.state.trader_spawning, true);
+    eng.call('timeline_close', { timeline_id });
+    console.log('[PASS] Suite 35: Wave 24 (pets and their owner, wandering traders) verified in WASM!');
+  }
+
   // Exported dust carries its sides, as the real game shapes it (checked against a 1.21.4 server): a cross, a line, a climb
   {
     const stone = (x, y, z) => ({ type: 'stone', pos: [x, y, z] });
@@ -1736,7 +1761,7 @@ async function main() {
     console.log('[PASS] Exported redstone dust points the way it does in the real game');
   }
 
-  // Suite 34: every entity field the engine serialises survives export and import
+  // Suite 36: every entity field the engine serialises survives export and import
   {
     const circuit = sampleCircuit();
     const state = engineEntities(eng, circuit);
@@ -1767,7 +1792,7 @@ async function main() {
       assert.deepEqual([prey.mob, hunter.pos[0] - prey.pos[0]], ['squid', 1], 'each copy keeps its own links');
     }
     assert.deepEqual(pasted.filter((e) => e.workstation_pos).map((e) => e.workstation_pos), [[3, 0, 2], [13, 0, 2]]);
-    console.log(`[PASS] Suite 35: all ${used.size} entity fields survive every schematic format in both directions`);
+    console.log(`[PASS] Suite 36: all ${used.size} entity fields survive every schematic format in both directions`);
   }
 
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');

@@ -684,6 +684,7 @@ class TimelineSession:
         player_pos: Optional[Sequence[float]] = None,
         player_mending_damage: Optional[int] = None,
         raid_active: Optional[bool] = None,
+        trader_spawning: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self._engine.timeline_set_environment(
             self._tid(),
@@ -697,6 +698,7 @@ class TimelineSession:
             player_pos=player_pos,
             player_mending_damage=player_mending_damage,
             raid_active=raid_active,
+            trader_spawning=trader_spawning,
         )
 
     # --- Wave 21 TimelineSession RPC helpers ---
@@ -727,6 +729,12 @@ class TimelineSession:
         fence_pos: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         return self._engine.timeline_leash_mob(self._tid(), entity_id, holder_id=holder_id, fence_pos=fence_pos)
+
+    def pet_action(self, entity_id: int, action: str) -> Dict[str, Any]:
+        return self._engine.timeline_pet_action(self._tid(), entity_id, action)
+
+    def spawn_trader(self, pos: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        return self._engine.timeline_spawn_trader(self._tid(), pos=pos)
 
     def enchanting_offers(
         self, item: str, xp_seed: int = 0, bookshelves: Optional[int] = None, pos: Optional[Sequence[int]] = None
@@ -2527,10 +2535,12 @@ class RedstoneEngine:
         player_pos: Optional[Sequence[float]] = None,
         player_mending_damage: Optional[int] = None,
         raid_active: Optional[bool] = None,
+        trader_spawning: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Mutate live WorldEnvironment (biome, moon_phase 0..7, weather, time_of_day, difficulty, witch_hut, pillager_outpost, player_pos, player_mending_damage, raid_active) on an open timeline.
+        """Mutate live WorldEnvironment (biome, moon_phase 0..7, weather, time_of_day, difficulty, witch_hut, pillager_outpost, player_pos, player_mending_damage, raid_active, trader_spawning) on an open timeline.
 
         Setting `biome` also sets or clears snow; vindicators only break doors while `raid_active`.
+        With `trader_spawning` and a `player_pos`, a trader with two llamas may arrive once a day.
         """
         params: Dict[str, Any] = {"timeline_id": int(timeline_id)}
         if biome is not None:
@@ -2553,6 +2563,8 @@ class RedstoneEngine:
             params["player_mending_damage"] = int(player_mending_damage)
         if raid_active is not None:
             params["raid_active"] = bool(raid_active)
+        if trader_spawning is not None:
+            params["trader_spawning"] = bool(trader_spawning)
         return self.call("timeline_set_environment", params)
 
     # --- Wave 21 Timeline RPCs ---
@@ -2610,6 +2622,25 @@ class RedstoneEngine:
         if fence_pos is not None:
             params["fence_pos"] = [int(v) for v in fence_pos]
         return self.call("timeline_leash_mob", params)
+
+    def timeline_pet_action(self, timeline_id: int, entity_id: int, action: str) -> Dict[str, Any]:
+        """Tell a tamed wolf or cat to `sit` or `stand`, or let its owner log off (`owner_leaves`) or on (`owner_returns`).
+
+        Without their owner all its pets sit down and do not breed. With an owner, standing pets follow `player_pos`
+        from 10 blocks away and teleport from 12. Returns `pet_sitting`, `owner_offline` and `state`; `ok` is False
+        with a `reason` for other mobs.
+        """
+        return self.call("timeline_pet_action", {"timeline_id": int(timeline_id), "entity_id": int(entity_id), "action": str(action)})
+
+    def timeline_spawn_trader(self, timeline_id: int, pos: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        """Let a Wandering Trader with two llamas arrive the way the game does it: on open ground within 48 blocks of
+        the nearest bell, or of `pos` (default: `player_pos`). Returns `trader_id`, `llama_ids` and `state`; `ok` is
+        False with a `reason` if there is no room. For the game's own daily roll set `trader_spawning` instead.
+        """
+        params: Dict[str, Any] = {"timeline_id": int(timeline_id)}
+        if pos is not None:
+            params["pos"] = [float(v) for v in pos]
+        return self.call("timeline_spawn_trader", params)
 
     def timeline_trader_offers(self, timeline_id: int, entity_id: int) -> Dict[str, Any]:
         """List a Wandering Trader's `offers`, rolling them from the version's trade table on first use.

@@ -1191,6 +1191,8 @@ def _serialize_environment_nbt(env: Dict[str, Any]) -> Dict[str, Any]:
         "snowy",
         "movable_block_entities",
         "player_gold_armor",
+        "raid_active",
+        "trader_spawning",
     ):
         if bk in env and env[bk] is not None:
             comp[bk] = nbt_byte(1 if bool(env[bk]) else 0)
@@ -1226,6 +1228,8 @@ def _parse_environment_nbt(comp: Dict[str, Any]) -> Dict[str, Any]:
         "snowy",
         "movable_block_entities",
         "player_gold_armor",
+        "raid_active",
+        "trader_spawning",
     ):
         if bk in comp and comp[bk] is not None:
             env[bk] = bool(comp[bk])

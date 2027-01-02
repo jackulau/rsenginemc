@@ -6209,7 +6209,7 @@ def render_html_report(
                 "axolotl_variant", "rabbit_variant", "shield_raised_ticks", "shield_disabled_ticks",
                 "arrow_piercing", "arrow_is_spectral", "trident_impaling", "trident_loyalty", "trident_channeling",
                 "tamed", "saddled", "has_chest", "horse_variant", "horse_armor", "horse_jump_strength", "horse_speed",
-                "camel_sitting", "camel_dash_cooldown", "passenger", "passenger2", "tadpole_age", "frog_variant",
+                "camel_sitting", "camel_dash_cooldown", "pet_sitting", "owner_offline", "passenger", "passenger2", "tadpole_age", "frog_variant",
                 "trader_despawn_ticks", "drinking_item", "invisibility_ticks", "vindicator_johnny", "door_break_ticks",
                 "fishing_lure", "fishing_luck", "fishing_open_water", "fishing_wait_ticks", "fishing_hook_ticks",
                 "fishing_bite_ticks",

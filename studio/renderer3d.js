@@ -903,6 +903,9 @@ function resolveLlamaCarpetSheet(ent, mob) {
   return color ? `sheet:llama_carpet_${color}` : mob === 'trader_llama' ? 'sheet:llama_carpet_trader' : '';
 }
 
+/** A tamed wolf or cat that was told to sit, or whose owner is away. */
+const petSits = (ent) => !!ent?.tamed && !!(ent.pet_sitting || ent.owner_offline);
+
 const isMobRidden = (ent) => (ent?.passenger !== undefined && ent.passenger !== null) || (ent?.passenger2 !== undefined && ent.passenger2 !== null);
 
 /** Camel pose: `sit` 0 (standing) .. 1 (sitting), `dash` gallop tick or -1, `cool` post-dash head dip 0..1. */
@@ -932,6 +935,8 @@ function mobStateSig(ent, mob) {
     s += `:${resolveLlamaSheet(ent)}:${ent.llama_carpet || ''}:${ent.has_chest ? 1 : 0}`;
   } else if (mob === 'bat') {
     s += `:${ent.bat_flying ? 1 : 0}`;
+  } else if (mob === 'wolf' || mob === 'cat') {
+    s += `:${petSits(ent) ? 1 : 0}`;
   } else if (mob === 'wandering_trader') {
     s += `:${Number(ent.drink_timer || 0) > 0 ? (ent.drinking_item || 'potion') : ''}`;
   } else if (mob === 'vindicator') {
@@ -18119,12 +18124,16 @@ export class RedstoneRenderer3D {
         const cVar = resolveCatVariant(ent);
         const cFur = `mob_cat_${cVar}_fur`;
         const cFace = `mob_cat_${cVar}_face`;
+        const cSits = petSits(ent);
         for (const lx of [-0.11, 0.11]) {
           for (const lz of [-0.22, 0.20]) {
-            addLimb(this._entityTexBox(0.09, 0.26, 0.09, cFur, lx, 0.13, lz, fx), 0.26, (lx * lz > 0) ? 1 : -1, 0.5);
+            if (cSits && lz < 0) grp.add(this._entityTexBox(0.09, 0.09, 0.26, cFur, lx * 1.25, 0.045, -0.08, fx));
+            else addLimb(this._entityTexBox(0.09, 0.26, 0.09, cFur, lx, 0.13, lz, fx), 0.26, (lx * lz > 0) ? 1 : -1, 0.5);
           }
         }
-        grp.add(this._entityTexBox(0.28, 0.26, 0.58, cFur, 0, 0.34, 0, fx));
+        const cBody = this._entityTexBox(0.28, 0.26, cSits ? 0.50 : 0.58, cFur, 0, cSits ? 0.28 : 0.34, cSits ? -0.02 : 0, fx);
+        if (cSits) cBody.rotation.x = -0.72;
+        grp.add(cBody);
         grp.add(this._entityTexBox(
           0.28, 0.24, 0.28,
           [cFur, cFur, cFur, cFur, cFace, cFur],
@@ -18132,7 +18141,7 @@ export class RedstoneRenderer3D {
         ));
         grp.add(this._entityTexBox(0.07, 0.08, 0.05, cFur, -0.10, 0.59, 0.34, fx));
         grp.add(this._entityTexBox(0.07, 0.08, 0.05, cFur, 0.10, 0.59, 0.34, fx));
-        grp.add(this._entityTexBox(0.08, 0.08, 0.40, cFur, 0, 0.46, -0.44, fx));
+        grp.add(this._entityTexBox(0.08, 0.08, 0.40, cFur, 0, cSits ? 0.04 : 0.46, -0.44, fx));
         if (ent.tamed || ent.collar_color) {
           const cCol = SHEEP_WOOL_HEX[String(ent.collar_color || 'red').toLowerCase()] ?? 0xdc2626;
           grp.add(this._entityBox(0.30, 0.07, 0.08, cCol, 0, 0.40, 0.24, fx));
@@ -18666,19 +18675,23 @@ export class RedstoneRenderer3D {
         const wFurTex = `${wPrefix}_fur`;
         const wManeTex = `${wPrefix}_mane`;
         const wFaceTex = `${wPrefix}_face`;
+        const wSits = petSits(ent);
         for (const lx of [-0.14, 0.14]) {
           for (const lz of [-0.28, 0.22]) {
-            addLimb(this._entityTexBox(0.11, 0.42, 0.11, wFurTex, lx, 0.21, lz, fx), 0.42, (lx * lz > 0) ? 1 : -1, 0.52);
+            if (wSits && lz < 0) grp.add(this._entityTexBox(0.11, 0.11, 0.42, wFurTex, lx * 1.2, 0.055, -0.12, fx));
+            else addLimb(this._entityTexBox(0.11, 0.42, 0.11, wFurTex, lx, 0.21, lz, fx), 0.42, (lx * lz > 0) ? 1 : -1, 0.52);
           }
         }
-        grp.add(this._entityTexBox(0.36, 0.34, 0.52, wFurTex, 0, 0.52, -0.10, fx));
+        const wBody = this._entityTexBox(0.36, 0.34, 0.52, wFurTex, 0, wSits ? 0.34 : 0.52, wSits ? -0.12 : -0.10, fx);
+        if (wSits) wBody.rotation.x = -0.79;
+        grp.add(wBody);
         grp.add(this._entityTexBox(0.46, 0.42, 0.36, wManeTex, 0, 0.54, 0.22, fx));
         if (ent.tamed || ent.collar_color) {
           const cCol = SHEEP_WOOL_HEX[String(ent.collar_color || 'red').toLowerCase()] ?? 0xdc2626;
           grp.add(this._entityBox(0.48, 0.08, 0.08, cCol, 0, 0.56, 0.41, fx));
         }
-        const tail = this._entityTexBox(0.11, 0.11, 0.44, wFurTex, 0, 0.56, -0.54, fx);
-        tail.rotation.x = wAngry ? -0.18 : -0.45;
+        const tail = this._entityTexBox(0.11, 0.11, 0.44, wFurTex, 0, wSits ? 0.07 : 0.56, wSits ? -0.50 : -0.54, fx);
+        tail.rotation.x = wSits ? 0 : wAngry ? -0.18 : -0.45;
         grp.add(tail);
         const wfHead = makeHeadGroup(0.58, 0.52);
         wfHead.add(this._entityTexBox(
