@@ -5800,13 +5800,14 @@ pub fn tick_entities_full_cached(
                         entities[i].vel[2] += FLOP[h_dir].1;
                         entities[i].on_ground = false;
                     }
+                    if fast_flags.has_fluids && !in_water_pre && !in_lava_pre {
+                        // Water that only its sides touch pushes too, for example over the edge of a pit.
+                        let push = box_water_push(blocks, waterlogged, &entities[i]);
+                        entities[i].vel[0] += push[0] * 1.15 * 0.018 / 0.014;
+                        entities[i].vel[2] += push[1] * 1.15 * 0.018 / 0.014;
+                    }
                     if fast_flags.has_fluids && !pre_env_clean {
-                        let mut flow = fluid_flow_vector(blocks, feet_bp);
-                        if flow[0] == 0.0 && flow[2] == 0.0 {
-                            // Water that only its sides touch pushes too, for example over the edge of a pit.
-                            let push = box_water_push(blocks, waterlogged, &entities[i]);
-                            (flow[0], flow[2]) = (push[0] * 0.018 / 0.014, push[1] * 0.018 / 0.014);
-                        }
+                        let flow = fluid_flow_vector(blocks, feet_bp);
                         entities[i].vel[0] += flow[0] * 1.15;
                         entities[i].vel[2] += flow[2] * 1.15;
                         if matches!(get_block(blocks, feet_bp), Block::BubbleColumn { .. }) {
