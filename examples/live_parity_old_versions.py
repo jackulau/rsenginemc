@@ -435,6 +435,8 @@ class Pen:
         self.extra: Dict[str, Any] = {}
         self.finish: Callable[[], None] = lambda: None
         self.known: Dict[str, str] = {}
+        self.failed = False  # missed a tick: the pen is being emptied, and the job starts again
+        self.outside: List[str] = []  # commands that remove what the probe puts outside its pen
 
     def real(self, cmd: str) -> str:
         """The command as it goes to the game: absolute positions, selectors that stay in the pen, the real owner."""
@@ -601,7 +603,7 @@ class OldLab(Lab):
         p.quiet(self.v.kill)
         for lo in range(0, h + 8, layers):
             p.quiet(f"fill ~{-r} ~{lo} ~{-r} ~{r} ~{min(lo + layers - 1, h + 8)} ~{r} air")
-        p.quiet(f"fill ~{-r} ~-3 ~{-r} ~{r} ~-1 ~{r} smooth_stone")
+        p.quiet(f"fill ~{-r} ~-3 ~{-r} ~{r} ~-1 ~{r} smooth_stone", *p.outside)
 
     def life(self, p: Pen, job: Job) -> Steps:
         for _ in range(2):
@@ -614,6 +616,26 @@ class OldLab(Lab):
         self.clear(p)  # a pet left behind would go to its owner in another pen, and a conduit works far away
         yield 0
 
+    def wash(self, p: Pen, job: Job) -> Steps:
+        """Empty the pen of a try that missed a tick, before anything else runs there or the helper goes to another pen."""
+        if job.helper:
+            p.quiet(f"gamemode creative {HELPER}", self.park)
+        for _ in range(2):  # the second time for what the first one dropped
+            self.clear(p)
+            yield 22
+
+    def wash_all(self, grid: Sequence[R.Pos], r: int, h: int) -> None:
+        """Empty every pen that this run or an earlier one may have used, whatever ended it."""
+        pens = [Pen(self, "wash", o, 15, 25) for o in GRID] + [Pen(self, "wash", o, r, h) for o in grid if o not in GRID or r > 15 or h > 25]
+        for _ in range(2):
+            self.console.send([[(self.v.kill, None)]])
+            for i in range(0, len(pens), 3):
+                for p in pens[i:i + 3]:
+                    p.buf = []
+                    self.clear(p)
+                self.console.send([p.buf for p in pens[i:i + 3]])
+            time.sleep(1.2)
+
     def run(self, jobs: Sequence[Job], grid: Sequence[R.Pos] = GRID, r: int = 15, h: int = 15) -> List[Dict[str, Any]]:
         """Run the jobs side by side. Nothing of it counts unless the rendered client was online from start to end."""
         self.check_headed()
@@ -621,6 +643,7 @@ class OldLab(Lab):
         watcher = threading.Thread(target=self.watch, args=(stop, lost), daemon=True)
         watcher.start()
         try:
+            self.wash_all(grid, r, h)
             out = self.play(jobs, grid, r, h, lost)
         finally:
             stop.set()
@@ -667,7 +690,10 @@ class OldLab(Lab):
                     try:
                         wait = next(gen)
                     except StopIteration:
-                        finished[job.name] = p
+                        if p.failed:
+                            queue.insert(0, job)
+                        else:
+                            finished[job.name] = p
                         active.remove(task)
                         free.append(p.o)
                         helper_busy &= not job.helper
@@ -692,12 +718,11 @@ class OldLab(Lab):
                 for task in redo:
                     _, p, job, gen = task
                     gen.close()
-                    active.remove(task)
-                    free.append(p.o)
-                    helper_busy &= not job.helper
+                    print(f"    {job.name}: try {job.tries} in pen {p.o} missed a tick", flush=True)
                     if job.tries >= 12:
                         raise Late(f"{job.name}: missed a tick {job.tries} times")
-                    queue.insert(0, job)
+                    p.failed, p.strict, p.buf = True, False, []
+                    task[0], task[3] = end + 1, self.wash(p, job)
                     self.tick_lag.append(end - target)
                 now = end
                 if end - begin > 1 or end - target > 4:
@@ -938,6 +963,7 @@ def conduit(lab: OldLab) -> List[Dict[str, Any]]:
 
     def power(n: int, d: int) -> Job:
         def body(p: Pen) -> Steps:
+            p.outside = [f"fill ~{d - 1} ~5 ~-1 ~{d + 1} ~8 ~1 air"]
             build(p, n)
             if d > 3:
                 p.setup(f"fill ~{d - 1} ~5 ~-1 ~{d + 1} ~8 ~1 glass", f"fill ~{d} ~6 ~ ~{d} ~7 ~ water")
