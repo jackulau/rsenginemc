@@ -36,6 +36,7 @@ Positions in `observed` are relative to the probe origin. Entity UUIDs and playe
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import random
@@ -45,7 +46,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
@@ -187,6 +188,27 @@ def step_exact(rcon: RconClient, ticks: int) -> None:
 
 # ------------------------------------------------------------------------------------------------- helper player
 
+class MissedTick(RuntimeError):
+    """The game ticked while a probe was still looking at the previous tick."""
+
+
+def redo(probe: Callable[..., Dict[str, Any]]) -> Callable[..., Dict[str, Any]]:
+    """Do a probe again, up to ten times, when it missed a tick."""
+
+    @functools.wraps(probe)
+    def run(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        for left in range(9, -1, -1):
+            try:
+                return probe(*args, **kwargs)
+            except MissedTick as e:
+                print(f"  {e} missed a tick, {left} tries left", flush=True)
+                if not left:
+                    raise
+        raise AssertionError
+
+    return run
+
+
 class Helper:
     """Optional Mineflayer player for the few things commands cannot do (trading, using an item on a mob)."""
 
@@ -207,6 +229,9 @@ class Helper:
         timer.start()
         try:
             for line in self.proc.stdout:
+                if not line.startswith("{"):  # the protocol library logs to stdout too
+                    sys.stderr.write("helper: " + line[:300])
+                    continue
                 msg = json.loads(line)
                 if all(msg.get(k) == v for k, v in want.items()):
                     if msg.get("error"):
@@ -299,6 +324,7 @@ class Probe:
         self.setup_cmds: List[str] = []
         self.steps: List[Dict[str, Any]] = []
         self.observed: Dict[str, Any] = {}
+        self.missed = False
 
     def raw(self, cmd: str) -> str:
         return self.lab.rcon.command(self.at + cmd)
@@ -327,7 +353,7 @@ class Probe:
         """Result of a query: bool for `execute if|unless`, a value for `data get` and `attribute`, None if nothing matches."""
         out = self.raw(query)
         if out.startswith("Test passed"):
-            m = re.search(r"count: (\d+)", out)
+            m = re.search(r"[Cc]ount: (\d+)", out)  # 26.1 writes it with a capital letter
             return int(m.group(1)) if m else True
         if out.startswith("Test failed"):
             return False
@@ -366,15 +392,16 @@ class Probe:
     def each_tick(self, n: int, reads: Dict[str, str], stop: Optional[Callable[[Dict[str, Any]], bool]] = None, before: Sequence[str] = ()) -> None:
         out: Dict[str, List[Any]] = {k: [] for k in reads}
         done = 0
-        for done in range(1, n + 1):
-            for cmd in before:
-                self._do(cmd)
-            step_exact(self.lab.rcon, 1)
+        for cmd in before:
+            self._do(cmd)
+        for done in self.ticks(n):
             row = {k: self._query(q) for k, q in reads.items()}
             for k, v in row.items():
                 out[k].append(v)
             if stop and stop(row):
                 break
+            for cmd in before if done < n else ():
+                self._do(cmd)
         self.steps.append({"each_tick": done, **({"before": list(before)} if before else {}), "read": dict(reads)})
         for k, v in out.items():
             self.observed[k] = v
@@ -382,12 +409,37 @@ class Probe:
     def until(self, key: str, test: str, limit: int) -> Optional[int]:
         self.steps.append({"tick_until": test, "max": limit, "as": key})
         self.observed[key] = None
-        for i in range(1, limit + 1):
-            step_exact(self.lab.rcon, 1)
+        for i in self.ticks(limit):
             if self.get(test):
                 self.observed[key] = i
                 break
         return self.observed[key]
+
+    def ticks(self, n: int) -> Iterator[int]:
+        """Stop after every one of the next `n` ticks, so the caller can look at the world.
+
+        Before 1.20.5 mobs choose the ticks in which they think by a counter of the server that also runs while the game is frozen,
+        so single steps would change their timing. There the game runs slowly instead, and every look has to fit between two ticks."""
+        rcon = self.lab.rcon
+        if tuple(map(int, rcon.game_version.split("."))) >= (1, 20, 5):
+            for i in range(1, n + 1):
+                step_exact(rcon, 1)
+                yield i
+            return
+        start = game_time(rcon)
+        i = 0
+        rcon.command("tick rate 40")
+        rcon.command("tick unfreeze")
+        try:
+            for i in range(1, n + 1):
+                while game_time(rcon) < start + i:
+                    pass
+                yield i
+                self.missed |= game_time(rcon) != start + i
+        finally:
+            rcon.command("tick freeze")
+            self.missed |= game_time(rcon) != start + i
+            rcon.command("tick rate 1000")
 
     def help(self, action: str, **params: Any) -> Any:
         if not self.lab.helper:
@@ -397,6 +449,8 @@ class Probe:
 
     def done(self) -> Dict[str, Any]:
         self.lab.check_headed()
+        if self.missed:
+            raise MissedTick(self.name)
         out: Dict[str, Any] = {"name": self.name}
         if self.note:
             out["note"] = self.note
@@ -432,6 +486,7 @@ def read_child(p: Probe, kind: str) -> None:
         p.read(f"child_{a}", f"attribute {sel} minecraft:{a} base get")
 
 
+@redo
 def breed_probe(
     lab: Lab, name: str, kinds: Tuple[str, str], child: str, gap: float = 2.0, limit: int = 300,
     retry: bool = False, note: Optional[str] = None, **opts: Any,
@@ -1305,10 +1360,19 @@ def section_j(lab: Lab) -> List[Dict[str, Any]]:
     return many_fuzz_probes(lab, {"static": 300, "dynamic": 150, "chaos": 150, **{m: 60 for m in fuzz.FEATURES}}, 1000, 60, 60)
 
 
-def fuzz_case(mode: str, seed: int) -> Tuple[Dict[str, Any], int, List[Tuple[Dict[str, int], int]]]:
-    """Circuit, ticks to settle and input steps of one random circuit."""
+def fuzz_case(mode: str, seed: int, version: Optional[str] = None) -> Tuple[Dict[str, Any], int, List[Tuple[Dict[str, int], int]]]:
+    """Circuit, ticks to settle and input steps of one random circuit, for the engine profile `version` if one is given."""
     import differential_fuzzer as fuzz
 
+    if version:
+        circuit, settle, steps = fuzz_case(mode, seed)
+        circuit["version"] = version
+        if version == "java_1_18":  # copper bulbs came with 1.21, so a lamp stands in their place
+            for b in circuit["blocks"]:
+                if b["type"] == "copper_bulb":
+                    b.pop("powered", None)
+                    b.update(type="lamp", lit=False)
+        return circuit, settle, steps
     if mode == "static":
         circuit, vectors = fuzz.generate_random_circuit(seed)
         return circuit, 24, [(v, 28) for v in vectors]
@@ -1323,7 +1387,7 @@ def fuzz_case(mode: str, seed: int) -> Tuple[Dict[str, Any], int, List[Tuple[Dic
 def fuzz_probe(lab: Lab, mode: str, seed: int, version: Optional[str] = None, slot: int = 6) -> Dict[str, Any]:
     import differential_fuzzer as fuzz
 
-    circuit, settle, steps = fuzz_case(mode, seed)
+    circuit, settle, steps = fuzz_case(mode, seed, version)
     p = CircuitProbe(lab, f"fuzz_{mode}_{seed}", circuit, slot=slot)
     p.tick(settle)
     settled, diffs = True, []
@@ -1498,6 +1562,7 @@ def room(rx: int, h: int, rz: int, wall: str = "glass") -> List[str]:
     ]
 
 
+@redo
 def mob_breed_probe(lab: Lab, name: str, kind: str, a: Tuple[str, str], b: Tuple[str, str], fields: Sequence[str], child_attrs: Sequence[str] = (), owner_near: bool = True) -> Dict[str, Any]:
     pet = OWNER in a[1]
     note = {"turtle": "birth_tick is the tick in which a parent gets HasEgg", "frog": "birth_tick is the tick in which a parent becomes pregnant",

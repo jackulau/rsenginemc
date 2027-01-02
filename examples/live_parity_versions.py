@@ -152,47 +152,58 @@ def allay_dance(lab: Lab) -> Dict[str, Any]:
 
 def mobs(lab: Lab) -> Probes:
     out = []
-    bat = {"BatFlags": ent("bat", "BatFlags"), "Pos": ent("bat", "Pos")}
-    for d in (5, 3):
-        for i in range(3):
-            p = Probe(lab, f"bat_hanging_player_{d}_{i}", 5, "the only player who is not a spectator stands d blocks away along x, feet at the height of the bat")
-            p.setup("gamemode survival @a[tag=helper]", f"tp @a[tag=helper] ~{d}.5 ~3.1 ~0.5", "setblock ~ ~4 ~ stone", "summon bat ~0.5 ~3.1 ~0.5 {BatFlags:1b,NoGravity:0b}")
-            p.each_tick(60, bat)
-            p.cmd("gamemode creative @a[tag=helper]", "tp @a[tag=helper] ~0.5 ~30 ~-24.5")
-            out.append(p.done())
 
-    anger = ent("warden", "anger.suspects[0].anger")
-    for what, mob in (("pig", "summon pig ~5.5 ~ ~0.5 {NoAI:1b," + R.MOB_1000 + "}"), ("zombie", "summon zombie ~5.5 ~ ~0.5 {NoAI:1b,PersistenceRequired:1b," + R.MOB_1000 + "}")):
+    @R.redo
+    def hanging_bat(d: int, i: int) -> Dict[str, Any]:
+        p = Probe(lab, f"bat_hanging_player_{d}_{i}", 5, "the only player who is not a spectator stands d blocks away along x, feet at the height of the bat")
+        p.setup("gamemode survival @a[tag=helper]", f"tp @a[tag=helper] ~{d}.5 ~3.1 ~0.5", "setblock ~ ~4 ~ stone", "summon bat ~0.5 ~3.1 ~0.5 {BatFlags:1b,NoGravity:0b}")
+        p.each_tick(60, {"BatFlags": ent("bat", "BatFlags"), "Pos": ent("bat", "Pos")})
+        p.cmd("gamemode creative @a[tag=helper]", "tp @a[tag=helper] ~0.5 ~30 ~-24.5")
+        return p.done()
+
+    @R.redo
+    def warden(what: str, mob: str) -> Dict[str, Any]:
         p = Probe(lab, "warden_hears_hurt_pig" if what == "pig" else "warden_hit_by_zombie", 5,
                   "anger after every tick; the pig is hurt three times" if what == "pig" else "a direct hit")
         p.setup("time set 18000", WARDEN, mob)
         p.tick(40 if what == "pig" else 20)
         for n in range(1, 4 if what == "pig" else 2):
             p.cmd("damage @e[type=pig,limit=1] 1 minecraft:generic" if what == "pig" else "damage @e[type=warden,limit=1] 1 minecraft:mob_attack by @e[type=zombie,limit=1]")
-            p.each_tick(45, {f"anger_{n}": anger})
-        out.append(p.done())
-    out.append(allay_dance(lab))
+            p.each_tick(45, {f"anger_{n}": ent("warden", "anger.suspects[0].anger")})
+        return p.done()
 
     water = glass_cell(0, 0, 4) + ["fill ~ ~ ~ ~ ~3 ~ water"]
     pen = ["fill ~-2 ~ ~-2 ~2 ~4 ~2 glass", "fill ~-1 ~ ~-1 ~1 ~3 ~1 air"]
+
+    @R.redo
+    def conversion(a: str, b: str, setup: Sequence[str], reads: Sequence[str]) -> Dict[str, Any]:
+        p = Probe(lab, f"{a}_to_{b}", 5)
+        p.setup("time set 18000", *setup, f"summon {a} ~0.5 ~ ~0.5 {{PersistenceRequired:1b}}")
+        p.each_tick(5, {k: ent(a, k) for k in reads})
+        p.until(f"ticks_to_{b}_after_5", f"execute if entity @e[type={b}]", 1200)
+        return p.done()
+
+    out += [hanging_bat(d, i) for d in (5, 3) for i in range(3)]
+    out.append(warden("pig", "summon pig ~5.5 ~ ~0.5 {NoAI:1b," + R.MOB_1000 + "}"))
+    out.append(warden("zombie", "summon zombie ~5.5 ~ ~0.5 {NoAI:1b,PersistenceRequired:1b," + R.MOB_1000 + "}"))
+    out.append(allay_dance(lab))
     for a, b, setup, reads in (
         ("zombie", "drowned", water, ("InWaterTime", "DrownedConversionTime")),
         ("skeleton", "stray", [*glass_cell(0, 0, 4), "fill ~ ~ ~ ~ ~3 ~ powder_snow"], ("StrayConversionTime",)),
         ("piglin", "zombified_piglin", pen, ("TimeInOverworld",)),
     ):
-        p = Probe(lab, f"{a}_to_{b}", 5)
-        p.setup("time set 18000", *setup, f"summon {a} ~0.5 ~ ~0.5 {{PersistenceRequired:1b}}")
-        p.each_tick(5, {k: ent(a, k) for k in reads})
-        p.until(f"ticks_to_{b}_after_5", f"execute if entity @e[type={b}]", 1200)
-        out.append(p.done())
+        out.append(conversion(a, b, setup, reads))
+    return out + [sheep_regrow(lab)]
 
+
+@R.redo
+def sheep_regrow(lab: Lab) -> Dict[str, Any]:
     p = Probe(lab, "sheep_regrow", 5, "ten sheared adults, each alone on one grass block; regrown[i] = the tick at which sheep i has wool again, at most 6000")
     cells = [(x, z) for x in (-8, -4, 0, 4, 8) for z in (-3, 3)]
     for i, (x, z) in enumerate(cells):
         p.setup(*glass_cell(x, z), f"setblock ~{x} ~-1 ~{z} grass_block", f"summon sheep ~{x + 0.5} ~ ~{z + 0.5} {{Sheared:1b,Tags:[s{i}]}}")
     regrown: List[Any] = [None] * len(cells)
-    for t in range(1, 6001):
-        R.step_exact(lab.rcon, 1)
+    for t in p.ticks(6000):
         for i, done in enumerate(regrown):
             if done is None and p.get(f"execute if entity @e[tag=s{i},nbt={{Sheared:0b}}]"):
                 regrown[i] = t
@@ -200,8 +211,7 @@ def mobs(lab: Lab) -> Probes:
             break
     p.steps.append({"each_tick": t, "record": "the tick at which sheep s0..s9 has Sheared:0b", "as": "regrown"})
     p.observed["regrown"] = regrown
-    out.append(p.done())
-    return out
+    return p.done()
 
 
 def physics(lab: Lab) -> Probes:
@@ -230,14 +240,14 @@ def physics(lab: Lab) -> Probes:
 
 
 def pets(lab: Lab) -> Probes:
-    out = []
-    for kind in R.PETS:
-        for d in (11, 15):
-            for i in range(3):
-                q = PetProbe(lab, f"pet_follow_{kind}_{d}_{i}", "distance along x, centre to centre; the owner stands still")
-                q.place(kind, (0.5 - d / 2, 0.5), (0.5 + d / 2, 0, 0.5))
-                q.each_tick(100, R.PET_READS)
-                out.append(q.done())
+    @R.redo
+    def follow(kind: str, d: int, i: int) -> Dict[str, Any]:
+        q = PetProbe(lab, f"pet_follow_{kind}_{d}_{i}", "distance along x, centre to centre; the owner stands still")
+        q.place(kind, (0.5 - d / 2, 0.5), (0.5 + d / 2, 0, 0.5))
+        q.each_tick(100, R.PET_READS)
+        return q.done()
+
+    out = [follow(kind, d, i) for kind in R.PETS for d in (11, 15) for i in range(3)]
     lab.rcon.command(f"gamemode creative {R.HELPER}")
     return out
 
@@ -259,6 +269,11 @@ GROUPS: Dict[str, Callable[[Lab], Probes]] = {
 def section_v(lab: Lab) -> Probes:
     if not lab.helper:
         raise SystemExit("this section needs the helper player")
+    if version_of(lab) < (1, 20, 5):
+        lab.summary["note"] = (
+            "Breeding, mobs and pets: each_tick and tick_until looked at the running game between its ticks, because single steps of a frozen game "
+            "change when mobs think in this version (see Probe.ticks). In the random circuits a redstone lamp stands for every copper bulb."
+        )
     out: Probes = []
     for name, run in GROUPS.items():
         got = run(lab)
