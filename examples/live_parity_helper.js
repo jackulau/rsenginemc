@@ -20,7 +20,7 @@ const seen = async (type) => {
 const nearest = (name) => bot.nearestEntity((e) => e.name === name);
 let sounds = [];
 bot.on('soundEffectHeard', (name) => sounds.push(name));
-bot.on('hardcodedSoundEffectHeard', (id) => sounds.push((bot.registry.sounds[id] || { name: String(id) }).name));
+bot.on('hardcodedSoundEffectHeard', (id) => sounds.push(bot.registry.sounds?.[id]?.name ?? String(id)));
 
 const actions = {
   // Names and properties of every block in a box, in x, y, z order.
@@ -64,7 +64,8 @@ const actions = {
     try {
       await put(first, 0);
       if (second) await put(second, 1);
-      if (name) bot._client.write('name_item', { name });
+      if (name && bot.registry.version['<']('1.13')) bot._client.writeChannel('MC|ItemName', name);
+      else if (name) bot._client.write('name_item', { name });
       await pause(60);
       if (!w.slots[2]) return false;
       await bot.clickWindow(2, 0, 0);
@@ -78,7 +79,7 @@ const actions = {
   },
   // Put `item` and lapis from the inventory into the nearest enchanting table, note the three offers and buy offer `slot`
   // (1 to 3), or the best one below it if the game does not make that offer.
-  async enchant({ item, slot }) {
+  async enchant({ item, slot, lapis = 'lapis_lazuli' }) {
     const data = {};
     const note = (p) => { data[p.property] = p.value; };
     bot._client.on('craft_progress_bar', note);
@@ -88,11 +89,15 @@ const actions = {
       await bot.clickWindow(to, 0, 0);
     };
     try {
-      await put('lapis_lazuli', 1);
+      await put(lapis, 1);
       await put(item, 0);
       await pause(80);
       const clue = (n) => enchantments[n] || (n >= 0 && bot.registry.enchantments[n] && 'minecraft:' + bot.registry.enchantments[n].name) || null;
-      const offers = [0, 1, 2].map((i) => [data[i], clue(data[4 + i]), data[7 + i]]);
+      const packed = bot.registry.version['<']('1.9'); // 1.8 sends the enchantment and its level as one number, -1 for none
+      const offers = [0, 1, 2].map((i) => {
+        const n = data[4 + i];
+        return packed ? [data[i], clue(n < 0 ? -1 : n & 255), n < 0 ? -1 : n >> 8] : [data[i], clue(n), data[7 + i]];
+      });
       const seed = data[3];
       let clicked = slot;
       while (clicked > 0 && !offers[clicked - 1][0]) clicked--;
@@ -149,6 +154,7 @@ const actions = {
 };
 
 bot.once('spawn', async () => {
+  if (bot.registry.version['<']('1.13')) bot._client.registerChannel('MC|ItemName', 'string');
   await bot.waitForChunksToLoad();
   say({ ready: true });
 });
