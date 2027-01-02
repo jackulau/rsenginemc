@@ -872,6 +872,7 @@ function applyDeltaState(delta) {
   state.tlState.edit_ticks = delta.edit_ticks;
   state.tlState.last_note_played = delta.last_note_played ?? null;
   state.tlState.active_bells = delta.active_bells || [];
+  state.tlState.villages = delta.villages || [];
   if (delta.raid_active !== undefined) state.tlState.raid_active = delta.raid_active;
   if (delta.trader_spawning !== undefined) state.tlState.trader_spawning = delta.trader_spawning;
   state.tlState.subtick_stage = 'idle';
@@ -9637,7 +9638,8 @@ function renderWorldLogicSummary(rep, optMeta = null, optRes = null) {
   if (bcCard) {
     const beacons = Array.isArray(rep.beacons) ? rep.beacons : [];
     const conduits = Array.isArray(rep.conduits) ? rep.conduits : [];
-    if (!beacons.length && !conduits.length && !enchTables.length) {
+    const villages = (state.tlState?.villages || []).filter((v) => v.villagers > 0);
+    if (!beacons.length && !conduits.length && !enchTables.length && !villages.length) {
       bcCard.hidden = true;
       bcCard.classList.add('hidden');
       bcCard.replaceChildren();
@@ -9747,6 +9749,31 @@ function renderWorldLogicSummary(rep, optMeta = null, optRes = null) {
         h('div', { class: 'wl-bc-bar', title: `${effShelves}/15 active bookshelves` },
           h('div', { class: 'wl-bc-bar-fill', style: `width:${pct}%` })),
         h('div', { class: 'wl-bc-meta' }, ...metaItems)));
+      }
+      for (const v of villages) {
+        const size = [0, 1, 2].map((i) => v.max[i] - v.min[i]).join(' x ');
+        const waits = v.no_golem_because || [];
+        const claimed = Object.entries(v.claimed || {}).map(([kind, at]) => plural(at.length, kind));
+        cards.push(h('button', {
+          type: 'button',
+          class: 'wl-bc-item',
+          title: `Mark where golems appear: (${fmtPos(v.golems_from)}) to (${fmtPos(v.golems_to)})`,
+          onclick: () => {
+            state.renderer?.setSelectionBox(v.golems_from, v.golems_to);
+            state.renderer?.focusBlock(v.center);
+          },
+        },
+        h('div', { class: 'wl-bc-head' },
+          h('span', { class: 'wl-bc-title' }, 'Bedrock Village'),
+          h('div', { class: 'wl-bc-badges' },
+            h('span', { class: `wl-bc-badge mono ${waits.length ? 'warn' : 'active'}` }, waits.length ? 'No Golems' : 'Makes Golems'),
+            h('span', { class: 'wl-bc-badge mono' }, `${v.golems_made} Made`))),
+        h('div', { class: 'wl-bc-meta' },
+          h('span', { class: 'mono' }, `Centre (${fmtPos(v.center)})`),
+          h('span', { class: 'mono' }, size),
+          h('span', { class: 'mono' }, plural(v.villagers, 'villager')),
+          h('span', { class: 'mono' }, `Claimed ${claimed.join(', ')}`),
+          ...waits.map((w) => h('span', {}, w)))));
       }
       bcCard.replaceChildren(...cards);
       bcCard.hidden = false;

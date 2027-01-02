@@ -324,6 +324,8 @@ class TimelineSession:
                 raise
 
     def step(self, ticks: int = 1) -> Dict[str, Any]:
+        """Step forward and return the full state. On Bedrock `villages` lists every village: its box, the area where
+        golems appear, what villagers claimed, and in `no_golem_because` what keeps golems away."""
         return self._engine.timeline_step(self._tid(), ticks=int(ticks))
 
     def step_delta(self, ticks: int = 1) -> Dict[str, Any]:

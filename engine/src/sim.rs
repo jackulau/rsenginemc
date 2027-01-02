@@ -1196,6 +1196,39 @@ fn block_dist2(a: Pos, b: Pos) -> i64 {
     d(a.x, b.x) + d(a.y, b.y) + d(a.z, b.z)
 }
 
+/// Whether what this block hangs on or stands on no longer holds it.
+fn lost_support(blocks: &BTreeMap<Pos, Block>, pos: Pos, rules: VersionRules) -> bool {
+    let blk = get_block(blocks, pos);
+    let Some(sup_dir) = blk.support_dir_in(rules) else {
+        return false;
+    };
+    let sup_blk = get_block(blocks, pos.offset(sup_dir));
+    let ok = if matches!(blk, Block::Custom { id, .. } if id == "cocoa") {
+        matches!(
+            sup_blk,
+            Block::Custom { id, .. }
+                if matches!(
+                    id.as_str(),
+                    "jungle_log" | "stripped_jungle_log" | "jungle_wood" | "stripped_jungle_wood"
+                )
+        )
+    } else if matches!(blk, Block::Custom { id, .. } if id.ends_with("_trapdoor")) {
+        // Slabs and stairs hold a trapdoor as well, whichever way they stand.
+        sup_blk.has_sturdy_face_in(sup_dir.opposite(), rules)
+            || sup_blk.kind_name().ends_with("slab")
+            || sup_blk.kind_name().ends_with("stairs")
+    } else if sup_dir == Dir::Down {
+        if matches!(blk, Block::Torch { .. }) {
+            sup_blk.has_center_top_in(rules)
+        } else {
+            sup_blk.has_sturdy_top_in(rules)
+        }
+    } else {
+        sup_blk.has_sturdy_face_in(sup_dir.opposite(), rules)
+    };
+    !ok
+}
+
 impl Simulator {
     pub fn from_circuit(circuit: &Circuit) -> Self {
         Self::from_circuit_version(circuit, circuit.version)
@@ -5772,6 +5805,17 @@ impl Simulator {
                 _ => {}
             }
         }
+        // What hung on or stood on this block falls off. Blocks that were placed in the air stay where they are.
+        let fallen: Vec<Pos> = Dir::ALL
+            .iter()
+            .map(|&d| (d, pos.offset(d)))
+            .filter(|&(d, p)| {
+                get_block(&self.blocks, p).support_dir_in(self.rules) == Some(d.opposite())
+                    && lost_support(&self.blocks, p, self.rules)
+            })
+            .map(|(_, p)| p)
+            .collect();
+        self.drop_unsupported(fallen, &mut changed);
         if self.has_daylight_detectors {
             changed.extend(self.sync_daylight_detectors());
         }
@@ -14509,35 +14553,7 @@ impl Simulator {
                     }
                 }
             }
-            let blk = get_block(blocks, pos);
-            let Some(sup_dir) = blk.support_dir_in(rules) else {
-                return false;
-            };
-            let sup_blk = get_block(blocks, pos.offset(sup_dir));
-            let ok = if matches!(blk, Block::Custom { id, .. } if id == "cocoa") {
-                matches!(
-                    sup_blk,
-                    Block::Custom { id, .. }
-                        if matches!(
-                            id.as_str(),
-                            "jungle_log" | "stripped_jungle_log" | "jungle_wood" | "stripped_jungle_wood"
-                        )
-                )
-            } else if matches!(blk, Block::Custom { id, .. } if id.ends_with("_trapdoor")) {
-                // Slabs and stairs hold a trapdoor as well, whichever way they stand.
-                sup_blk.has_sturdy_face_in(sup_dir.opposite(), rules)
-                    || sup_blk.kind_name().ends_with("slab")
-                    || sup_blk.kind_name().ends_with("stairs")
-            } else if sup_dir == Dir::Down {
-                if matches!(blk, Block::Torch { .. }) {
-                    sup_blk.has_center_top_in(rules)
-                } else {
-                    sup_blk.has_sturdy_top_in(rules)
-                }
-            } else {
-                sup_blk.has_sturdy_face_in(sup_dir.opposite(), rules)
-            };
-            !ok
+            lost_support(blocks, pos, rules)
         };
         if let Some(set) = heap_check {
             for pos in set {
@@ -14554,6 +14570,10 @@ impl Simulator {
         }
         check_buf.clear();
         self.dep_check_buf = check_buf;
+        self.drop_unsupported(popped, changed);
+    }
+
+    fn drop_unsupported(&mut self, popped: Vec<Pos>, changed: &mut Vec<Pos>) {
         if !popped.is_empty() && self.has_dust {
             self.dust_graph_dirty = true;
         }

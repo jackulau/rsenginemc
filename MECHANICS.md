@@ -9,7 +9,7 @@ Every game tick (`1 GT = 50 ms`, `1 Redstone Tick (RT) = 2 GT`) executes in vani
 1. **Phase 1 — Scheduled Tile Ticks** (`BinaryHeap` sorted by `(trigger_gt, priority, seq)`):
    - **Priority `-3` (EXTREMELY_HIGH)**: Repeater facing directly into another diode (Repeater/Comparator).
    - **Priority `-2` (VERY_HIGH)**: Repeater turning OFF, or Comparator turning OFF into another diode.
-   - **Priority `-1` (HIGH)**: Repeater turning ON, or Comparator facing into another diode (ensures 2-GT Observer → Comparator pulses are never dropped!).
+   - **Priority `-1` (HIGH)**: Repeater turning ON, or Comparator facing into another diode from its side. Every other comparator has priority `0`, so a 2-GT observer pulse is over before it looks.
    - **Priority `0` (NORMAL)**: Standard Comparators, Redstone Torches, Observers, Lamps (turn-off), Buttons, Droppers, Dispensers.
    - After each scheduled tick mutates block state, instant wire & neighbor updates propagate immediately before the next scheduled tick fires.
 2. **Phase 2 — Block Events (Pistons)**:
@@ -151,7 +151,7 @@ Breeding rules and trade tables are from the Java server code and data; the vers
 - **Trader llamas** also spit at zombies and illagers. They leave when their time or their trader's runs out, unless tamed, ridden or on someone else's lead. A trader llama only courts its own kind, so a mixed pair always has a plain llama.
 - **Leads** pull from 6 blocks and snap beyond 10. Up to nine llamas line up behind a led one, 3 to 4 blocks apart.
 - **Bats** hang from a block until someone is within 4 blocks or the block goes. They never press plates or tripwires.
-- **Enchanting tables** give the same three offers and the same result as the game for a player's XpSeed (`rsforge enchant`, `enchanting_offers`). On versions that roll differently the levels and odds are right and `matches_game` is false.
+- **Enchanting tables** give the same three offers and the same result as the game for a player's XpSeed (`rsforge enchant`, `enchanting_offers`). This holds from Java 1.8 on. On versions that roll differently the levels and odds are right and `matches_game` is false.
 - **Copper bulbs** of every oxidation stage, waxed or not, toggle and read the same.
 - **Mobs with `NoAI`** neither move, fall nor act.
 - **Falling mobs** follow the game tick by tick (move first, then gravity and drag), so a full jump at jump strength 0.7 clears 3.12 blocks.
@@ -175,9 +175,28 @@ Breeding rules and trade tables are from the Java server code and data; the vers
 - **On 26.1** walking animals are 2 % faster, and spears and the Lunge enchantment are in the enchanting tables. Before 1.21 an allay still dances in the tenth block from the jukebox.
 - Not modelled: nautiluses, pandas, and the looks that farm animals, cats and wolves got over time.
 
+### Wave 26: older Java versions, what wakes a piston, and Bedrock villages
+
+- **Bedrock villages** (`villages` in the timeline's delta) are a box of 64x24x64 blocks around the first claimed bed, stretched by every bed, bell and workstation that a villager has claimed. Iron golems appear within 8 blocks of the middle of that box (6 up or down), so a far bed with a villager of its own moves the golems away from a farm. Blocks that nobody claims change nothing. A golem needs 20 beds, 10 villagers that each have a bed, and three quarters of them at work in the last day. `examples/bedrock_iron_farm_decor.py` tries decorations around an iron farm at many distances. **These rules follow published measurements and the wiki. They were not compared with the real game**, and `engine/src/bedrock_village.rs` names the sources and the assumptions.
+- **Pistons at the start**: a circuit that is loaded keeps a piston, dropper or dispenser that only quasi-connectivity powers waiting, unless dust that lights up or a lit torch within 2 blocks wakes it.
+- **A piston that is pushing** misses the updates its own push causes, so it does not retract because of them (Java).
+- **Pistons moved by a sculk sensor** start one tick later than the sensor (Java).
+- **Comparators** tick after an observer's pulse has ended unless they face the side of a diode, so such a pulse is lost.
+- **Observers** built into a circuit before 1.13 pulse once when they are placed (recorded on 1.12.2). The engine loads them at rest.
+- **Trapdoors** up to 1.8 need the block they hang on and fall off without it. Since 1.9 they stay.
+- **Rails** move with a piston in every version.
+- **Live edits** (`set_block` in a timeline) drop whatever hung on or stood on the block, as breaking it in the game does.
+- **Pressure plates** feel whatever reaches 1/16 block into their cell since 1.21. The 1/8 used for older versions is not recorded.
+- **Falling blocks** start 0.01 blocks higher from 1.11 to 1.17.
+- **Flowing water** also pushes mobs that only touch it with a side.
+- **Enchanting** gives the game's own offers from Java 1.8 on.
+- **Pets** up to 1.12 walk to an owner who is far away and teleport only if they find no way. Wolf pups there are born with 8 health and rabbits with 10.
+- **Unknown mob names** are an error instead of being ignored.
+- Not modelled: mobs on 1.8 turn by at most 30 degrees per tick, which makes their first steps a little different.
+
 ### Rules settled by watching the real game
 
-A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,782 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`), and clients of Java 1.20.4, 1.21.1 and 26.1 another 831 (`examples/live_parity_versions.py`). Every difference found was then checked against the game's code and fixed:
+A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,920 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`), and clients of Java 1.8.9, 1.12.2, 1.16.5, 1.20.4, 1.21.1 and 26.1 another 1,434 (`examples/live_parity_versions.py`, `live_parity_old_versions.py`). Every difference found was then checked against the game's code and fixed:
 
 - **Falling blocks** start falling 2 GT after they lose support (dragon egg 5), stay up on anything that is not replaceable, such as a torch or a rail, and a stalactite falls as one piece.
 - **Primed TNT** hops 0.2 up and 0.02 sideways in a random direction. Blast damage and push use the distance to a mob's feet and the direction to its eyes.
@@ -193,14 +212,14 @@ A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,782 situations (`p
 
 The first 60 foals recorded jumped 0.644 on average where the game's formula gives 0.700. Another 120 of the same parents average 0.694, so the low average did not repeat and the engine keeps the formula.
 
-The recordings also cover camel poses, conduit reach and hits, anvil wear, pets without their owner and the days between natural traders. For Java versions other than those four these rules come from the game's code, and for Bedrock they are assumed to be the same.
+The recordings also cover camel poses, conduit reach and hits, anvil wear, pets without their owner and the days between natural traders. For Java versions other than those seven these rules come from the game's code, and for Bedrock they are assumed to be the same.
 
-Another 1,140 random circuits were compared live on 1.21.4, and `rare_cases.json` lists the 98 that differed and keeps 60 of them in full. Most of them led to fixes in Wave 25. The ones that still differ are listed by name in `python/tests/test_live_golden.py`: droppers that pick slots at random, items that flowing water washes past a sculk sensor, and states that only the recorder's commands create.
+Another 1,140 random circuits were compared live on 1.21.4, and `rare_cases.json` lists the 98 that differed and keeps 60 of them in full. Most of them led to fixes in Waves 25 and 26. Five recorded circuits are also replayed tick by tick, and ten were recorded in three build orders each. The ones that still differ are listed by name in `python/tests/test_live_golden.py`: droppers that pick slots at random, items that flowing water washes past a sculk sensor, and states that only the recorder's commands create.
 
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 
 - **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%)** across 8 official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, Windows Bedrock Dedicated Server).
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
-- **Replay of the real game** (`python/tests/test_live_golden.py`, `test_live_golden_versions.py`): the recordings from headed 1.20.4, 1.21.1, 1.21.4 and 26.1 clients, run through the engine without needing Minecraft.
-- **Automated Regression Suites**: **116/116 Rust release tests**, **37/37 WebAssembly + Browser NBT suites**, and **227/227 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Replay of the real game** (`python/tests/test_live_golden.py`, `test_live_golden_versions.py`): the recordings from headed 1.8.9, 1.12.2, 1.16.5, 1.20.4, 1.21.1, 1.21.4 and 26.1 clients, run through the engine without needing Minecraft.
+- **Automated Regression Suites**: **122/122 Rust release tests**, **37/37 WebAssembly + Browser NBT suites**, and **265/265 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

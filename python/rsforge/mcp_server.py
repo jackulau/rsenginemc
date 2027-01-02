@@ -1617,7 +1617,7 @@ API_CATALOG: List[Dict[str, Any]] = [
         "summary": "Step an open timeline session forward by N ticks (returns full snapshot).",
         "signature": "rs.timeline.step(timeline_id: int, ticks=1) -> dict",
         "params": {"timeline_id": "Timeline id.", "ticks": "Ticks to step."},
-        "returns": "TimelineState snapshot.",
+        "returns": "TimelineState snapshot. On Bedrock with `villages`: [{center, min, max, golems_from, golems_to, villagers, claimed, unclaimed, golems_made, no_golem_because}].",
         "tags": ["time_travel", "step"],
         "example": "rs.timeline.step(tid, 20)",
     },
