@@ -152,6 +152,15 @@ impl MinecraftVersion {
         }
     }
 
+    /// How far something must reach into the cell of a pressure plate to press it. Recorded on 1.21.4; the value for
+    /// older versions is from memory of their code and not recorded.
+    pub const fn plate_inset(self) -> f64 {
+        match self {
+            MinecraftVersion::Java1_21 | MinecraftVersion::Java1_21_4 | MinecraftVersion::Java1_21Exp | MinecraftVersion::Java26_1 => 0.0625,
+            _ => 0.125,
+        }
+    }
+
     pub const fn rules(self) -> VersionRules {
         match self {
             MinecraftVersion::JavaBeta1_7 => VersionRules {

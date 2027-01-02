@@ -5864,7 +5864,7 @@ impl Simulator {
                 if sensor_is_on(self.blocks.get(&sp)) {
                     continue;
                 }
-                if set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), sp, &mut dirty_opt)
+                if set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), sp, self.rules.version, &mut dirty_opt)
                     .is_some_and(|s| s.changed)
                 {
                     s_ch.push(sp);
@@ -7473,7 +7473,7 @@ impl Simulator {
                 if was_on && self.sensor_hold_until.contains_key(&sp) {
                     continue;
                 }
-                if let Some(st) = set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), sp, &mut dirty_opt) {
+                if let Some(st) = set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), sp, self.rules.version, &mut dirty_opt) {
                     if st.on || st.changed {
                         pressed.push((sp, if st.on { st.recheck_gt } else { 0 }, st.changed));
                     }
@@ -10930,7 +10930,7 @@ impl Simulator {
             TickKind::SensorCheck => {
                 self.sensor_hold_until.remove(&pos);
                 let mut dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
-                let Some(st) = set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), pos, &mut dirty_opt) else {
+                let Some(st) = set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), pos, self.rules.version, &mut dirty_opt) else {
                     return;
                 };
                 if st.on {

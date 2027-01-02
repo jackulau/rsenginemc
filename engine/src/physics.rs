@@ -14307,27 +14307,6 @@ pub fn tick_random_blocks(
     )
 }
 
-/// Update entity-driven sensors: PressurePlates, Tripwires, and DetectorRails, as they stand right now.
-pub fn update_entity_sensors(blocks: &mut BTreeMap<Pos, Block>, entities: &[Entity]) -> Vec<Pos> {
-    let sensors: Vec<Pos> = blocks
-        .iter()
-        .filter(|(_, b)| {
-            matches!(
-                b,
-                Block::PressurePlate { .. } | Block::Tripwire { .. } | Block::Rail { kind: RailKind::Detector, .. }
-            )
-        })
-        .map(|(&p, _)| p)
-        .collect();
-    let mut changed = Vec::new();
-    for pos in sensors {
-        if set_sensor(blocks, entities, None, pos, &mut None).is_some_and(|s| s.changed) {
-            changed.push(pos);
-        }
-    }
-    changed
-}
-
 fn entity_overlaps_inset(e: &Entity, meta: Option<&EntityMeta>, bp: Pos, inset_xz: f64, max_h: f64) -> bool {
     // A bat ignores pressure plates and tripwire (`isIgnoringBlockTriggers`).
     let bat = matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Bat, .. });
@@ -14377,6 +14356,7 @@ pub fn set_sensor(
     entities: &[Entity],
     entity_meta: Option<&FastMap<u32, EntityMeta>>,
     pos: Pos,
+    version: MinecraftVersion,
     dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
 ) -> Option<SensorState> {
     let touching = |e: &&Entity, inset: f64, height: f64| {
@@ -14387,7 +14367,7 @@ pub fn set_sensor(
         Block::PressurePlate { kind, .. } => {
             let on_it = entities.iter().filter(|e| {
                 (*kind != PlateKind::Stone || matches!(e.kind, EntityKind::Mob { .. } | EntityKind::ArmorStand))
-                    && touching(e, 0.125, 0.25)
+                    && touching(e, version.plate_inset(), 0.25)
             });
             let count = on_it.count();
             let (power, recheck) = match kind {

@@ -8873,6 +8873,78 @@ mod tests {
         }
     }
 
+    /// `live_golden/sensor_timing.json`, recorded on Java 1.21.4: when sensors switch off, and how far something must reach in.
+    #[test]
+    fn test_wave26_sensor_timing_as_recorded() {
+        let plate = |kind| Block::PressurePlate { kind, power: 0 };
+        let rail = || Block::Rail { kind: RailKind::Detector, axis: RailAxis::EastWest, powered: false };
+        let on = |sim: &Simulator| match &sim.blocks[&Pos::new(0, 1, 0)] {
+            Block::PressurePlate { power, .. } => *power,
+            Block::Rail { powered, .. } => *powered as u8,
+            _ => 0,
+        };
+        // (on at tick, off at tick) -> the tick in which the block is off again; 20 for plates and rails, 10 for weighted plates.
+        for (block, every) in [(plate(PlateKind::Stone), 20), (plate(PlateKind::Wood), 20), (rail(), 20), (plate(PlateKind::LightWeighted), 10), (plate(PlateKind::HeavyWeighted), 10)] {
+            let is_rail = matches!(block, Block::Rail { .. });
+            let mut c = w24_lawn(8, WorldEnvironment::default());
+            c.set(Pos::new(0, 1, 0), block.clone());
+            let id = if is_rail {
+                c.entities.push(Entity::new_minecart(1, [6.5, 1.0, 6.5], [0.0; 3], RailAxis::EastWest, MinecartKind::Normal));
+                1
+            } else {
+                let pig = w21_mob(&mut c, [6.5, 1.0, 6.5], MobKind::Pig);
+                c.entity_meta.insert(pig, EntityMeta { no_ai: true, ..EntityMeta::default() });
+                pig
+            };
+            let track = |stays: &[(u32, bool)]| {
+                let mut sim = w21_open(&c);
+                sim.step_ticks(25);
+                let mut seen = Vec::new();
+                for &(ticks, inside) in stays {
+                    let e = sim.entities.iter_mut().find(|e| e.id == id).unwrap();
+                    (e.pos, e.vel) = (if inside { [0.5, if is_rail { 1.0625 } else { 1.0 }, 0.5] } else { [6.5, 1.0, 6.5] }, [0.0; 3]);
+                    for _ in 0..ticks {
+                        sim.step_tick();
+                        seen.push(on(&sim) > 0);
+                    }
+                }
+                seen
+            };
+            for stay in [1, 5, 15, 19, 20, 21, 25, 39, 40, 41] {
+                let seen = track(&[(stay, true), (70 - stay, false)]);
+                let off = seen.iter().position(|s| !s).unwrap() as u32 + 1;
+                assert_eq!(off, (stay + every - 1) / every * every + 1, "{block:?} held for {stay}");
+                assert!(seen[off as usize..].iter().all(|s| !s));
+            }
+            // It comes back just before the look: no gap. Just after: off for one tick, and the count starts again.
+            let gaps = |seen: Vec<bool>| seen.iter().enumerate().filter(|(_, s)| !**s).map(|(t, _)| t as u32 + 1).take(2).collect::<Vec<_>>();
+            assert_eq!(gaps(track(&[(5, true), (every - 5, false), (5, true), (60, false)])), [2 * every + 1, 2 * every + 2], "{block:?}");
+            assert_eq!(gaps(track(&[(5, true), (every - 4, false), (5, true), (60, false)])), [every + 1, 2 * every + 2], "{block:?}");
+        }
+        // How far the box must reach into the cell: more than 1/16 for a plate, more than 0.2 for a rail.
+        for (from, sign) in [(0.0, -1.0), (1.0, 1.0)] {
+            for (reach, want) in [(64.0 / 1024.0, 0), (65.0 / 1024.0, 1)] {
+                let mut c = w24_lawn(8, WorldEnvironment::default());
+                c.set(Pos::new(0, 1, 0), plate(PlateKind::Stone));
+                let pig = w21_mob(&mut c, [from + sign * (0.45 - reach), 1.0, 0.5], MobKind::Pig);
+                c.entity_meta.insert(pig, EntityMeta { no_ai: true, ..EntityMeta::default() });
+                let mut sim = w21_open(&c);
+                sim.step_ticks(2);
+                assert_eq!(on(&sim).min(1), want, "plate, {reach} from {from}");
+            }
+            for (reach, want) in [(204.0 / 1024.0, 0), (205.0 / 1024.0, 1)] {
+                let mut c = w24_lawn(8, WorldEnvironment::default());
+                for x in -3..=3 {
+                    c.set(Pos::new(x, 1, 0), if x == 0 { rail() } else { Block::Rail { kind: RailKind::Normal, axis: RailAxis::EastWest, powered: false } });
+                }
+                c.entities.push(Entity::new_minecart(1, [from + sign * (0.49 - reach), 1.0625, 0.5], [0.0; 3], RailAxis::EastWest, MinecartKind::Normal));
+                let mut sim = w21_open(&c);
+                sim.step_ticks(2);
+                assert_eq!(on(&sim), want, "rail, {reach} from {from}");
+            }
+        }
+    }
+
     /// 20 villagers, each between its bed and its composter, on one floor at y=1. With `cells` glass keeps each at its place.
     fn w26_bedrock_farm(beds: i32, cells: bool) -> Circuit {
         let mut c = w24_lawn(24, WorldEnvironment { time_of_day: 1000, ..WorldEnvironment::default() });

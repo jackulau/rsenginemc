@@ -3792,17 +3792,19 @@ impl MobKind {
 
     pub const fn half_width(self) -> f64 {
         match self {
-            MobKind::Pufferfish => 0.175,
-            MobKind::Chicken | MobKind::Allay | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex | MobKind::Rabbit => 0.2,
-            MobKind::CopperGolem | MobKind::Frog | MobKind::Parrot | MobKind::Bat => 0.25,
-            MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo | MobKind::CaveSpider => 0.35,
+            MobKind::Pufferfish | MobKind::Allay => 0.175,
+            MobKind::Chicken | MobKind::Endermite | MobKind::Silverfish | MobKind::Vex | MobKind::Rabbit => 0.2,
+            MobKind::CopperGolem => 0.245,
+            MobKind::Frog | MobKind::Parrot | MobKind::Bat => 0.25,
+            MobKind::SnowGolem | MobKind::Bee | MobKind::Armadillo | MobKind::CaveSpider | MobKind::WitherSkeleton => 0.35,
             MobKind::Axolotl => 0.375,
             MobKind::Squid | MobKind::GlowSquid => 0.4,
             MobKind::Guardian => 0.425,
             MobKind::ElderGuardian => 0.99875,
             MobKind::Turtle => 0.6,
             MobKind::Fox | MobKind::Wolf | MobKind::Ocelot => 0.3,
-            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider | MobKind::Goat | MobKind::Llama | MobKind::TraderLlama => 0.45,
+            MobKind::Warden | MobKind::Creaking | MobKind::Wither | MobKind::Phantom | MobKind::Dolphin | MobKind::Strider | MobKind::Goat | MobKind::Llama | MobKind::TraderLlama
+            | MobKind::Sheep | MobKind::Cow | MobKind::Mooshroom | MobKind::Pig => 0.45,
             MobKind::Shulker => 0.5,
             MobKind::Ghast => 2.0,
             MobKind::IronGolem => 0.7,
@@ -3813,7 +3815,6 @@ impl MobKind {
             MobKind::Tadpole => 0.2,
             MobKind::Spider | MobKind::Hoglin | MobKind::Zoglin => 0.7,
             MobKind::Slime | MobKind::MagmaCube => 0.52,
-            MobKind::Sheep | MobKind::Cow | MobKind::Mooshroom | MobKind::Pig => 0.42,
             _ => 0.3,
         }
     }
@@ -3832,7 +3833,8 @@ impl MobKind {
             MobKind::Guardian | MobKind::Wolf => 0.85,
             MobKind::ElderGuardian => 1.9975,
             MobKind::Pig | MobKind::Spider | MobKind::Parrot | MobKind::Bat => 0.9,
-            MobKind::CopperGolem | MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
+            MobKind::CopperGolem => 0.98,
+            MobKind::Slime | MobKind::MagmaCube | MobKind::Shulker => 1.0,
             MobKind::Sheep | MobKind::Goat => 1.3,
             MobKind::Cow | MobKind::Mooshroom | MobKind::Hoglin | MobKind::Zoglin => 1.4,
             MobKind::Creeper | MobKind::Strider => 1.7,
