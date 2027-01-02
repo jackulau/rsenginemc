@@ -1795,6 +1795,31 @@ async function main() {
     console.log(`[PASS] Suite 36: all ${used.size} entity fields survive every schematic format in both directions`);
   }
 
+  // Suite 37: water around a fence, a crafter's direction, silent levers and a parrot that follows its owner
+  {
+    const floor = (n) => Array.from({ length: (2 * n + 1) ** 2 }, (_, i) => ({ type: 'solid', pos: [(i % (2 * n + 1)) - n, 0, Math.floor(i / (2 * n + 1)) - n] }));
+    const play = (blocks, ticks, more = {}) => {
+      const { circuit = {}, ...rest } = more;
+      const r = eng.call('simulate', { circuit: { name: 'wave25', version: 'java_1_21_4', blocks: [...floor(8), ...blocks], inputs: [], outputs: [], ...circuit }, ticks, ...rest });
+      const at = (x, y, z) => r.final_circuit.blocks.find((b) => b.pos.join() === `${x},${y},${z}`);
+      return { r, at };
+    };
+    const river = play([{ type: 'water', level: 0, pos: [0, 1, 0] }, { type: 'oak_fence', pos: [1, 1, 0] }], 60);
+    assert.ok(!river.at(1, 1, 0).waterlogged && river.at(2, 1, 0).level === 4, 'flowing water goes around a fence');
+
+    const lever = { type: 'lever', attached: 'down', pos: [0, 1, 0] };
+    const sensor = { type: 'sculk_sensor', pos: [3, 1, 0] };
+    const circuit = { inputs: [{ name: 'A', pos: [0, 1, 0], kind: 'digital' }] };
+    const schedule = [{ tick: 4, port: 'A', value: 1 }];
+    const power = (silent_inputs) => play([lever, sensor], 12, { circuit, schedule, silent_inputs }).at(3, 1, 0).power || 0;
+    assert.ok(power(false) > 0 && power(true) === 0, 'a sculk sensor does not hear a silent lever');
+
+    const parrot = { id: 1, type: 'mob', mob: 'parrot', pos: [-4.5, 1, 0.5], vel: [0, 0, 0], parrot_tamed: true, owner: 'a' };
+    const flown = play([], 40, { circuit: { entities: [parrot], environment: { player_pos: [4.5, 1, 0.5] } } }).r.final_circuit.entities[0].pos;
+    assert.ok(flown[0] > -3 && flown[1] > 1.5, 'a tamed parrot flies to its owner');
+    console.log('[PASS] Suite 37: water, silent levers and parrots as recorded in the real game');
+  }
+
   console.log('ALL WASM + BROWSER NBT CHECKS PASSED!');
 }
 

@@ -1554,6 +1554,16 @@ impl Block {
                     || id.ends_with("_leaves")
                     || id.ends_with("_rail")
                     || id.contains("_grate")
+                    || id.ends_with("glass_pane")
+                    || id.ends_with("_bars")
+                    || id.ends_with("_chain")
+                    || id.ends_with("_lantern") && id != "sea_lantern" && id != "jack_o_lantern"
+                    || id.ends_with("_copper_chest")
+                    || id.ends_with("_coral")
+                    || id.ends_with("_coral_fan")
+                    || id.ends_with("_candle")
+                    || id.ends_with("_amethyst_bud")
+                    || id.ends_with("lightning_rod")
                     || matches!(
                         id.as_str(),
                         "iron_bars"
@@ -1570,6 +1580,19 @@ impl Block {
                             | "pointed_dripstone"
                             | "sculk_sensor"
                             | "calibrated_sculk_sensor"
+                            | "sculk_shrieker"
+                            | "sculk_vein"
+                            | "glow_lichen"
+                            | "candle"
+                            | "sea_pickle"
+                            | "conduit"
+                            | "amethyst_cluster"
+                            | "campfire"
+                            | "soul_campfire"
+                            | "hanging_roots"
+                            | "small_dripleaf"
+                            | "big_dripleaf"
+                            | "big_dripleaf_stem"
                             | "rail"
                     )
             }
@@ -2551,13 +2574,13 @@ impl Block {
         }
     }
 
-    /// True if flowing water destroys/washes away this block!
+    /// True if flowing water destroys/washes away this block! Pressure plates hold it back like a solid block.
     pub fn is_water_breakable(&self) -> bool {
         if self.is_waterlogged() {
             return false;
         }
-        if let Block::Custom { flags, .. } = self {
-            return (*flags & MC_FLAG_WATER_BREAK) != 0;
+        if let Block::Custom { id, flags, .. } = self {
+            return (*flags & MC_FLAG_WATER_BREAK) != 0 && !id.ends_with("_pressure_plate");
         }
         matches!(
             self,
@@ -2568,7 +2591,6 @@ impl Block {
                 | Block::Lever { .. }
                 | Block::Button { .. }
                 | Block::Tripwire { .. }
-                | Block::PressurePlate { .. }
         )
     }
 
@@ -4930,7 +4952,7 @@ impl Entity {
     pub fn half_width(&self) -> f64 {
         match &self.kind {
             EntityKind::PrimedTnt { .. } | EntityKind::FallingBlock { .. } => 0.49, // Exact vanilla 0.98x0.98x0.98 hitbox!
-            EntityKind::Minecart { .. } => 0.42,
+            EntityKind::Minecart { .. } => 0.49, // 0.98 wide, like in the recordings of carts against a wall.
             EntityKind::Boat { .. } => 0.6875, // Exact vanilla 1.375-wide Boat / Chest Boat!
             EntityKind::EndCrystal { .. } => 1.0, // Exact vanilla 2.0x2.0 End Crystal hitbox!
             EntityKind::ArmorStand => 0.25,

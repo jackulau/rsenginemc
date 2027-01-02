@@ -1292,12 +1292,14 @@ def block_state(name: str, props: Dict[str, Any]) -> str:
 
 
 def engine_run(eng: RedstoneEngine, circuit: Dict[str, Any], settle: int, steps: Sequence[Tuple[Dict[str, int], int]], upto: int, version: Optional[str] = None) -> Dict[str, Any]:
-    """The engine after the first `upto` steps, on the same schedule as the live server."""
+    """The engine after the first `upto` steps, on the same schedule as the live server.
+
+    There a command flips the levers, which no sculk sensor hears."""
     t, schedule = settle, []
     for inp, dt in steps[:upto]:
         schedule += [{"tick": t + 1, "port": k, "value": v} for k, v in inp.items()]
         t += dt
-    return eng.simulate(circuit, ticks=t, schedule=schedule, **({"version": version} if version else {}))
+    return eng.simulate(circuit, ticks=t, schedule=schedule, silent_inputs=True, **({"version": version} if version else {}))
 
 
 def compare_contents(circuit: Dict[str, Any], final: Dict[str, Any], game: Dict[str, Any]) -> List[Dict[str, Any]]:

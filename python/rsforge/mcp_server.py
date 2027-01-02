@@ -844,7 +844,7 @@ API_CATALOG: List[Dict[str, Any]] = [
         "name": "sim.run",
         "namespace": "sim",
         "summary": "Simulate a circuit for N game ticks with optional inputs, schedule, version, environment, and deterministic world_seed.",
-        "signature": "rs.sim.run(circuit, ticks=20, inputs=None, schedule=None, version=None, environment=None, record_frames=False, world_time=None, world_seed=None) -> dict",
+        "signature": "rs.sim.run(circuit, ticks=20, inputs=None, schedule=None, version=None, environment=None, record_frames=False, world_time=None, world_seed=None, silent_inputs=False) -> dict",
         "params": {
             "circuit": "Circuit dict, CircuitBuilder, or circuit_id key in rs.store.",
             "ticks": "Game ticks to advance (20 GT = 1 sec, default 20).",
@@ -853,6 +853,7 @@ API_CATALOG: List[Dict[str, Any]] = [
             "version": "Optional Minecraft version string (e.g. 'java_1_21_4', 'java_26_1', 'bedrock_1_21').",
             "environment": "Optional WorldEnvironment dict (time_of_day, weather, dimension, player_pos, slime_chunk, nether_fortress, random_tick_speed, movable_block_entities).",
             "world_seed": "Optional deterministic world RNG seed (int).",
+            "silent_inputs": "Change input levers the way a command block does, so sculk sensors do not hear them (default False).",
         },
         "returns": "Dict with gt, version, outputs, trace, entities, explosions, pearl_teleports, loaded_chunks_count, burnout_count, items_lost, final_circuit.",
         "tags": ["simulate", "tick", "physics", "pearl", "wind_charge", "seed", "rng"],
@@ -2400,15 +2401,15 @@ API_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "timeline.pet_action",
         "namespace": "timeline",
-        "summary": "Tell a tamed wolf or cat to sit or stand, or let its owner leave or return. Without their owner pets sit down and do not breed; with one, standing pets follow `player_pos`.",
+        "summary": "Tell a tamed wolf, cat or parrot to sit or stand, or let its owner leave or return. Without their owner pets sit down and do not breed; with one, standing pets follow `player_pos`.",
         "signature": "rs.timeline.pet_action(timeline_id: int, entity_id: int, action: str) -> dict",
         "params": {
             "timeline_id": "Open timeline id.",
-            "entity_id": "Tamed wolf or cat.",
+            "entity_id": "Tamed wolf, cat or parrot.",
             "action": "'sit', 'stand', 'owner_leaves' or 'owner_returns' (the last two count for all pets of that owner).",
         },
         "returns": "Dict with ok, reason?, entity_id, pet_sitting, owner_offline, state.",
-        "tags": ["pet", "wolf", "cat", "sit", "owner", "breeding", "timeline"],
+        "tags": ["pet", "wolf", "cat", "parrot", "sit", "owner", "breeding", "timeline"],
         "example": "rs.timeline.pet_action(tid, wolf_id, 'owner_leaves')",
     },
     {
@@ -6408,6 +6409,7 @@ class _RsSimNs:
         record_frames: bool = False,
         world_time: Optional[int] = None,
         world_seed: Optional[int] = None,
+        silent_inputs: bool = False,
     ) -> Dict[str, Any]:
         eff_ver = _validate_version_id(version)
         return self._srv.engine.simulate(
@@ -6420,6 +6422,7 @@ class _RsSimNs:
             world_time=world_time,
             environment=environment,
             world_seed=world_seed,
+            silent_inputs=bool(silent_inputs),
         )
 
     def drc(self, circuit: Any, version: Optional[str] = None) -> Dict[str, Any]:

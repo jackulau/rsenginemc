@@ -1,5 +1,5 @@
 //! Enchanting table offers: what each of the three slots costs and gives, for a given enchantment seed.
-//! Java 1.21.4 `EnchantmentMenu` and `EnchantmentHelper`, with the game's own random number generator.
+//! Java `EnchantmentMenu` and `EnchantmentHelper`, with the game's own random number generator.
 
 use crate::item_work::{compatible_ids, enchant_min_cost, max_level_of};
 use crate::versions::MinecraftVersion;
@@ -54,6 +54,7 @@ enum Primary {
     Trident,
     Crossbow,
     Mace,
+    Spear,
 }
 
 struct TableEnchant {
@@ -70,7 +71,7 @@ const fn row(id: &'static str, weight: i32, max_base: i32, max_step: i32, on: Pr
 }
 
 /// In the order of the `in_enchanting_table` tag, which decides what a roll lands on.
-static TABLE: [TableEnchant; 35] = [
+static TABLE: [TableEnchant; 36] = [
     row("protection", 10, 12, 11, Primary::Armor),
     row("fire_protection", 5, 18, 8, Primary::Armor),
     row("feather_falling", 5, 11, 6, Primary::Boots),
@@ -106,6 +107,7 @@ static TABLE: [TableEnchant; 35] = [
     row("piercing", 10, 50, 0, Primary::Crossbow),
     row("density", 5, 25, 8, Primary::Mace),
     row("breach", 2, 65, 9, Primary::Mace),
+    row("lunge", 5, 25, 8, Primary::Spear),
 ];
 
 /// First version group that has the enchantment.
@@ -117,6 +119,7 @@ fn since(id: &str) -> MinecraftVersion {
             MinecraftVersion::Java1_13
         }
         "density" | "breach" => MinecraftVersion::Java1_21,
+        "lunge" => MinecraftVersion::Java26_1,
         _ => MinecraftVersion::Java1_5,
     }
 }
@@ -131,7 +134,8 @@ pub fn enchantability(item: &str, version: MinecraftVersion) -> Option<i32> {
     }
     let (tier, piece) = item.rsplit_once('_')?;
     let armor = matches!(piece, "helmet" | "chestplate" | "leggings" | "boots");
-    if !armor && !matches!(piece, "sword" | "pickaxe" | "axe" | "shovel" | "hoe") {
+    let spear = piece == "spear" && version >= MinecraftVersion::Java26_1;
+    if !armor && !spear && !matches!(piece, "sword" | "pickaxe" | "axe" | "shovel" | "hoe") {
         return None;
     }
     let value = match (tier, armor) {
@@ -160,7 +164,9 @@ fn takes(on: Primary, item: &str, version: MinecraftVersion) -> bool {
         Primary::Helmet => piece == "helmet",
         Primary::Chestplate => piece == "chestplate",
         Primary::Boots => piece == "boots",
-        Primary::Sword => piece == "sword",
+        // Spears take what swords take, except the sweep.
+        Primary::Sword => piece == "sword" || piece == "spear",
+        Primary::Spear => piece == "spear",
         // Hoes became diggers in 1.16.
         Primary::Digger => {
             matches!(piece, "pickaxe" | "axe" | "shovel") || (piece == "hoe" && version >= MinecraftVersion::Java1_16)
@@ -230,7 +236,7 @@ fn roll_enchants(
     let mut power = ((exact as f64 + 0.5).floor() as i32).max(1);
     let mut open: Vec<(&'static str, u8, i32)> = TABLE
         .iter()
-        .filter(|e| version >= since(e.id) && (item == "book" || takes(e.on, item, version)))
+        .filter(|e| version >= since(e.id) && (item == "book" || (takes(e.on, item, version) && !(e.id == "sweeping_edge" && item.ends_with("_spear")))))
         .filter_map(|e| {
             (1..=max_level_of(e.id))
                 .rev()
@@ -255,10 +261,10 @@ fn roll_enchants(
     out
 }
 
-/// True when the roll itself matches the game: Java 1.9 to 1.21.x. Older versions shuffle the list or the seed,
+/// True when the roll itself matches the game: Java 1.9 and later. Older versions shuffle the list or the seed,
 /// and Bedrock's generator is another one; there the costs and odds hold but not each single result.
 pub fn rolls_match_game(version: MinecraftVersion) -> bool {
-    version >= MinecraftVersion::Java1_11 && version < MinecraftVersion::Java26_1
+    (MinecraftVersion::Java1_11..=MinecraftVersion::Java26_1).contains(&version)
 }
 
 /// The three offers for `item` with a player's enchantment seed (`XpSeed`) and a number of powering bookshelves.

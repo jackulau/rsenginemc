@@ -162,11 +162,22 @@ Breeding rules and trade tables are from the Java server code and data; the vers
 - **Wandering traders** (`trader_spawning` in the environment, off by default) may arrive once a day near the player. The chance starts at 25 % and rises to 75 %, and then 1 try in 10 works, so they come about every two weeks. Each brings two llamas on leads and stays for 48,000 GT. A bell within 48 blocks draws them to it. `rs.timeline.spawn_trader` calls one at once.
 - **Camels** sit and stand by themselves, at least 400 GT apart. Getting up holds them in place, and a hurt camel stands at once.
 - **Conduits** give their power up to 16 blocks for every 7 frame blocks, measured from block to block. A full one picks one monster at random within 8 blocks and stays on it, 4 damage every 40 GT.
-- Assumed, not recorded: how pets follow and teleport comes from the game's code, and every owner is the one player the engine has.
+- Every owner is the one player the engine has.
+
+### Wave 25: flowing water, walls, sensors, parrots and other game versions
+
+- **Water and lava** follow the game's own spreading rules. Flowing water goes around fences, slabs, sensors and other blocks that can hold water, and only a source fills them. Pressure plates hold it back. Lava drops two levels per block in the Overworld and one in the Nether. All water in a circuit still moves on one shared 5 GT beat.
+- **Walls** (1.16+) get their post and their low or tall sides from what touches them and what lies on top.
+- **Pressure plates, tripwire and detector rails** look again every 20 GT from the first touch (weighted plates and tripwire 10), so they let go at that moment and not 20 GT after the last touch.
+- **Sculk sensors** pick one sound per tick, the nearest and then the highest frequency, and hear nothing else until it arrives. They also power through the block below. `silent_inputs` in `sim.run` flips levers the way a command does, which no sensor hears.
+- **Crafters** face north unless `orientation` or `facing` says otherwise.
+- **Parrots** follow their owner from 5 blocks away, flying a block above the ground, and teleport from 12. They may land on leaves, wolves and cats may not. One seed in ten tames a parrot.
+- **On 26.1** walking animals are 2 % faster, and spears and the Lunge enchantment are in the enchanting tables. Before 1.21 an allay still dances in the tenth block from the jukebox.
+- Not modelled: nautiluses, and the looks that farm animals, cats and wolves got over time.
 
 ### Rules settled by watching the real game
 
-A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,293 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`). Every difference found was then checked against the game's code and fixed:
+A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,782 situations (`python/tests/live_golden/`, made with `examples/live_parity_recorder.py`), and clients of Java 1.20.4, 1.21.1 and 26.1 another 831 (`examples/live_parity_versions.py`). Every difference found was then checked against the game's code and fixed:
 
 - **Falling blocks** start falling 2 GT after they lose support (dragon egg 5), stay up on anything that is not replaceable, such as a torch or a rail, and a stalactite falls as one piece.
 - **Primed TNT** hops 0.2 up and 0.02 sideways in a random direction. Blast damage and push use the distance to a mob's feet and the direction to its eyes.
@@ -182,12 +193,14 @@ A rendered, signed-in Minecraft Java 1.21.4 client recorded 1,293 situations (`p
 
 The first 60 foals recorded jumped 0.644 on average where the game's formula gives 0.700. Another 120 of the same parents average 0.694, so the low average did not repeat and the engine keeps the formula.
 
-The recordings also cover camel poses, conduit reach and hits, anvil wear, pets without their owner and the days between natural traders. Only Java 1.21.4 was recorded; for other versions these rules come from the game's code (1.5.2 to 1.20.4) or are assumed to be the same (Bedrock).
+The recordings also cover camel poses, conduit reach and hits, anvil wear, pets without their owner and the days between natural traders. For Java versions other than those four these rules come from the game's code, and for Bedrock they are assumed to be the same.
+
+Another 1,140 random circuits were compared live on 1.21.4, and `rare_cases.json` lists the 98 that differed and keeps 60 of them in full. Most of them led to fixes in Wave 25. The ones that still differ are listed by name in `python/tests/test_live_golden.py`: droppers that pick slots at random, items that flowing water washes past a sculk sensor, and states that only the recorder's commands create.
 
 ## 7. Live-Verified Multi-Version Mojang Parity & Automated Verification
 
 - **Multi-Version & Multi-Edition Live Differential Suite** (`examples/multi_version_quirk_suite.py`): **367/367 PASS (100%)** across 8 official Mojang server binaries (`1.7.10`, `1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, `1.21.4 + redstone_experiments`, Windows Bedrock Dedicated Server).
 - **Targeted Quirk Torture Suite** (`examples/vanilla_quirk_suite.py`): **101/101 PASS (100%)**.
 - **Randomized 3D Differential Fuzzer** (`examples/differential_fuzzer.py`): **210/210 circuits cell-exact (`13,754` voxels, 0 mismatches)**.
-- **Replay of the real game** (`python/tests/test_live_golden.py`): the recordings from a headed 1.21.4 client, run through the engine without needing Minecraft.
-- **Automated Regression Suites**: **110/110 Rust release tests**, **36/36 WebAssembly + Browser NBT suites**, and **163/163 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.
+- **Replay of the real game** (`python/tests/test_live_golden.py`, `test_live_golden_versions.py`): the recordings from headed 1.20.4, 1.21.1, 1.21.4 and 26.1 clients, run through the engine without needing Minecraft.
+- **Automated Regression Suites**: **116/116 Rust release tests**, **37/37 WebAssembly + Browser NBT suites**, and **227/227 Python SDK + World-Logic + Code-Mode MCP + MuJoCo tests**.

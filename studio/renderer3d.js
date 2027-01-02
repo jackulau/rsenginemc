@@ -903,6 +903,33 @@ function resolveLlamaCarpetSheet(ent, mob) {
   return color ? `sheet:llama_carpet_${color}` : mob === 'trader_llama' ? 'sheet:llama_carpet_trader' : '';
 }
 
+/** Boxes of a stone wall. Each side is `null`, `'low'` or `'tall'`; without its post the sides meet in the middle. */
+function wallBoxes(n, e, s, w, post) {
+  const top = (side) => (side === 'tall' ? 16 : 14);
+  if (post) {
+    return [
+      [[4, 0, 4], [12, 16, 12]],
+      e && [[12, 0, 5], [16, top(e), 11]],
+      w && [[0, 0, 5], [4, top(w), 11]],
+      s && [[5, 0, 12], [11, top(s), 16]],
+      n && [[5, 0, 0], [11, top(n), 4]],
+    ].filter(Boolean);
+  }
+  const boxes = [];
+  if (e && e === w) boxes.push([[0, 0, 5], [16, top(e), 11]]);
+  else {
+    if (w) boxes.push([[0, 0, 5], [8, top(w), 11]]);
+    if (e) boxes.push([[8, 0, 5], [16, top(e), 11]]);
+  }
+  const crossed = boxes.length > 0;
+  if (n && n === s && !crossed) boxes.push([[5, 0, 0], [11, top(n), 16]]);
+  else {
+    if (n) boxes.push([[5, 0, 0], [11, top(n), crossed ? 5 : 8]]);
+    if (s) boxes.push([[5, 0, crossed ? 11 : 8], [11, top(s), 16]]);
+  }
+  return boxes;
+}
+
 /** A tamed wolf or cat that was told to sit, or whose owner is away. */
 const petSits = (ent) => !!ent?.tamed && !!(ent.pet_sitting || ent.owner_offline);
 
@@ -11833,21 +11860,13 @@ export class RedstoneRenderer3D {
       const connN = wallConn('north', 0, -1);
       const straightEW = !!connE && !!connW && !connN && !connS;
       const straightNS = !!connN && !!connS && !connE && !connW;
-      const hidePost = props.up === 'false' || (props.up !== 'true' && (straightEW || straightNS) && !aboveNb);
-      if (hidePost) {
-        const isTall = straightEW ? (connE === 'tall' && connW === 'tall') : (connN === 'tall' && connS === 'tall');
-        const hPx = isTall ? 16 : 14;
-        const boxes = straightEW
-          ? [{ from: [0, 0, 5], to: [16, hPx, 11], faces: wFaces }]
-          : [{ from: [5, 0, 0], to: [11, hPx, 16], faces: wFaces }];
-        entry.pickBoxes = straightEW ? [[0, 0, 5 / 16, 1, hPx / 16, 11 / 16]] : [[5 / 16, 0, 0, 11 / 16, hPx / 16, 1]];
+      const crossing = !!connE && !!connW && !!connN && !!connS;
+      const hidePost = props.up === 'false' || (props.up !== 'true' && (straightEW || straightNS || crossing) && !aboveNb);
+      const boxes = wallBoxes(connN, connE, connS, connW, !hidePost).map(([from, to]) => ({ from, to, faces: wFaces }));
+      if (hidePost && boxes.length) {
+        entry.pickBoxes = boxes.map(({ from, to }) => [...from, ...to].map((v) => v / 16));
         return { boxes, rotX: 0, rotY: 0, rotZ: 0 };
       }
-      const boxes = [{ from: [4, 0, 4], to: [12, 16, 12], faces: wFaces }];
-      if (connE) boxes.push({ from: [12, 0, 5], to: [16, connE === 'tall' ? 16 : 14, 11], faces: wFaces });
-      if (connW) boxes.push({ from: [0, 0, 5], to: [4, connW === 'tall' ? 16 : 14, 11], faces: wFaces });
-      if (connS) boxes.push({ from: [5, 0, 12], to: [11, connS === 'tall' ? 16 : 14, 16], faces: wFaces });
-      if (connN) boxes.push({ from: [5, 0, 0], to: [11, connN === 'tall' ? 16 : 14, 4], faces: wFaces });
       const pickBoxes = [[connW ? 0 : 4 / 16, 0, 4 / 16, connE ? 1 : 12 / 16, 1, 12 / 16]];
       if (connN || connS) pickBoxes.push([4 / 16, 0, connN ? 0 : 4 / 16, 12 / 16, 1, connS ? 1 : 12 / 16]);
       entry.pickBoxes = pickBoxes;
@@ -21919,19 +21938,9 @@ export class RedstoneRenderer3D {
       const connN = wallConnects('north', 0, -1);
       const straightEW = !!connE && !!connW && !connN && !connS;
       const straightNS = !!connN && !!connS && !connE && !connW;
-      const hidePost = props.up === 'false' || (props.up !== 'true' && (straightEW || straightNS) && !aboveNb);
-      if (hidePost) {
-        const isTall = (straightEW ? (connE === 'tall' && connW === 'tall') : (connN === 'tall' && connS === 'tall'));
-        const hPx = isTall ? 16 : 14;
-        if (straightEW) grp.add(this._makeMcElem([0, 0, 5], [16, hPx, 11], wFaces, opacity));
-        else grp.add(this._makeMcElem([5, 0, 0], [11, hPx, 16], wFaces, opacity));
-        return grp;
-      }
-      grp.add(this._makeMcElem([4, 0, 4], [12, 16, 12], wFaces, opacity));
-      if (connE) grp.add(this._makeMcElem([12, 0, 5], [16, connE === 'tall' ? 16 : 14, 11], wFaces, opacity));
-      if (connW) grp.add(this._makeMcElem([0, 0, 5], [4, connW === 'tall' ? 16 : 14, 11], wFaces, opacity));
-      if (connS) grp.add(this._makeMcElem([5, 0, 12], [11, connS === 'tall' ? 16 : 14, 16], wFaces, opacity));
-      if (connN) grp.add(this._makeMcElem([5, 0, 0], [11, connN === 'tall' ? 16 : 14, 4], wFaces, opacity));
+      const crossing = !!connE && !!connW && !!connN && !!connS;
+      const hidePost = props.up === 'false' || (props.up !== 'true' && (straightEW || straightNS || crossing) && !aboveNb);
+      for (const [from, to] of wallBoxes(connN, connE, connS, connW, !hidePost)) grp.add(this._makeMcElem(from, to, wFaces, opacity));
       return grp;
     }
 

@@ -24,6 +24,8 @@ enum Fits {
     Leggings,
     Boots,
     Sword,
+    /// Swords and spears.
+    Melee,
     SharpWeapon,
     Weapon,
     FireAspect,
@@ -33,6 +35,7 @@ enum Fits {
     Crossbow,
     Trident,
     Mace,
+    Spear,
     FishingRod,
 }
 
@@ -49,7 +52,7 @@ const fn rule(
 }
 
 /// Exclusion groups: a=protections, b=boots, d=damage, i=infinity/mending, c=crossbow, m=mining, r/s=riptide.
-static ENCHANTS: [EnchantRule; 42] = [
+static ENCHANTS: [EnchantRule; 43] = [
     rule("aqua_affinity", 1, 0, 1, 4, "", Fits::Helmet),
     rule("bane_of_arthropods", 5, 8, 5, 2, "d", Fits::Weapon),
     rule("binding_curse", 25, 0, 1, 8, "", Fits::Equippable),
@@ -67,10 +70,11 @@ static ENCHANTS: [EnchantRule; 42] = [
     rule("frost_walker", 10, 10, 2, 4, "b", Fits::Boots),
     rule("impaling", 1, 8, 5, 4, "d", Fits::Trident),
     rule("infinity", 20, 0, 1, 8, "i", Fits::Bow),
-    rule("knockback", 5, 20, 2, 2, "", Fits::Sword),
-    rule("looting", 15, 9, 3, 4, "", Fits::Sword),
+    rule("knockback", 5, 20, 2, 2, "", Fits::Melee),
+    rule("looting", 15, 9, 3, 4, "", Fits::Melee),
     rule("loyalty", 12, 7, 3, 2, "s", Fits::Trident),
     rule("luck_of_the_sea", 15, 9, 3, 4, "", Fits::FishingRod),
+    rule("lunge", 5, 8, 3, 2, "", Fits::Spear),
     rule("lure", 15, 9, 3, 4, "", Fits::FishingRod),
     rule("mending", 25, 25, 1, 4, "i", Fits::Durable),
     rule("multishot", 20, 0, 1, 4, "c", Fits::Crossbow),
@@ -131,6 +135,8 @@ fn has_suffix(item: &str, suffixes: &[&str]) -> bool {
 
 fn fits_item(fits: Fits, item: &str) -> bool {
     let sword = item.ends_with("_sword");
+    let spear = item.ends_with("_spear");
+    let melee = sword || spear;
     let axe = item.ends_with("_axe");
     let helmet = item.ends_with("_helmet");
     let boots = item.ends_with("_boots");
@@ -147,15 +153,17 @@ fn fits_item(fits: Fits, item: &str) -> bool {
         Fits::Leggings => leggings,
         Fits::Boots => boots,
         Fits::Sword => sword,
-        Fits::SharpWeapon => sword || axe,
-        Fits::Weapon => sword || axe || item == "mace",
-        Fits::FireAspect => sword || item == "mace",
+        Fits::Melee => melee,
+        Fits::SharpWeapon => melee || axe,
+        Fits::Weapon => melee || axe || item == "mace",
+        Fits::FireAspect => melee || item == "mace",
         Fits::Mining => digger || item == "shears",
         Fits::MiningLoot => digger,
         Fits::Bow => item == "bow",
         Fits::Crossbow => item == "crossbow",
         Fits::Trident => item == "trident",
         Fits::Mace => item == "mace",
+        Fits::Spear => spear,
         Fits::FishingRod => item == "fishing_rod",
     }
 }
@@ -190,6 +198,7 @@ pub fn max_durability(item: &str) -> Option<u32> {
         let per = match tier {
             "leather" => 5,
             "golden" => 7,
+            "copper" => 11,
             "chainmail" | "iron" => 15,
             "turtle" => 25,
             "diamond" => 33,
@@ -198,10 +207,11 @@ pub fn max_durability(item: &str) -> Option<u32> {
         };
         return Some(per * armor_part);
     }
-    if matches!(piece, "sword" | "pickaxe" | "axe" | "shovel" | "hoe") {
+    if matches!(piece, "sword" | "pickaxe" | "axe" | "shovel" | "hoe" | "spear") {
         return match tier {
             "wooden" => Some(59),
             "stone" => Some(131),
+            "copper" => Some(190),
             "iron" => Some(250),
             "golden" => Some(32),
             "diamond" => Some(1561),
@@ -230,6 +240,7 @@ pub fn is_repair_material(item: &str, material: &str) -> bool {
         "stone" => matches!(material, "cobblestone" | "blackstone" | "cobbled_deepslate"),
         "iron" | "chainmail" => material == "iron_ingot",
         "golden" => material == "gold_ingot",
+        "copper" => material == "copper_ingot",
         "diamond" => material == "diamond",
         "netherite" => material == "netherite_ingot",
         "leather" => material == "leather",

@@ -756,11 +756,7 @@ pub fn tick_fluids_rules_wl(
     let mut changed = Vec::new();
     let mut floods = Vec::new();
 
-    let (lava_interval, lava_max_lvl) = if env.dimension == Dimension::Nether {
-        (10u64, 7u8)
-    } else {
-        (30u64, 3u8)
-    };
+    let lava_interval = if env.dimension == Dimension::Nether { 10u64 } else { 30 };
     let lava_flow_tick = gt % lava_interval == 0;
 
     resolve_fluid_mixing_wl(
@@ -772,314 +768,32 @@ pub fn tick_fluids_rules_wl(
         &mut dirty_orig,
     );
 
-    for (fkind, interval, max_lvl) in [
-        (FluidKind::Water, 5u64, 7u8),
-        (FluidKind::Lava, lava_interval, lava_max_lvl),
-    ] {
+    for (fkind, interval) in [(FluidKind::Water, 5u64), (FluidKind::Lava, lava_interval)] {
         if fkind == FluidKind::Water && env.dimension == Dimension::Nether {
             continue;
         }
         if gt % interval != 0 {
             continue;
         }
-        let sources: Vec<(Pos, u8, bool)> = blocks
-            .iter()
-            .filter_map(|(&p, b)| match b {
-                Block::Fluid { kind, level } if *kind == fkind => Some((p, *level, false)),
-                Block::BubbleColumn { .. } if fkind == FluidKind::Water => Some((p, 0, false)),
-                _ if fkind == FluidKind::Water && is_wl_at(b, p, waterlogged) => Some((p, 0, true)),
-                _ => None,
-            })
-            .collect();
-
-        // Pass A: Decay/drain orphaned flowing fluid cells when their upstream source was removed (e.g. Dispenser bucket scoop!)
-        let mut decay_updates: Vec<(Pos, Option<u8>)> = Vec::new();
-        for &(pos, lvl, is_wl) in &sources {
-            if lvl == 0 || is_wl {
-                continue;
-            }
-            let up_pos = pos.offset(Dir::Up);
-            let up_blk = get_block(blocks, up_pos);
-            let fed_from_above = match fkind {
-                FluidKind::Water => {
-                    matches!(up_blk, Block::Fluid { kind: FluidKind::Water, .. } | Block::BubbleColumn { .. })
-                        || (is_wl_at(up_blk, up_pos, waterlogged) && up_blk.waterlogged_can_flow_out(Dir::Down, rules))
-                }
-                FluidKind::Lava => matches!(up_blk, Block::Fluid { kind: FluidKind::Lava, .. }),
-            };
-            if lvl == 8 && fed_from_above {
-                continue;
-            }
-            // Check minimum horizontal feeder level (falling water losing overhead feed falls back to min_feeder + 1!)
-            let mut min_feeder = u8::MAX;
-            for d in Dir::HORIZONTAL {
-                let npos = pos.offset(d);
-                let nb = get_block(blocks, npos);
-                let nlvl = match nb {
-                    Block::Fluid { kind, level } if *kind == fkind => {
-                        if *level == 8 { Some(0) } else { Some(*level) }
-                    }
-                    Block::BubbleColumn { .. } if fkind == FluidKind::Water => Some(0),
-                    _ if fkind == FluidKind::Water && is_wl_at(nb, npos, waterlogged) && nb.waterlogged_can_flow_out(d.opposite(), rules) => {
-                        Some(0)
-                    }
-                    _ => None,
-                };
-                if let Some(nl) = nlvl {
-                    if nl < min_feeder {
-                        min_feeder = nl;
-                    }
-                }
-            }
-            let desired = if fed_from_above {
-                Some(8)
-            } else if min_feeder < max_lvl {
-                Some(min_feeder + 1)
-            } else {
-                None
-            };
-            if lvl == 8 {
-                // Falling fluid that lost its overhead source: either degrade to horizontal feeder or drain to air!
-                decay_updates.push((pos, desired));
-                continue;
-            }
-            match desired {
-                None => {
-                    let nl = lvl + 1;
-                    decay_updates.push((pos, if nl > max_lvl { None } else { Some(nl) }));
-                }
-                Some(d_lvl) if d_lvl > lvl => {
-                    let nl = (lvl + 1).min(d_lvl);
-                    decay_updates.push((pos, if nl > max_lvl { None } else { Some(nl) }));
-                }
-        _ => {}
-            }
-        }
-        for (dp, next_opt) in decay_updates {
-            note_dirty_opt(&mut dirty_orig, blocks, dp);
-            match next_opt {
-                Some(nl) => {
-                    blocks.insert(dp, Block::Fluid { kind: fkind, level: nl });
-                }
-                None => {
-                    blocks.remove(&dp);
-                }
-            }
-            changed.push(dp);
-        }
-
-        // Pass B: Spread active fluid & waterlogged sources
-        let active_sources: Vec<(Pos, u8, bool)> = blocks
-            .iter()
-            .filter_map(|(&p, b)| match b {
-                Block::Fluid { kind, level } if *kind == fkind => Some((p, *level, false)),
-                Block::BubbleColumn { .. } if fkind == FluidKind::Water => Some((p, 0, false)),
-                _ if fkind == FluidKind::Water && is_wl_at(b, p, waterlogged) => Some((p, 0, true)),
-                _ => None,
-            })
-            .collect();
-
-        let mut placements: Vec<(Pos, u8)> = Vec::new();
-        let mut extinguish_campfires: Vec<Pos> = Vec::new();
-
-        for (pos, lvl, is_wl) in active_sources {
-            let src_blk = get_block(blocks, pos);
-            let below_pos = pos.offset(Dir::Down);
-            if bounds_limit.contains(below_pos) && (!is_wl || src_blk.waterlogged_can_flow_out(Dir::Down, rules)) {
-                let below = get_block(blocks, below_pos);
-                if below.is_air() || below.is_water_breakable_in(rules) {
-                    placements.push((below_pos, 8));
-                    continue;
-                }
-                if matches!(below, Block::Fluid { kind: k2, level: 8 } if *k2 == fkind) {
-                    continue;
-                }
-            }
-            let next_lvl = if lvl == 8 { 1 } else { lvl + 1 };
-            if next_lvl <= max_lvl {
-                // Exact vanilla `FlowingFluid.getSlopeDistance`: Water & Nether Lava seek dropoffs up to 4 blocks, Overworld Lava 2!
-                let slope_search = if fkind == FluidKind::Water || env.dimension == Dimension::Nether {
-                    4
-                } else {
-                    2
-                };
-                let mut dir_dist = [99u8; 4];
-                let mut best_dist = 99u8;
-                for (di, &d) in Dir::HORIZONTAL.iter().enumerate() {
-                    if is_wl && !src_blk.waterlogged_can_flow_out(d, rules) {
-                        continue;
-                    }
-                    let npos = pos.offset(d);
-                    if !bounds_limit.contains(npos) {
-                        continue;
-                    }
-                    let nblk = get_block(blocks, npos);
-                    let passable = nblk.is_air()
-                        || nblk.is_water_breakable_in(rules)
-                        || matches!(nblk, Block::Fluid { kind: k2, level: l2 } if *k2 == fkind && *l2 != 0 && *l2 != 8);
-                    if !passable {
-                        continue;
-                    }
-                    let nb_below = get_block(blocks, npos.offset(Dir::Down));
-                    let mut dist_found = if nb_below.is_air()
-                        || nb_below.is_water_breakable_in(rules)
-                        || matches!(nb_below, Block::Fluid { kind: k2, .. } if *k2 == fkind)
-                    {
-                        1u8
-                    } else {
-                        99u8
-                    };
-                    if dist_found > 1 && slope_search > 1 {
-                        let mut q: [(Pos, u8); 32] = [(npos, 1); 32];
-                        let mut qh = 0usize;
-                        let mut qt = 1usize;
-                        'sbfs: while qh < qt {
-                            let (cp, cd) = q[qh];
-                            qh += 1;
-                            if cd >= slope_search {
-                                continue;
-                            }
-                            for sd in Dir::HORIZONTAL {
-                                let sp = cp.offset(sd);
-                                if sp == pos || !bounds_limit.contains(sp) {
-                                    continue;
-                                }
-                                let sb = get_block(blocks, sp);
-                                let sp_ok = sb.is_air()
-                                    || sb.is_water_breakable_in(rules)
-                                    || matches!(sb, Block::Fluid { kind: k2, level: l2 } if *k2 == fkind && *l2 != 0);
-                                if !sp_ok {
-                                    continue;
-                                }
-                                let sb_below = get_block(blocks, sp.offset(Dir::Down));
-                                if sb_below.is_air()
-                                    || sb_below.is_water_breakable_in(rules)
-                                    || matches!(sb_below, Block::Fluid { kind: k2, .. } if *k2 == fkind)
-                                {
-                                    dist_found = cd + 1;
-                                    break 'sbfs;
-                                }
-                                if qt < 32 && !q[..qt].iter().any(|&(xp, _)| xp == sp) {
-                                    q[qt] = (sp, cd + 1);
-                                    qt += 1;
-                                }
-                            }
-                        }
-                    }
-                    dir_dist[di] = dist_found;
-                    if dist_found < best_dist {
-                        best_dist = dist_found;
-                    }
-                }
-                for (di, &d) in Dir::HORIZONTAL.iter().enumerate() {
-                    if is_wl && !src_blk.waterlogged_can_flow_out(d, rules) {
-                        continue;
-                    }
-                    if best_dist < 99 && dir_dist[di] > best_dist {
-                        continue;
-                    }
-                    let npos = pos.offset(d);
-                    if !bounds_limit.contains(npos) {
-                        continue;
-                    }
-                    let nblk = get_block(blocks, npos);
-                    if fkind == FluidKind::Water
-                        && matches!(nblk, Block::Custom { id, props, .. } if matches!(id.as_str(), "campfire" | "soul_campfire") && props.get("lit").map(String::as_str) != Some("false"))
-                    {
-                        if !extinguish_campfires.contains(&npos) {
-                            extinguish_campfires.push(npos);
-                        }
-                    } else if nblk.is_air() || nblk.is_water_breakable_in(rules) {
-                        placements.push((npos, next_lvl));
-                    } else if let Block::Fluid {
-                        kind: k2,
-                        level: l2,
-                    } = nblk
-                    {
-                        if *k2 == fkind && *l2 != 0 && *l2 != 8 && *l2 > next_lvl {
-                            placements.push((npos, next_lvl));
-                        }
-                    }
-                }
-            }
-        }
-
-        for cp in extinguish_campfires {
-            note_dirty_opt(&mut dirty_orig, blocks, cp);
-            if let Some(Block::Custom { props, .. }) = blocks.get_mut(&cp) {
-                props.insert("lit".into(), "false".into());
-            }
-            changed.push(cp);
-        }
-
-        let mut best_map: BTreeMap<Pos, u8> = BTreeMap::new();
-        for (p, l) in placements {
-            best_map
-                .entry(p)
-                .and_modify(|cur| {
-                    if l < *cur {
-                        *cur = l;
-                    }
-                })
-                .or_insert(l);
-        }
-
-        for (p, l) in best_map {
-            let old = get_block(blocks, p).clone();
-            if old.is_water_breakable_in(rules) {
-                floods.push(WaterFloodRecord {
-                    gt,
-                    pos: p,
-                    destroyed_kind: old.kind_name(),
-                });
-            }
-            note_dirty_opt(&mut dirty_orig, blocks, p);
-            blocks.insert(
-                p,
-                Block::Fluid {
-                    kind: fkind,
-                    level: l,
-                },
-            );
-            changed.push(p);
-        }
-
-        // Pass C: Exact vanilla 2x2 infinite Water source formation!
-        if fkind == FluidKind::Water {
-            let flowing_water: Vec<Pos> = blocks
-                .iter()
-                .filter_map(|(&p, b)| match b {
-                    Block::Fluid { kind: FluidKind::Water, level } if *level > 0 => Some(p),
-                    _ => None,
-                })
-                .collect();
-            let mut new_sources = Vec::new();
-            for wp in flowing_water {
-                let below = get_block(blocks, wp.offset(Dir::Down));
-                let solid_or_src_below = below.is_collidable()
-                    || matches!(below, Block::Fluid { kind: FluidKind::Water, level: 0 } | Block::BubbleColumn { .. });
-                if !solid_or_src_below {
-                    continue;
-                }
-                let adj_sources = Dir::HORIZONTAL
-                    .iter()
-                    .filter(|&&d| {
-                        let npos = wp.offset(d);
-                        let nb = get_block(blocks, npos);
-                        matches!(nb, Block::Fluid { kind: FluidKind::Water, level: 0 } | Block::BubbleColumn { .. })
-                            || (is_wl_at(nb, npos, waterlogged) && nb.waterlogged_can_flow_out(d.opposite(), rules))
-                    })
-                    .count();
-                if adj_sources >= 2 {
-                    new_sources.push(wp);
-                }
-            }
-            for sp in new_sources {
-                note_dirty_opt(&mut dirty_orig, blocks, sp);
-                blocks.insert(sp, Block::Fluid { kind: FluidKind::Water, level: 0 });
-                changed.push(sp);
-            }
-        }
+        // Water and Nether lava look 4 blocks far for a drop, other lava 2.
+        let (drop, slope) = match fkind {
+            FluidKind::Water => (1, 4),
+            FluidKind::Lava if env.dimension == Dimension::Nether => (1, 4),
+            FluidKind::Lava => (2, 2),
+        };
+        crate::fluids::step_fluid(
+            gt,
+            fkind,
+            drop,
+            slope,
+            bounds_limit,
+            rules,
+            blocks,
+            waterlogged,
+            &mut dirty_orig,
+            &mut changed,
+            &mut floods,
+        );
     }
 
     if !changed.is_empty() {
@@ -2325,7 +2039,7 @@ pub fn recompute_entity_meta_flags(meta: &FastMap<u32, EntityMeta>) -> u8 {
         if m.portal_cooldown > 0 {
             f |= EM_HAS_PORTAL_CD;
         }
-        if m.in_love_ticks > 0 || m.tamed || m.has_egg || m.frog_pregnant || m.leash_holder.is_some() || m.leash_knot.is_some() {
+        if m.in_love_ticks > 0 || (m.tamed || m.parrot_tamed) || m.has_egg || m.frog_pregnant || m.leash_holder.is_some() || m.leash_knot.is_some() {
             f |= EM_HAS_LIVING;
         }
         if m.no_ai {
@@ -6046,8 +5760,11 @@ pub fn tick_entities_full_cached(
                         if entities[i].vel[1] < 0.0 {
                             entities[i].vel[1] *= 0.6;
                         }
-                    } else if mob_type == MobKind::Bat {
-                        // `Simulator::tick_bat` has already set up this move.
+                    } else if mob_type == MobKind::Bat
+                        || (mob_type == MobKind::Parrot
+                            && entity_meta.get(&mob_id).is_some_and(|m| m.parrot_tamed && m.walk_target.is_some()))
+                    {
+                        // `Simulator::tick_bat` or `fly_to_owner` has already set up this move.
                     } else if matches!(
                         mob_type,
                         MobKind::Allay | MobKind::Bee | MobKind::Wither | MobKind::Vex | MobKind::Ghast | MobKind::Phantom
@@ -7071,12 +6788,20 @@ pub fn tick_entities_full_cached(
                         health = (health + 2.0).min(max_health);
                     }
                     let allay_pos = entities[i].pos;
+                    // Before 1.21 whole blocks count, so the far edge of the tenth block is still in reach.
+                    let whole_blocks = rules.version < crate::versions::MinecraftVersion::Java1_21;
                     let near_playing_jukebox = blocks.iter().any(|(bp, b)| {
                         if let Block::Custom { id, props, .. } = b {
                             if id == "jukebox" && crate::mechanics::jukebox_is_playing(props) {
                                 let dx = (bp.x as f64 + 0.5) - allay_pos[0];
                                 let dy = (bp.y as f64 + 0.5) - allay_pos[1];
                                 let dz = (bp.z as f64 + 0.5) - allay_pos[2];
+                                let (dx, dy, dz) = if whole_blocks {
+                                    let cell = |at: f64, block: i32| at.floor() - block as f64;
+                                    (cell(allay_pos[0], bp.x), cell(allay_pos[1], bp.y), cell(allay_pos[2], bp.z))
+                                } else {
+                                    (dx, dy, dz)
+                                };
                                 return dx * dx + dy * dy + dz * dz <= 100.0;
                             }
                         }
@@ -14584,218 +14309,113 @@ pub fn tick_random_blocks(
     )
 }
 
-/// Update entity-driven sensors: PressurePlates, Tripwires, and DetectorRails (with optional vanilla 20/10-GT hold timers)!
+/// Update entity-driven sensors: PressurePlates, Tripwires, and DetectorRails, as they stand right now.
 pub fn update_entity_sensors(blocks: &mut BTreeMap<Pos, Block>, entities: &[Entity]) -> Vec<Pos> {
-    let mut dummy = fast_map();
-    update_entity_sensors_held(0, blocks, entities, &mut dummy, false)
-}
-
-pub fn update_entity_sensors_held(
-    gt: u64,
-    blocks: &mut BTreeMap<Pos, Block>,
-    entities: &[Entity],
-    sensor_hold_until: &mut FastMap<Pos, u64>,
-    enforce_min_hold: bool,
-) -> Vec<Pos> {
-    let sensor_positions: Vec<Pos> = blocks
+    let sensors: Vec<Pos> = blocks
         .iter()
-        .filter_map(|(&p, b)| {
+        .filter(|(_, b)| {
             matches!(
                 b,
-                Block::PressurePlate { .. }
-                    | Block::Tripwire { .. }
-                    | Block::Rail {
-                        kind: RailKind::Detector,
-                        ..
-                    }
+                Block::PressurePlate { .. } | Block::Tripwire { .. } | Block::Rail { kind: RailKind::Detector, .. }
             )
-            .then_some(p)
         })
+        .map(|(&p, _)| p)
         .collect();
-    update_entity_sensors_cached(gt, blocks, entities, sensor_hold_until, enforce_min_hold, &sensor_positions, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn update_entity_sensors_cached(
-    gt: u64,
-    blocks: &mut BTreeMap<Pos, Block>,
-    entities: &[Entity],
-    sensor_hold_until: &mut FastMap<Pos, u64>,
-    enforce_min_hold: bool,
-    sensor_positions: &[Pos],
-    dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
-) -> Vec<Pos> {
-    update_entity_sensors_cached_meta(
-        gt,
-        blocks,
-        entities,
-        None,
-        sensor_hold_until,
-        enforce_min_hold,
-        sensor_positions,
-        dirty_orig,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn update_entity_sensors_cached_meta(
-    gt: u64,
-    blocks: &mut BTreeMap<Pos, Block>,
-    entities: &[Entity],
-    entity_meta: Option<&FastMap<u32, EntityMeta>>,
-    sensor_hold_until: &mut FastMap<Pos, u64>,
-    enforce_min_hold: bool,
-    sensor_positions: &[Pos],
-    mut dirty_orig: Option<&mut FastMap<Pos, Option<Block>>>,
-) -> Vec<Pos> {
     let mut changed = Vec::new();
-    if sensor_positions.is_empty() {
-        return changed;
-    }
-
-    #[inline]
-    fn entity_overlaps_inset(
-        e: &Entity,
-        meta: Option<&EntityMeta>,
-        bp: Pos,
-        inset_xz: f64,
-        max_h: f64,
-    ) -> bool {
-        // A bat ignores pressure plates and tripwire (`isIgnoringBlockTriggers`).
-        let bat = matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Bat, .. });
-        if bat || matches!(e.kind, EntityKind::AreaEffectCloud { .. } | EntityKind::EvokerFangs { .. }) {
-            return false;
-        }
-        let hw = e.half_width_with_meta(meta);
-        let h = e.height_with_meta(meta);
-        let bx0 = bp.x as f64 + inset_xz;
-        let bx1 = bp.x as f64 + 1.0 - inset_xz;
-        let by0 = bp.y as f64;
-        let by1 = bp.y as f64 + max_h;
-        let bz0 = bp.z as f64 + inset_xz;
-        let bz1 = bp.z as f64 + 1.0 - inset_xz;
-        (e.pos[0] + hw) > bx0
-            && (e.pos[0] - hw) < bx1
-            && (e.pos[1] + h) > by0
-            && e.pos[1] < by1
-            && (e.pos[2] + hw) > bz0
-            && (e.pos[2] - hw) < bz1
-    }
-
-    for &spos in sensor_positions {
-        let kind_copy = match blocks.get(&spos) {
-            Some(Block::PressurePlate { kind, power }) => Some((0u8, *kind as u8, *power, false)),
-            Some(Block::Tripwire { triggered }) => Some((1u8, 0, 0, *triggered)),
-            Some(Block::Rail {
-                kind: RailKind::Detector,
-                powered,
-                ..
-            }) => Some((2u8, 0, 0, *powered)),
-            _ => None,
-        };
-        match kind_copy {
-            Some((0, kcode, power, _)) => {
-                let kind = match kcode {
-                    0 => PlateKind::Wood,
-                    1 => PlateKind::Stone,
-                    2 => PlateKind::LightWeighted,
-                    _ => PlateKind::HeavyWeighted,
-                };
-                let mut count = 0usize;
-                for e in entities {
-                    let em = entity_meta.and_then(|m| m.get(&e.id));
-                    if !e.alive || !entity_overlaps_inset(e, em, spos, 0.125, 0.25) {
-                        continue;
-                    }
-                    let matches_plate = match kind {
-                        PlateKind::Stone => matches!(e.kind, EntityKind::Mob { .. } | EntityKind::ArmorStand),
-                        _ => true,
-                    };
-                    if matches_plate {
-                        count += 1;
-                    }
-                }
-                let want = match kind {
-                    PlateKind::Wood | PlateKind::Stone => if count > 0 { 15 } else { 0 },
-                    PlateKind::LightWeighted => (count.min(15)) as u8,
-                    PlateKind::HeavyWeighted => {
-                        if count == 0 {
-                            0
-                        } else {
-                            (((count + 9) / 10).min(15)) as u8
-                        }
-                    }
-                };
-                let hold_gt = match kind {
-                    PlateKind::Wood | PlateKind::Stone => 20u64,
-                    PlateKind::LightWeighted | PlateKind::HeavyWeighted => 10u64,
-                };
-                if want > 0 && enforce_min_hold {
-                    sensor_hold_until.insert(spos, gt + hold_gt);
-                }
-                let eff_want = if want == 0 && enforce_min_hold {
-                    if sensor_hold_until.get(&spos).copied().unwrap_or(0) > gt {
-                        power
-                    } else {
-                        sensor_hold_until.remove(&spos);
-                        0
-                    }
-                } else {
-                    want
-                };
-                if eff_want != power {
-                    note_dirty_opt(&mut dirty_orig, blocks, spos);
-                    if let Some(Block::PressurePlate { power: p, .. }) = blocks.get_mut(&spos) {
-                        *p = eff_want;
-                    }
-                    changed.push(spos);
-                }
-            }
-            Some((1, _, _, triggered)) => {
-                let hit = entities.iter().any(|e| {
-                    let em = entity_meta.and_then(|m| m.get(&e.id));
-                    e.alive && entity_overlaps_inset(e, em, spos, 0.0, 0.5)
-                });
-                if hit != triggered {
-                    note_dirty_opt(&mut dirty_orig, blocks, spos);
-                    if let Some(Block::Tripwire { triggered: t }) = blocks.get_mut(&spos) {
-                        *t = hit;
-                    }
-                    changed.push(spos);
-                }
-            }
-            Some((2, _, _, powered)) => {
-                let hit = entities
-                    .iter()
-                    .any(|e| {
-                        let em = entity_meta.and_then(|m| m.get(&e.id));
-                        e.alive && matches!(e.kind, EntityKind::Minecart { .. }) && entity_overlaps_inset(e, em, spos, 0.2, 0.5)
-                    });
-                if hit && enforce_min_hold {
-                    sensor_hold_until.insert(spos, gt + 20);
-                }
-                let eff_hit = if !hit && enforce_min_hold {
-                    if sensor_hold_until.get(&spos).copied().unwrap_or(0) > gt {
-                        true
-                    } else {
-                        sensor_hold_until.remove(&spos);
-                        false
-                    }
-                } else {
-                    hit
-                };
-                if eff_hit != powered {
-                    note_dirty_opt(&mut dirty_orig, blocks, spos);
-                    if let Some(Block::Rail { powered: p, .. }) = blocks.get_mut(&spos) {
-                        *p = eff_hit;
-                    }
-                    changed.push(spos);
-                }
-            }
-        _ => {}
+    for pos in sensors {
+        if set_sensor(blocks, entities, None, pos, &mut None).is_some_and(|s| s.changed) {
+            changed.push(pos);
         }
     }
     changed
+}
+
+fn entity_overlaps_inset(e: &Entity, meta: Option<&EntityMeta>, bp: Pos, inset_xz: f64, max_h: f64) -> bool {
+    // A bat ignores pressure plates and tripwire (`isIgnoringBlockTriggers`).
+    let bat = matches!(e.kind, EntityKind::Mob { mob_type: MobKind::Bat, .. });
+    if bat || matches!(e.kind, EntityKind::AreaEffectCloud { .. } | EntityKind::EvokerFangs { .. }) {
+        return false;
+    }
+    let hw = e.half_width_with_meta(meta);
+    let h = e.height_with_meta(meta);
+    let bx0 = bp.x as f64 + inset_xz;
+    let bx1 = bp.x as f64 + 1.0 - inset_xz;
+    let by0 = bp.y as f64;
+    let by1 = bp.y as f64 + max_h;
+    let bz0 = bp.z as f64 + inset_xz;
+    let bz1 = bp.z as f64 + 1.0 - inset_xz;
+    (e.pos[0] + hw) > bx0
+        && (e.pos[0] - hw) < bx1
+        && (e.pos[1] + h) > by0
+        && e.pos[1] < by1
+        && (e.pos[2] + hw) > bz0
+        && (e.pos[2] - hw) < bz1
+}
+
+/// What a plate, tripwire or detector rail shows after looking at the entities on it.
+pub struct SensorState {
+    pub on: bool,
+    pub changed: bool,
+    /// While it is on, it looks again after this many ticks and not before.
+    pub recheck_gt: u64,
+}
+
+/// Is this plate, tripwire or detector rail switched on?
+#[inline]
+pub fn sensor_is_on(block: Option<&Block>) -> bool {
+    matches!(
+        block,
+        Some(
+            Block::PressurePlate { power: 1.., .. }
+                | Block::Tripwire { triggered: true }
+                | Block::Rail { kind: RailKind::Detector, powered: true, .. }
+        )
+    )
+}
+
+/// Look at the entities on one sensor now and set its block accordingly.
+pub fn set_sensor(
+    blocks: &mut BTreeMap<Pos, Block>,
+    entities: &[Entity],
+    entity_meta: Option<&FastMap<u32, EntityMeta>>,
+    pos: Pos,
+    dirty_orig: &mut Option<&mut FastMap<Pos, Option<Block>>>,
+) -> Option<SensorState> {
+    let touching = |e: &&Entity, inset: f64, height: f64| {
+        e.alive && entity_overlaps_inset(e, entity_meta.and_then(|m| m.get(&e.id)), pos, inset, height)
+    };
+    let block = blocks.get(&pos)?;
+    let (new, on, recheck_gt) = match block {
+        Block::PressurePlate { kind, .. } => {
+            let on_it = entities.iter().filter(|e| {
+                (*kind != PlateKind::Stone || matches!(e.kind, EntityKind::Mob { .. } | EntityKind::ArmorStand))
+                    && touching(e, 0.125, 0.25)
+            });
+            let count = on_it.count();
+            let (power, recheck) = match kind {
+                PlateKind::Wood | PlateKind::Stone => (if count > 0 { 15 } else { 0 }, 20),
+                PlateKind::LightWeighted => (count.min(15) as u8, 10),
+                PlateKind::HeavyWeighted => (count.div_ceil(10).min(15) as u8, 10),
+            };
+            (Block::PressurePlate { kind: *kind, power }, power > 0, recheck)
+        }
+        Block::Tripwire { .. } => {
+            let hit = entities.iter().any(|e| touching(&e, 0.0, 0.5));
+            (Block::Tripwire { triggered: hit }, hit, 10)
+        }
+        Block::Rail { kind: RailKind::Detector, axis, .. } => {
+            let hit =
+                entities.iter().any(|e| matches!(e.kind, EntityKind::Minecart { .. }) && touching(&e, 0.2, 0.5));
+            (Block::Rail { kind: RailKind::Detector, axis: *axis, powered: hit }, hit, 20)
+        }
+        _ => return None,
+    };
+    let changed = *block != new;
+    if changed {
+        note_dirty_opt(dirty_orig, blocks, pos);
+        blocks.insert(pos, new);
+    }
+    Some(SensorState { on, changed, recheck_gt })
 }
 
 #[cfg(test)]

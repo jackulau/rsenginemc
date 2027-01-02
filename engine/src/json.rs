@@ -878,6 +878,15 @@ pub fn block_from_json(j: &Json) -> Result<Block, String> {
             wood: get_bool("wood", kind == "oak_button"),
             powered: get_bool("powered", false),
         }),
+        // Which way a crafter looks, as in its block state.
+        "crafter" if j.get("orientation").or(j.get("facing")).is_some() => {
+            let props = ["orientation", "facing", "crafting", "triggered"].into_iter().filter_map(|k| {
+                let value = j.get(k)?;
+                let text = value.as_str().map(str::to_string).or_else(|| value.as_bool().map(|b| b.to_string()))?;
+                Some((k.to_string(), text))
+            });
+            Ok(Block::custom("crafter", props.collect()))
+        }
         "container" | "barrel" | "chest" | "copper_chest" | "furnace" | "lectern" | "composter" | "cauldron" | "crafter" | "shulker_box" | "shelf"
         if true => {
             let ck = match j.get("kind").and_then(Json::as_str) {

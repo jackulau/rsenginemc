@@ -7,6 +7,7 @@ connected the whole time. Where the game rolls dice, the test checks the range t
 from __future__ import annotations
 
 import json
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -16,11 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python"), str(ROOT / "examples")]
 
 import differential_fuzzer as fuzz
-from live_parity_recorder import engine_run, load_golden
+from live_parity_recorder import compare_contents, engine_run, load_golden
 from rsforge import RedstoneEngine
 
 GOLDEN = Path(__file__).resolve().parent / "live_golden"
-VERSION = "java_1_21_4"
 Block = Dict[str, Any]
 
 
@@ -44,7 +44,21 @@ def _mob(eid: int, kind: str, pos: Sequence[float], **fields: Any) -> Block:
     return {"id": eid, "type": "mob", "mob": kind, "pos": list(pos), "vel": [0, 0, 0], **fields}
 
 
+# Recorded circuits that the engine plays differently, and why.
+RANDOM = "a dropper picks its slot at random"
+PLACED = "the recorder's own way of placing or filling blocks left a state that no player gets"
+SPLASH = "flowing water washes items away near a sculk sensor, and where they splash is random"
+RARE_BUT_DIFFERENT: Dict[str, str] = {
+    **dict.fromkeys(("rare_hoppers_1005", "rare_hoppers_1022", "rare_hoppers_1024"), RANDOM),
+    **dict.fromkeys(("rare_dynamic_1030", "rare_dynamic_1051", "rare_crafters_1009", "rare_crafters_1018", "rare_hoppers_1036"), PLACED),
+    **dict.fromkeys(("rare_sticky_1028", "rare_sticky_1045", "rare_sticky_1055", "rare_chaos_1143"), PLACED),
+    **dict.fromkeys(("rare_bulbs_1017", "rare_bulbs_1022", "rare_bulbs_1034", "rare_bulbs_1049"), PLACED),
+    **dict.fromkeys([f"rare_waterlogged_{n}" for n in (1008, 1014, 1016, 1020, 1021, 1022, 1032, 1033, 1057)], SPLASH),
+}
+
+
 class LiveGoldenTests(unittest.TestCase):
+    version = "java_1_21_4"
     engine: RedstoneEngine
     probes: Dict[str, Dict[str, Any]]
 
@@ -52,7 +66,7 @@ class LiveGoldenTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.engine = RedstoneEngine().start()
         cls.files = {p.stem: load_golden(p) for p in sorted(GOLDEN.glob("*.json"))}
-        # versions_<version>.json holds other game versions; the tests below replay Java 1.21.4
+        # versions_<version>.json holds other game versions; test_live_golden_versions.py replays them
         cls.probes = {p["name"]: p for name, f in cls.files.items() if not name.startswith("versions_") for p in f["probes"]}
 
     @classmethod
@@ -72,9 +86,9 @@ class LiveGoldenTests(unittest.TestCase):
     def world(self, blocks: Sequence[Block] = (), entities: Sequence[Block] = (), time: int = 18000, size: int = 2, seed: int = 0, **env: Any) -> Any:
         floor = [{"type": "solid", "pos": [x, -1, z]} for x in range(-size, size + 1) for z in range(-size, size + 1)]
         cells = {tuple(b["pos"]): b for b in [*floor, *blocks]}
-        circuit = {"name": "probe", "version": VERSION, "world_time": time, "blocks": list(cells.values()), "inputs": [], "outputs": [],
+        circuit = {"name": "probe", "version": self.version, "world_time": time, "blocks": list(cells.values()), "inputs": [], "outputs": [],
                    "entities": list(entities), "environment": {"time_of_day": time, **env}}
-        return self.engine.open_timeline(circuit, version=VERSION, world_seed=seed)
+        return self.engine.open_timeline(circuit, version=self.version, world_seed=seed)
 
     @staticmethod
     def find(state: Dict[str, Any], eid: int) -> Optional[Dict[str, Any]]:
@@ -122,12 +136,16 @@ class LiveGoldenTests(unittest.TestCase):
                 got = self._outputs(self.probes[name])
                 self.assertEqual([{k: int(o.get(k, 0)) for k in g} for o, g in zip(got, game)], game)
 
-    def test_random_circuits_cell_by_cell(self) -> None:
-        palette = self.files["redstone_circuits"]["palette"]
-        compared = 0
-        for probe in self.named("fuzz_"):
+    def replay_circuits(self, recording: str, prefix: str, skip: Dict[str, str]) -> int:
+        """Run recorded circuits and compare every cell, and container contents where they were recorded, each time the recorder looked."""
+        palette, compared = self.files[recording]["palette"], 0
+        names = {p["name"] for p in self.files[recording]["probes"]}
+        self.assertEqual(set(skip) - names, set())
+        for probe in self.files[recording]["probes"]:
+            if not probe["name"].startswith(prefix) or probe["name"] in skip:
+                continue
             circuit, seen, steps, settle = probe["setup"][0]["deploy_circuit"], iter(probe["observed"]["cells"]), [], None
-            static = probe["name"].startswith("fuzz_static")
+            kind, contents = probe["name"].split("_")[1], iter(probe["observed"].get("contents", ()))
             inputs: Dict[str, int] = {}
             for s in probe["steps"]:
                 if "inputs" in s:
@@ -136,17 +154,33 @@ class LiveGoldenTests(unittest.TestCase):
                     settle = s["tick"]
                 elif "tick" in s:
                     steps.append((inputs, s["tick"]))
+                    inputs = {}
                 elif s.get("read_cells") == "cells":
                     with self.subTest(probe["name"], step=len(steps)):
                         snap = _Snapshot(circuit, next(seen), palette)
-                        eng = engine_run(self.engine, circuit, settle, steps, len(steps))
+                        eng = engine_run(self.engine, circuit, settle, steps, len(steps), self.version)
+                        held = next(contents, None)
                         if not eng["quiescent"] or eng.get("burnout_count"):
                             continue  # never settles, so there is no single right answer at one tick
                         blocks = eng["final_circuit"]["blocks"]
-                        bad = fuzz.compare_all_cells(blocks, snap, (0, 0, 0)) if static else fuzz.compare_3d_volume(blocks, snap, (0, 0, 0))[1]
+                        if kind == "static":
+                            bad = fuzz.compare_all_cells(blocks, snap, (0, 0, 0))
+                        elif kind in fuzz.FEATURES:
+                            game = {at: "air" for at in (tuple(b["pos"]) for b in (*circuit["blocks"], *blocks))} | snap.cells
+                            states = {at: _parse_state(text) for at, text in game.items()}
+                            bad = fuzz.compare_states(blocks, {at: (s["name"], s["properties"]) for at, s in states.items()})
+                            bad += compare_contents(circuit, eng["final_circuit"], held) if held is not None else []
+                        else:
+                            bad = fuzz.compare_3d_volume(blocks, snap, (0, 0, 0))[1]
                         compared += 1
                         self.assertEqual(bad, [])
-        self.assertGreater(compared, 200)
+        return compared
+
+    def test_random_circuits_cell_by_cell(self) -> None:
+        self.assertGreater(self.replay_circuits("redstone_circuits", "fuzz_", {}), 200)
+
+    def test_rare_circuits(self) -> None:
+        self.assertGreater(self.replay_circuits("rare_cases", "rare_", RARE_BUT_DIFFERENT), 30)
 
     # ---------------------------------------------------------------------------------------------- falling and blasts
 
@@ -564,9 +598,10 @@ class LiveGoldenTests(unittest.TestCase):
         for probe in self.named("enchant_"):
             o = probe["observed"]
             with self.subTest(probe["name"], item=o["item"], shelves=o["shelves"]):
-                offers = self.engine.enchanting_offers(o["item"], xp_seed=o["XpSeed"], bookshelves=o["shelves"], version=VERSION)["offers"]
+                offers = self.engine.enchanting_offers(o["item"], xp_seed=o["XpSeed"], bookshelves=o["shelves"], version=self.version)["offers"]
                 clues = [(f["clue"] or {"id": None, "level": -1}) for f in offers]
-                self.assertEqual([[f["level"], c["id"] and "minecraft:" + c["id"], c["level"]] for f, c in zip(offers, clues)], o["offers"])
+                renamed = {"minecraft:sweeping": "minecraft:sweeping_edge"}  # until 1.20.4
+                self.assertEqual([[f["level"], c["id"] and "minecraft:" + c["id"], c["level"]] for f, c in zip(offers, clues)], [[n, renamed.get(i, i), level] for n, i, level in o["offers"]])
                 result = o["result"] or {}
                 levels = (result.get("minecraft:enchantments") or result.get("minecraft:stored_enchantments") or {}).get("levels")
                 if levels:
@@ -714,6 +749,53 @@ class LiveGoldenTests(unittest.TestCase):
         self.assertSameRate(chipped, uses, game["chipped_anvil"], sum(game.values()))
 
     # ---------------------------------------------------------------------------------------------- pets and traders
+
+    def _pet(self, kind: str, distance: float, ticks: int, walk: float = 0.0, seed: int = 0, blocks: Sequence[Block] = (), **fields: Any) -> List[Any]:
+        """Where a pet stands on each tick while its owner is `distance` blocks east of it and walks on by `walk` blocks a tick."""
+        tame = {"parrot_tamed": True} if kind == "parrot" else {"tamed": True}
+        owner = [distance + 0.5, 0.0, 0.5]
+        with self.world(blocks, [_mob(1, kind, [0.5, 0, 0.5], owner="player", **tame, **fields)], size=max(12, math.ceil(distance) + 5), seed=seed, player_pos=owner) as tl:
+            out = []
+            for _ in range(ticks):
+                if walk:
+                    owner = [owner[0] + walk, 0.0, 0.5]
+                    tl.set_environment(player_pos=owner)
+                out.append(self.find(tl.step(1), 1)["pos"])
+        return out
+
+    def test_pets_walk_to_their_owner(self) -> None:
+        for kind, far in (("wolf", 10.1), ("wolf", 11), ("wolf", 11.9), ("cat", 10.1), ("cat", 11), ("cat", 11.9), ("parrot", 6), ("parrot", 9), ("parrot", 11)):
+            tracks = [p["observed"]["Pos"] for p in self.named(f"pet_follow_{kind}_{far}_")]
+            ours = self._pet(kind, far, 60)
+            with self.subTest(kind, far=far):
+                apart = [max(abs((at[0] - t[0][0]) - (b[0] - ours[0][0])) for at, b in zip(t[:30], ours)) for t in tracks]
+                self.assertLess(min(apart), 0.15 if kind == "parrot" else 0.04)  # a summoned wolf or cat misses one step on its second tick
+        for kind, near in (("wolf", 9.9), ("cat", 9.9), ("parrot", 4)):
+            with self.subTest(kind, near=near):
+                self.assertEqual({tuple(p) for p in self._pet(kind, near, 60)}, {(0.5, 0, 0.5)})
+                self.assertTrue(any(p["observed"]["Pos"][0] == p["observed"]["Pos"][59] for p in self.named(f"pet_follow_{kind}_{near}_")))
+
+    def test_pets_teleport_to_their_owner(self) -> None:
+        for kind in ("wolf", "cat", "parrot"):
+            game = [p["observed"] for p in self.probes.values() if p["name"].startswith(f"pet_teleport_{kind}_") and "teleport_tick" in p["observed"]
+                    and p["name"].rsplit("_", 1)[0] == f"pet_teleport_{kind}"]
+            ours = [next((t, [math.floor(a) - b for a, b in zip(at, (20, 0, 0))]) for t, at in enumerate(self._pet(kind, 20, 4, seed=n), 1) if at[0] > 10) for n in range(24)]
+            with self.subTest(kind):
+                self.assertEqual(len(game), 40)
+                for tick, (x, y, z) in (*((o["teleport_tick"], o["landing_offset"]) for o in game), *ours):
+                    self.assertTrue(1 <= tick <= 3 and y == 0 and max(abs(x), abs(z)) in (2, 3), (tick, x, y, z))
+                self.assertGreater(len({tuple(at) for _, at in ours}), 8)
+        for kind in ("wolf", "cat", "parrot"):
+            with self.subTest(kind, sits=True):
+                self.assertTrue(all(len({tuple(at) for at in p["observed"]["Pos"]}) == 1 for p in self.named(f"pet_sitting_{kind}")))
+                self.assertEqual({tuple(at) for at in self._pet(kind, 20, 30, pet_sitting=True)}, {(0.5, 0, 0.5)})
+
+    def test_pets_walk_behind_their_owner(self) -> None:
+        for kind, band in (("wolf", (10, 50)), ("cat", (10, 50)), ("parrot", (10, 35))):
+            game = [next(t for t, (a, b) in enumerate(zip(o, o[1:]), 2) if abs(a[0] - b[0]) > 0.02) for o in (p["observed"]["Pos"] for p in self.named(f"pet_walk_{kind}"))]
+            track = self._pet(kind, 2, 60, walk=0.2)
+            with self.subTest(kind, game=game):
+                self.assertTrue(all(band[0] <= t <= band[1] for t in (*game, next(t for t, at in enumerate(track, 1) if at[0] > 0.52))))
 
     def test_pets_without_their_owner(self) -> None:
         for kind in ("wolf", "cat"):

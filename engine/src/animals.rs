@@ -116,6 +116,15 @@ fn is_pet(mob: MobKind) -> bool {
     matches!(mob, MobKind::Wolf | MobKind::Cat)
 }
 
+/// Sits on command and follows its owner when tamed.
+fn follows_owner(mob: MobKind) -> bool {
+    is_pet(mob) || mob == MobKind::Parrot
+}
+
+fn is_tame(meta: &EntityMeta) -> bool {
+    meta.tamed || meta.parrot_tamed
+}
+
 fn rolls(rng: &mut u64, one_in: u64) -> bool {
     splitmix64(rng) % one_in == 0
 }
@@ -169,22 +178,22 @@ impl Simulator {
         Some("in_love")
     }
 
-    /// A tamed wolf or cat on dry ground that was told to sit, or whose owner is not in the world (`SitWhenOrderedToGoal`).
+    /// A tamed wolf, cat or parrot on dry ground that was told to sit, or whose owner is not in the world (`SitWhenOrderedToGoal`).
     pub(super) fn pet_sits(&self, ent: &Entity) -> bool {
         ent.on_ground
-            && ent.mob_kind().is_some_and(is_pet)
-            && self.entity_meta.get(&ent.id).is_some_and(|m| m.tamed && (m.pet_sitting || m.owner_offline))
+            && ent.mob_kind().is_some_and(follows_owner)
+            && self.entity_meta.get(&ent.id).is_some_and(|m| is_tame(m) && (m.pet_sitting || m.owner_offline))
             && !get_block(&self.blocks, ent.block_pos()).is_water()
     }
 
-    /// Tell a tamed wolf or cat to `sit` or `stand`, or let its owner leave (`owner_leaves`) or come back
+    /// Tell a tamed wolf, cat or parrot to `sit` or `stand`, or let its owner leave (`owner_leaves`) or come back
     /// (`owner_returns`), which counts for all pets of the same owner. `Ok(Some(..))` says why it was ignored.
     pub fn pet_action(&mut self, entity_id: u32, action: &str) -> Result<Option<&'static str>, String> {
         let (_, mob) = self.mob_kind_of(entity_id)?;
-        if !is_pet(mob) {
-            return Ok(Some("only wolves and cats are pets here"));
+        if !follows_owner(mob) {
+            return Ok(Some("only wolves, cats and parrots are pets here"));
         }
-        let Some(meta) = self.entity_meta.get_mut(&entity_id).filter(|m| m.tamed) else {
+        let Some(meta) = self.entity_meta.get_mut(&entity_id).filter(|m| is_tame(m)) else {
             return Ok(Some("tame it first"));
         };
         let away = match action {
@@ -199,27 +208,31 @@ impl Simulator {
             _ => return Err(format!("Unknown pet action '{}'", action)),
         };
         let owner = meta.owner.clone();
-        let pets: Vec<u32> = self.entities.iter().filter(|e| e.alive && e.mob_kind().is_some_and(is_pet)).map(|e| e.id).collect();
+        let pets: Vec<u32> = self.entities.iter().filter(|e| e.alive && e.mob_kind().is_some_and(follows_owner)).map(|e| e.id).collect();
         for id in pets {
-            if let Some(m) = self.entity_meta.get_mut(&id).filter(|m| m.tamed && m.owner == owner) {
+            if let Some(m) = self.entity_meta.get_mut(&id).filter(|m| is_tame(m) && m.owner == owner) {
                 (m.owner_offline, m.walk_target) = (away, None);
             }
         }
         Ok(None)
     }
 
-    /// `FollowOwnerGoal`: from 10 blocks away a pet walks to its owner until it is 2 blocks (cats: 5) away; from 12 it
-    /// teleports. The owner is the player of the environment. `walk_target` marks a pet on its way.
+    /// `FollowOwnerGoal`: from 10 blocks away a pet walks to its owner until it is 2 blocks (cats: 5) away; parrots fly
+    /// from 5 blocks away until they are 1 block away. From 12 blocks all teleport, and try again two ticks later if they
+    /// find no room. The owner is the player of the environment. `walk_target` marks a pet on its way.
     fn follow_owner(&mut self, idx: usize, mob: MobKind) {
-        const START: f64 = 10.0;
         const TELEPORT: f64 = 12.0;
         let Some(owner) = self.environment.player_pos else { return };
         let (id, pos, age) = (self.entities[idx].id, self.entities[idx].pos, self.entities[idx].age);
-        let stop = if mob == MobKind::Cat { 5.0 } else { 2.0 };
+        let (start, stop) = match mob {
+            MobKind::Cat => (10.0, 5.0),
+            MobKind::Parrot => (5.0, 1.0),
+            _ => (10.0, 2.0),
+        };
         let held = self.entity_meta.get(&id).is_none_or(|m| m.leash_holder.is_some() || m.leash_knot.is_some() || m.vehicle.is_some());
         let walking = self.entity_meta.get(&id).is_some_and(|m| m.walk_target.is_some());
         let d2 = dist2(pos, owner);
-        let near = if walking { d2 <= stop * stop } else { d2 < START * START };
+        let near = if walking { d2 <= stop * stop } else { d2 < start * start };
         if held || near || self.pet_sits(&self.entities[idx]) {
             if walking {
                 self.entity_meta.entry(id).or_default().walk_target = None;
@@ -229,9 +242,13 @@ impl Simulator {
         let home = Pos::new(owner[0].floor() as i32, owner[1].floor() as i32, owner[2].floor() as i32);
         self.entity_meta.entry(id).or_default().walk_target = Some(home);
         if d2 >= TELEPORT * TELEPORT {
-            if !walking || age % 10 == 0 {
-                self.teleport_to_owner(idx, home);
+            if !walking || age % 2 == 0 {
+                self.teleport_to_owner(idx, home, mob == MobKind::Parrot);
             }
+            return;
+        }
+        if mob == MobKind::Parrot {
+            self.fly_to_owner(idx, owner);
             return;
         }
         let speed = habits(mob).map_or(0.3, |h| h.speed);
@@ -239,8 +256,25 @@ impl Simulator {
         self.stroll(idx, to, speed, near);
     }
 
+    /// Speeds up as in the 1.21.4 recordings: to 0.088 blocks per tick, a block above the ground, and down near the owner.
+    fn fly_to_owner(&mut self, idx: usize, owner: [f64; 3]) {
+        // 0.0877 up to 1.21.4, 0.0895 on 26.1.
+        let top_speed = 0.0877 / 0.98 * self.walk_drag();
+        let ent = &mut self.entities[idx];
+        let d = [owner[0] - ent.pos[0], owner[2] - ent.pos[2]];
+        let flat = crate::detmath::hypot(d[0], d[1]);
+        let speed = (crate::detmath::hypot(ent.vel[0], ent.vel[2]) + top_speed * 0.09).clamp(0.029, top_speed);
+        if flat > 1e-6 {
+            (ent.vel[0], ent.vel[2]) = (d[0] / flat * speed, d[1] / flat * speed);
+        }
+        let height = owner[1] + if flat > 2.0 { 1.0 } else { flat / 2.0 };
+        ent.vel[1] = ((height - ent.pos[1]) * 0.1).clamp(-0.06, 0.06);
+        ent.on_ground = false;
+    }
+
     /// Ten random spots 2 to 3 blocks around the owner; the first with a floor and room for the pet is taken.
-    fn teleport_to_owner(&mut self, idx: usize, home: Pos) {
+    /// Only a parrot lands on leaves.
+    fn teleport_to_owner(&mut self, idx: usize, home: Pos, on_leaves: bool) {
         for _ in 0..10 {
             let mut roll = |spread: i32| (splitmix64(&mut self.world_rng_state) % (2 * spread + 1) as u64) as i32 - spread;
             let (dx, dz) = (roll(3), roll(3));
@@ -249,7 +283,7 @@ impl Simulator {
             }
             let feet = home.add(dx, roll(1), dz);
             let floor = get_block(&self.blocks, feet.offset(Dir::Down));
-            if get_block(&self.blocks, feet).is_air() && floor.has_sturdy_top() && !floor.kind_name().ends_with("leaves") {
+            if get_block(&self.blocks, feet).is_air() && (if floor.kind_name().ends_with("leaves") { on_leaves } else { floor.has_sturdy_top() }) {
                 let ent = &mut self.entities[idx];
                 ent.pos = [feet.x as f64 + 0.5, feet.y as f64, feet.z as f64 + 0.5];
                 ent.vel = [0.0; 3];
@@ -373,7 +407,7 @@ impl Simulator {
             Some(m) if m.no_ai => {}
             Some(m) if m.has_egg => self.tick_turtle_nest(idx, changed, vibs),
             Some(m) if m.frog_pregnant => self.tick_frog_spawn(idx, changed, vibs),
-            Some(m) if m.tamed && m.mate.is_none() && is_pet(mob) => self.follow_owner(idx, mob),
+            Some(m) if is_tame(m) && m.mate.is_none() && follows_owner(mob) => self.follow_owner(idx, mob),
             _ => {}
         }
     }
@@ -552,6 +586,7 @@ impl Simulator {
         let hurt = matches!(ent.kind, EntityKind::Mob { hurt_cooldown, .. } if hurt_cooldown > 0);
         let cell = ent.block_pos();
         let roost = get_block(&self.blocks, cell.offset(Dir::Up)).is_conductor_in(self.rules);
+        let drag = self.walk_drag();
         let (flying, target) = self.entity_meta.get(&id).map_or((false, None), |m| (m.bat_flying, m.walk_target));
         if !flying {
             let near = self.environment.player_pos.is_some_and(|p| dist2(p, pos) < WAKE_RANGE * WAKE_RANGE);
@@ -586,7 +621,7 @@ impl Simulator {
         // It also flaps forward, the way it is moving.
         let flat = crate::detmath::hypot(ent.vel[0], ent.vel[2]);
         if flat > 1e-6 {
-            let push = 0.02 * 0.5 * 0.98 / flat;
+            let push = 0.02 * 0.5 * drag / flat;
             ent.vel[0] *= 1.0 + push;
             ent.vel[2] *= 1.0 + push;
         }

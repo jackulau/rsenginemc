@@ -911,7 +911,7 @@ const fn occ_from_octants(bot_q: u32, top_q: u32) -> u32 {
 }
 
 /// Precomputed packed masks for common partial blocks.
-const OCC_BOTTOM_SLAB: u32 = pack_occ_faces(0b0011, 0b0011, 0b0011, 0b0011, 0xF, 0x0);
+pub(crate) const OCC_BOTTOM_SLAB: u32 = pack_occ_faces(0b0011, 0b0011, 0b0011, 0b0011, 0xF, 0x0);
 const OCC_TOP_SLAB: u32 = pack_occ_faces(0b1100, 0b1100, 0b1100, 0b1100, 0x0, 0xF);
 const OCC_BOTTOM_ONLY: u32 = pack_occ_faces(0x0, 0x0, 0x0, 0x0, 0xF, 0x0);
 
@@ -1059,6 +1059,12 @@ fn block_light_occlusion_id(block: &Block) -> u8 {
 #[inline]
 pub fn block_light_occlusion_mask(block: &Block) -> u32 {
     OCC_LUT[block_light_occlusion_id(block) as usize]
+}
+
+/// The mask of a block that closes its whole face `dir` and nothing else.
+#[inline]
+pub const fn face_mask(dir: Dir) -> u32 {
+    0xF << occ_shift_for_dir(dir)
 }
 
 /// Returns `true` iff light traveling from `from_occ` into `to_occ` in direction `dir`

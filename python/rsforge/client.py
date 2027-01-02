@@ -1329,7 +1329,9 @@ class RedstoneEngine:
         world_time: Optional[int] = None,
         environment: Optional[Dict[str, Any]] = None,
         world_seed: Optional[int] = None,
+        silent_inputs: bool = False,
     ) -> Dict[str, Any]:
+        """`silent_inputs`: inputs change like blocks set by a command, which sculk sensors do not hear."""
         params: Dict[str, Any] = {
             "circuit": circuit,
             "ticks": int(ticks),
@@ -1347,6 +1349,8 @@ class RedstoneEngine:
             params["inputs"] = inputs
         if schedule is not None:
             params["schedule"] = schedule
+        if silent_inputs:
+            params["silent_inputs"] = True
         return self.call("simulate", params)
 
     def verify_truth_table(
@@ -2624,10 +2628,10 @@ class RedstoneEngine:
         return self.call("timeline_leash_mob", params)
 
     def timeline_pet_action(self, timeline_id: int, entity_id: int, action: str) -> Dict[str, Any]:
-        """Tell a tamed wolf or cat to `sit` or `stand`, or let its owner log off (`owner_leaves`) or on (`owner_returns`).
+        """Tell a tamed wolf, cat or parrot to `sit` or `stand`, or let its owner log off (`owner_leaves`) or on (`owner_returns`).
 
         Without their owner all its pets sit down and do not breed. With an owner, standing pets follow `player_pos`
-        from 10 blocks away and teleport from 12. Returns `pet_sitting`, `owner_offline` and `state`; `ok` is False
+        from 10 blocks away (parrots from 5) and teleport from 12. Returns `pet_sitting`, `owner_offline` and `state`; `ok` is False
         with a `reason` for other mobs.
         """
         return self.call("timeline_pet_action", {"timeline_id": int(timeline_id), "entity_id": int(entity_id), "action": str(action)})

@@ -152,14 +152,20 @@ impl Simulator {
 
     /// One tick of a mob's `MoveControl` walking to a point; ground friction takes its share after the move.
     fn walk_towards(&mut self, idx: usize, to: [f64; 3], speed: f64, stop: f64) {
+        let drag = self.walk_drag();
         let ent = &mut self.entities[idx];
         let (dx, dz) = (to[0] - ent.pos[0], to[2] - ent.pos[2]);
         let flat = crate::detmath::hypot(dx, dz);
         if flat > stop && ent.on_ground {
-            let v = (0.98 * speed * speed).min(flat - stop);
+            let v = (drag * speed * speed).min(flat - stop);
             ent.vel[0] += dx / flat * v;
             ent.vel[2] += dz / flat * v;
         }
+    }
+
+    /// What is left of a mob's push each tick. Recorded: 2% less up to 1.21.4, all of it on 26.1.
+    pub(super) fn walk_drag(&self) -> f64 {
+        if self.rules.version == crate::versions::MinecraftVersion::Java26_1 { 1.0 } else { 0.98 }
     }
 
     /// One tick of any animal walking, swimming or flying to a point at a movement speed.
@@ -168,8 +174,8 @@ impl Simulator {
         let Some(mob) = ent.mob_kind() else { return };
         let cell = ent.block_pos();
         let swims = get_block(&self.blocks, cell).is_water();
-        // What the species' move control makes of the speed: `0.98 * speed²` on foot.
-        let push = 0.98
+        // What the species' move control makes of the speed: its square on foot.
+        let push = self.walk_drag()
             * match mob {
                 MobKind::Bee => 0.02 * speed,
                 MobKind::Axolotl if swims => 0.1 * speed * speed,

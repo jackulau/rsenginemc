@@ -5154,7 +5154,7 @@ function buildMountBar(e, entities) {
   return h('div', { class: 'entity-quick-bar mount-bar', role: 'group', 'aria-label': `Riding controls for ${mob} #${e.id}` }, ...row);
 }
 
-/** Make a tamed wolf or cat sit or stand, or send its owner away and back. */
+/** Make a tamed wolf, cat or parrot sit or stand, or send its owner away and back. */
 function petActionRpc(e, action, label) {
   const res = callTimelineTriggerRpc('timeline_pet_action', { entity_id: e.id, action }, '');
   const done = { sit: 'sits down', stand: 'gets up', owner_leaves: 'sits: its owner left', owner_returns: 'has its owner back' }[action];
@@ -5904,7 +5904,7 @@ function renderEntitiesList(entities, force = false) {
         }, `${nextImm ? 'Enabled' : 'Disabled'} immunity on ${label} #${e.id}`)),
       }, nextImm ? 'Toggle Immune' : 'Unset Immune'));
     }
-    if (e.tamed && (mobName === 'wolf' || mobName === 'cat')) {
+    if ((e.tamed && (mobName === 'wolf' || mobName === 'cat')) || (e.parrot_tamed && mobName === 'parrot')) {
       const sit = e.pet_sitting ? 'stand' : 'sit';
       const owner = e.owner_offline ? 'owner_returns' : 'owner_leaves';
       actBtns.push(

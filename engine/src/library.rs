@@ -2191,7 +2191,8 @@ pub fn build_instant_wallstone_leafstone() -> Circuit {
 
     // 1. 0-GT Instant Vertical Wallstone Column at x=2, y=2..5, z=1
     // Side anchors on North (z=0) & South (z=2) make wall straight (`up=false`);
-    // Top Sticky Piston pushes a block onto (2,6,1) -> ALL 4 wall blocks flip `up=true` in 0 GT -> bottom Observer fires Copper Bulb!
+    // The piston head arrives beside the top wall, which then connects on three sides and raises its post. The post carries on
+    // down the column: ALL 4 wall blocks flip `up=true` in 0 GT -> bottom Observer fires Copper Bulb!
     for y in 2..=5 {
         c.set(Pos::new(2, y, 0), brick());
         c.set(Pos::new(2, y, 2), brick());
@@ -2199,10 +2200,9 @@ pub fn build_instant_wallstone_leafstone() -> Circuit {
     }
     c.set(Pos::new(2, 1, 1), Block::Observer { facing: Dir::Up, powered: false });
     c.set(Pos::new(2, 0, 1), Block::CopperBulb { lit: false, powered: false });
-    c.set(Pos::new(0, 6, 1), Block::Lever { attached: Dir::Down, powered: false });
-    c.set(Pos::new(0, 5, 1), brick());
-    c.set(Pos::new(1, 6, 1), Block::Piston { facing: Dir::East, sticky: true, extended: false });
-    c.set(Pos::new(2, 6, 0), brick()); // backing wall
+    c.set(Pos::new(0, 5, 0), Block::Lever { attached: Dir::Down, powered: false });
+    c.set(Pos::new(0, 4, 0), brick());
+    c.set(Pos::new(0, 5, 1), Block::Piston { facing: Dir::East, sticky: true, extended: false });
 
     // 2. 1-GT Leafstone Wire at z=4 (Oak Log pushed into oak_leaves row -> distance changes 7 -> 1..4 -> Observer toggles Copper Bulb!)
     c.set(Pos::new(0, 1, 4), Block::Lever { attached: Dir::Down, powered: false });
@@ -2226,7 +2226,7 @@ pub fn build_instant_wallstone_leafstone() -> Circuit {
     }
     c.set(Pos::new(4, 1, 2), brick());
 
-    c.add_input("WALL_TRIG", Pos::new(0, 6, 1), PortKind::Digital);
+    c.add_input("WALL_TRIG", Pos::new(0, 5, 0), PortKind::Digital);
     c.add_input("LEAF_TRIG", Pos::new(0, 1, 4), PortKind::Digital);
     c.add_output("WALL_OUT", Pos::new(2, 0, 1), PortKind::Digital);
     c.add_output("LEAF_OUT", Pos::new(8, 1, 4), PortKind::Digital);

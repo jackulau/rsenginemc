@@ -38,6 +38,7 @@ use crate::storage::{
 };
 use crate::types::*;
 use crate::versions::{MinecraftVersion, VersionRules};
+use crate::walls::{wall_shape, WallShape, WALL_SIDES};
 use crate::world_logic::{
     Biome, Dimension, Weather,
     analyze_beacons, analyze_conduits, compute_light_grid_with_water_opacity, daylight_detector_signal,
@@ -77,6 +78,8 @@ pub enum TickKind {
     GravityFall = 26,
     /// Frogspawn hatching, sniffer egg cracking.
     EggHatch = 27,
+    /// A pressed plate, tripwire or detector rail looks whether something is still on it.
+    SensorCheck = 28,
 }
 
 /// Wave 20: Living coral blocks/fans/plants that die after `60..=99` GT out of water.
@@ -203,6 +206,12 @@ fn is_be_or_container_block(b: &Block) -> bool {
         }
         _ => false,
     }
+}
+
+#[inline]
+fn is_crafter(block: &Block) -> bool {
+    matches!(block, Block::Container { kind: ContainerKind::Crafter, .. })
+        || matches!(block, Block::Custom { id, .. } if id == "crafter")
 }
 
 #[inline]
@@ -466,8 +475,11 @@ fn entity_inventory_mut(ent: &mut Entity) -> Option<&mut Inventory> {
 const WARDEN_MAX_ANGER: u8 = 150;
 const WARDEN_EAR_HEIGHT: f64 = 2.465;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PendingVibration {
+    /// When it was made, and how far it travels.
+    pub emitted_gt: u64,
+    pub dist: f64,
     pub arrival_gt: u64,
     pub src: Pos,
     pub target: Pos,
@@ -476,6 +488,15 @@ pub struct PendingVibration {
     pub calibrated: bool,
     /// Set when a Warden is the listener: `(warden id, what it heard)`.
     pub warden: Option<(u32, Option<u32>)>,
+}
+
+impl PendingVibration {
+    /// A listener follows one vibration at a time. Until the next tick it can still choose another one made in the
+    /// same tick: the nearest, and among equally near ones the highest frequency.
+    fn gives_way_to(&self, new: &PendingVibration) -> bool {
+        self.emitted_gt == new.emitted_gt
+            && (new.dist < self.dist || (new.dist == self.dist && new.freq > self.freq))
+    }
 }
 
 /// Active player/aura status effect tracked by live Beacon (80 GT) and Conduit (40 GT) pulses.
@@ -789,6 +810,8 @@ pub struct Simulator {
     pub entities: Vec<Entity>,
     pub next_entity_id: u32,
     pub fluid_bounds: Bounds,
+    /// Inputs change like blocks set by a command: sculk sensors do not hear them.
+    pub silent_inputs: bool,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
     pub tick_queue: BinaryHeap<ScheduledTick>,
@@ -858,10 +881,8 @@ pub struct Simulator {
     pub shrieker_cooldown: FastMap<Pos, u64>,
     /// In-flight Sculk vibrations obeying exact vanilla `floor(dist)` GT travel delay!
     pub pending_vibrations: Vec<PendingVibration>,
-    /// Vanilla minimum hold timers for Detector Rails (20 GT) and Pressure Plates (20/10 GT)!
+    /// When a pressed plate, tripwire or detector rail looks at what is on it again.
     pub sensor_hold_until: FastMap<Pos, u64>,
-    /// Last reported Detector Rail analog comparator signal (0..=15) so live cart departure fires Comparator at +2 GT!
-    pub detector_rail_last_analog: FastMap<Pos, u8>,
     pub events: Vec<SimEvent>,
     pub explosions: Vec<ExplosionRecord>,
     pub water_floods: Vec<WaterFloodRecord>,
@@ -1241,6 +1262,7 @@ impl Simulator {
             entities: circuit.entities.clone(),
             next_entity_id: max_eid + 1,
             fluid_bounds,
+            silent_inputs: false,
             inputs: circuit.inputs.clone(),
             outputs: circuit.outputs.clone(),
             tick_queue: BinaryHeap::new(),
@@ -1286,7 +1308,6 @@ impl Simulator {
             pending_vibrations: Vec::new(),
             warden_deaf_until: Vec::new(),
             sensor_hold_until: fast_map(),
-            detector_rail_last_analog: fast_map(),
             events: Vec::new(),
             explosions: Vec::new(),
             water_floods: Vec::new(),
@@ -1431,9 +1452,30 @@ impl Simulator {
         sim.entity_meta_flags = recompute_entity_meta_flags(&sim.entity_meta);
         // Synchronize cached block signals/counts from any slot-accurate inventories BEFORE single-pass init!
         if !sim.inventories.is_empty() {
-            for (&pos, inv) in &sim.inventories {
+            for (&pos, inv) in &mut sim.inventories {
+                // Only a crafter has slots that can be switched off.
+                if inv.locked_slots != 0 && !sim.blocks.get(&pos).is_some_and(is_crafter) {
+                    inv.locked_slots = 0;
+                }
                 if let Some(blk) = sim.blocks.get_mut(&pos) {
                     sync_block_from_inventory(blk, inv);
+                }
+            }
+        }
+        // A wall whose state does not say how it connects takes the shape it has in the game.
+        if sim.rules.has_wallstone_pillar {
+            let walls: Vec<Pos> = sim
+                .blocks
+                .iter()
+                .filter(|(_, b)| matches!(b, Block::Custom { id, props, .. }
+                    if id.ends_with("_wall") && (!props.contains_key("up") || WALL_SIDES.iter().any(|s| !props.contains_key(*s)))))
+                .map(|(&p, _)| p)
+                .collect();
+            // From the top down: a post carries on into the wall below it.
+            for &p in walls.iter().rev() {
+                let shape = wall_shape(&sim.blocks, p, sim.rules);
+                if let Some(Block::Custom { props, .. }) = sim.blocks.get_mut(&p) {
+                    WallShape::from_props(props, shape).write(props);
                 }
             }
         }
@@ -1580,9 +1622,6 @@ impl Simulator {
         if !self.sensor_hold_until.is_empty() || !base.sensor_hold_until.is_empty() {
             self.sensor_hold_until.clone_from(&base.sensor_hold_until);
         }
-        if !self.detector_rail_last_analog.is_empty() || !base.detector_rail_last_analog.is_empty() {
-            self.detector_rail_last_analog.clone_from(&base.detector_rail_last_analog);
-        }
         self.events.clear();
         self.explosions.clear();
         self.water_floods.clear();
@@ -1710,6 +1749,7 @@ impl Simulator {
             entities: if self.entities.is_empty() { Vec::new() } else { self.entities.clone() },
             next_entity_id: self.next_entity_id,
             fluid_bounds: self.fluid_bounds,
+            silent_inputs: self.silent_inputs,
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             tick_queue: if self.tick_queue.is_empty() { BinaryHeap::new() } else { self.tick_queue.clone() },
@@ -1755,7 +1795,6 @@ impl Simulator {
             warden_deaf_until: self.warden_deaf_until.clone(),
             pending_vibrations: if self.pending_vibrations.is_empty() { Vec::new() } else { self.pending_vibrations.clone() },
             sensor_hold_until: if self.sensor_hold_until.is_empty() { fast_map() } else { self.sensor_hold_until.clone() },
-            detector_rail_last_analog: if self.detector_rail_last_analog.is_empty() { fast_map() } else { self.detector_rail_last_analog.clone() },
             events: Vec::new(),
             explosions: if self.explosions.is_empty() { Vec::new() } else { self.explosions.clone() },
             water_floods: if self.water_floods.is_empty() { Vec::new() } else { self.water_floods.clone() },
@@ -5178,6 +5217,8 @@ impl Simulator {
                     continue;
                 }
                 let pv = PendingVibration {
+                    emitted_gt: self.gt,
+                    dist,
                     arrival_gt: self.gt + dist.floor() as u64 + 1,
                     src,
                     target: src,
@@ -5186,9 +5227,8 @@ impl Simulator {
                     calibrated: false,
                     warden: Some((e.id, source)),
                 };
-                // It follows one vibration at a time: the one that arrives first.
                 match self.pending_vibrations.iter_mut().find(|x| x.warden.map(|w| w.0) == Some(e.id)) {
-                    Some(old) if pv.arrival_gt < old.arrival_gt => *old = pv,
+                    Some(old) if old.gives_way_to(&pv) => *old = pv,
                     Some(_) => {}
                     None => self.pending_vibrations.push(pv),
                 }
@@ -5239,7 +5279,6 @@ impl Simulator {
             .collect();
 
         let src_c = src.center();
-        let mut immediate_arrivals: Vec<PendingVibration> = Vec::new();
 
         for (spos, calibrated, facing, power, cooldown) in sensors {
             if spos == src || power > 0 || cooldown > 0 {
@@ -5263,9 +5302,12 @@ impl Simulator {
             if is_wool_occluded(&self.blocks, src_c, sc) {
                 continue;
             }
-            let delay_gt = dist.floor() as u64;
-            let direct_power = (15.0 - (dist / radius * 15.0).floor()).clamp(1.0, 15.0) as u8;
+            // It is chosen on the next tick and then needs one tick per block.
+            let delay_gt = (dist.floor() as u64).max(1);
+            let direct_power = (15.0 - (15.0 / radius * dist).floor()).clamp(1.0, 15.0) as u8;
             let pv = PendingVibration {
+                emitted_gt: self.gt,
+                dist,
                 arrival_gt: self.gt + delay_gt,
                 src,
                 target: spos,
@@ -5274,15 +5316,10 @@ impl Simulator {
                 calibrated,
                 warden: None,
             };
-            if delay_gt == 0 {
-                immediate_arrivals.push(pv);
-            } else if let Some(existing) = self.pending_vibrations.iter_mut().find(|x| x.warden.is_none() && x.target == spos) {
-                // Closer / earlier arrival replaces a farther in-flight vibration to the same sensor!
-                if pv.arrival_gt < existing.arrival_gt {
-                    *existing = pv;
-                }
-            } else {
-                self.pending_vibrations.push(pv);
+            match self.pending_vibrations.iter_mut().find(|x| x.warden.is_none() && x.target == spos) {
+                Some(old) if old.gives_way_to(&pv) => *old = pv,
+                Some(_) => {}
+                None => self.pending_vibrations.push(pv),
             }
         }
 
@@ -5329,10 +5366,6 @@ impl Simulator {
                 }
                 break;
             }
-        }
-
-        if !immediate_arrivals.is_empty() {
-            self.deliver_vibrations(immediate_arrivals);
         }
     }
 
@@ -5451,6 +5484,10 @@ impl Simulator {
 
         if !all_triggered.is_empty() {
             self.propagate_instant(&all_triggered, true);
+            // A sensor also updates what surrounds the block it stands on.
+            for spos in all_triggered {
+                self.propagate_instant_ex(&[spos.offset(Dir::Down)], true, false);
+            }
         }
         for (ap, freq) in amethyst_reemit {
             self.emit_vibration(ap, freq);
@@ -5593,7 +5630,7 @@ impl Simulator {
                 vec![],
             );
             self.propagate_instant(&[pos], true);
-            if let Some(f) = vib {
+            if let Some(f) = vib.filter(|_| !self.silent_inputs) {
                 self.emit_vibration(pos, f);
             }
         }
@@ -5814,16 +5851,18 @@ impl Simulator {
                 self.rebuild_dust_and_rail_caches();
             }
             let dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
-            let s_ch = crate::physics::update_entity_sensors_cached_meta(
-                self.gt,
-                &mut self.blocks,
-                &self.entities,
-                Some(&self.entity_meta),
-                &mut self.sensor_hold_until,
-                false,
-                &self.cached_entity_sensors,
-                dirty_opt,
-            );
+            let mut dirty_opt = dirty_opt;
+            let mut s_ch: Vec<Pos> = Vec::new();
+            for &sp in &self.cached_entity_sensors {
+                if sensor_is_on(self.blocks.get(&sp)) {
+                    continue;
+                }
+                if set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), sp, &mut dirty_opt)
+                    .is_some_and(|s| s.changed)
+                {
+                    s_ch.push(sp);
+                }
+            }
             for &p in &s_ch {
                 self.sync_fast_cell_at(p);
             }
@@ -5912,7 +5951,7 @@ impl Simulator {
                     if c.b0() != want {
                         self.write_fast_cell_deferred(pos, c.with_b0(want));
                         self.propagate_instant(&[pos], true);
-                        if self.has_sculk_sensors && self.rules.has_sculk {
+                        if self.has_sculk_sensors && self.rules.has_sculk && !self.silent_inputs {
                             self.emit_vibration(pos, if want { VIB_ACTIVATE } else { VIB_DEACTIVATE });
                         }
                     }
@@ -6739,6 +6778,7 @@ impl Simulator {
         let mut vibs = std::mem::take(&mut self.phys_vibs_buf);
         vibs.clear();
 
+        let mut washed: Vec<Pos> = Vec::new();
         if self.has_falling {
             let dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
             let (hardened, unsupported) = scan_gravity_and_concrete(&mut self.blocks, &self.waterlogged, dirty_opt);
@@ -6787,8 +6827,11 @@ impl Simulator {
                 self.try_absorb_sponge(sp, &mut changed);
             }
             for f in floods {
+                washed.push(f.pos);
                 // Wave 16 Gap 3 & Gap 9: Water washout drops compostable flora/snow items & triggers tripwire break pulse!
+                let burnt = matches!(self.blocks.get(&f.pos), Some(Block::Fluid { kind: FluidKind::Lava, .. }));
                 let wash_drop: Option<(&'static str, u16)> = match f.destroyed_kind.as_str() {
+                    _ if burnt => None,
                     "moss_carpet" => Some(("moss_carpet", 1)),
                     "pale_moss_carpet" => Some(("pale_moss_carpet", 1)),
                     "azalea" => Some(("azalea", 1)),
@@ -7411,35 +7454,35 @@ impl Simulator {
             if self.dust_graph_dirty || self.physics_cache_dirty || !self.fast_grid_valid {
                 self.rebuild_dust_and_rail_caches();
             }
-            let dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
-            let s_ch = crate::physics::update_entity_sensors_cached_meta(
-                self.gt,
-                &mut self.blocks,
-                &self.entities,
-                Some(&self.entity_meta),
-                &mut self.sensor_hold_until,
-                true,
-                &self.cached_entity_sensors,
-                dirty_opt,
-            );
-            for &sp in &s_ch {
-                if matches!(self.blocks.get(&sp), Some(Block::Tripwire { .. })) {
-                    self.sync_tripwire_hooks_for(sp, &mut changed, true);
+            let mut dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
+            // Whatever steps on a sensor switches it on at once. From then on it looks again only every 10 or 20 ticks,
+            // counted from that moment (`TickKind::SensorCheck`).
+            let mut pressed: Vec<(Pos, u64, bool)> = Vec::new();
+            for &sp in &self.cached_entity_sensors {
+                let was_on = sensor_is_on(self.blocks.get(&sp));
+                if was_on && self.sensor_hold_until.contains_key(&sp) {
+                    continue;
+                }
+                if let Some(st) = set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), sp, &mut dirty_opt) {
+                    if st.on || st.changed {
+                        pressed.push((sp, if st.on { st.recheck_gt } else { 0 }, st.changed));
+                    }
                 }
             }
-            changed.extend(s_ch);
-            // Live Detector Rail analog comparator updates (drops at exact +2 GT when cart exits during 20-GT hold!)
-            for &sp in &self.cached_entity_sensors {
-                if matches!(self.blocks.get(&sp), Some(Block::Rail { kind: RailKind::Detector, .. })) {
-                    let sig = detector_rail_analog_signal(&self.blocks, Some(&self.entities), sp).unwrap_or(0);
-                    let prev = self.detector_rail_last_analog.get(&sp).copied().unwrap_or(0);
-                    if sig != prev {
-                        if sig == 0 {
-                            self.detector_rail_last_analog.remove(&sp);
-                        } else {
-                            self.detector_rail_last_analog.insert(sp, sig);
+            for (sp, recheck, was_changed) in pressed {
+                if recheck > 0 {
+                    self.sensor_hold_until.insert(sp, self.gt + recheck);
+                    self.schedule_tick(sp, TickKind::SensorCheck, recheck, 0);
+                }
+                if was_changed {
+                    changed.push(sp);
+                    match self.blocks.get(&sp) {
+                        Some(Block::Tripwire { .. }) => {
+                            self.sync_tripwire_hooks_for(sp, &mut changed, true);
                         }
-                        inv_changed.push(sp);
+                        // Only now does a comparator behind a detector rail look into the cart.
+                        Some(Block::Rail { .. }) => inv_changed.push(sp),
+                        _ => {}
                     }
                 }
             }
@@ -7545,6 +7588,10 @@ impl Simulator {
                 self.rt_cache_dirty = true;
             }
             self.propagate_instant(&changed, true);
+            // What was washed away may have powered a block, and that block something else.
+            for p in washed {
+                self.propagate_instant_ex(&Dir::ALL.map(|d| p.offset(d)), true, false);
+            }
         }
         if !inv_changed.is_empty() {
             self.hoppers_need_wake = true;
@@ -10173,10 +10220,11 @@ impl Simulator {
                 if !self.rules.has_crafter {
                     return;
                 }
-                let explicit_dir: Option<Dir> = match self.blocks.get(&pos) {
-                    Some(Block::Container { kind: ContainerKind::Crafter, .. }) => None,
+                // A crafter without a direction is `north_up`, the game's default state.
+                let out_dir: Dir = match self.blocks.get(&pos) {
+                    Some(Block::Container { kind: ContainerKind::Crafter, .. }) => Dir::North,
                     Some(Block::Custom { id, props, .. }) if id == "crafter" => {
-                        Some(crafter_custom_facing(props).unwrap_or(Dir::East))
+                        crafter_custom_facing(props).unwrap_or(Dir::North)
                     }
                     _ => return,
                 };
@@ -10205,70 +10253,11 @@ impl Simulator {
                     self.schedule_tick(pos, TickKind::CrafterDone, 6, 0);
                 }
 
-                // Exact Mojang Crafter output: when explicit `orientation`/`facing` is present on Custom("crafter"),
-                // ONLY output to `pos.offset(facing)` (no multi-face scan!). On legacy `ContainerKind::Crafter`,
-                // prefer East then adjacent non-feeding container while enforcing WorldlyContainer & chest-blocked rules!
-                let (out_dir, target_dst): (Dir, Option<Pos>) = if let Some(fdir) = explicit_dir {
-                    let cand = pos.offset(fdir);
-                    let valid = !chest_closed_to_hoppers(&self.blocks, cand, self.rules)
-                        && self.blocks.get(&cand).and_then(Inventory::slot_spec_for_block).is_some();
-                    (fdir, valid.then_some(cand))
-                } else {
-                    let search_dirs = [Dir::East, Dir::Down, Dir::North, Dir::South, Dir::West, Dir::Up];
-                    let mut chosen: Option<(Dir, Pos)> = None;
-                    for pass in 0..2 {
-                        for &d in &search_dirs {
-                            let cand = pos.offset(d);
-                            let Some(cblk) = self.blocks.get(&cand) else {
-                                continue;
-                            };
-                            let ok = if pass == 0 {
-                                !chest_closed_to_hoppers(&self.blocks, cand, self.rules)
-                                    && (matches!(
-                                        cblk,
-                                        Block::Container {
-                                            kind: ContainerKind::Barrel
-                                                | ContainerKind::Chest
-                                                | ContainerKind::CopperChest
-                                                | ContainerKind::ShulkerBox
-                                                | ContainerKind::Furnace
-                                                | ContainerKind::Crafter
-                                                | ContainerKind::Shelf,
-                                            ..
-                                        }
-                                    ) || matches!(
-                                        cblk,
-                                        Block::Custom { id, .. }
-                                            if matches!(
-                                                id.as_str(),
-                                                "barrel" | "chest" | "trapped_chest" | "copper_chest"
-                                                    | "shulker_box" | "furnace" | "blast_furnace" | "smoker"
-                                                    | "brewing_stand" | "crafter" | "shelf"
-                                            ) || id.ends_with("_shulker_box")
-                                                || id.ends_with("_copper_chest")
-                                                || id.ends_with("_shelf")
-                                    ))
-                            } else {
-                                match cblk {
-                                    Block::Hopper { facing, .. } => cand.offset(*facing) != pos,
-                                    Block::Dropper { .. } | Block::Dispenser { .. } => true,
-                                    _ => false,
-                                }
-                            };
-                            if ok {
-                                chosen = Some((d, cand));
-                                break;
-                            }
-                        }
-                        if chosen.is_some() {
-                            break;
-                        }
-                    }
-                    match chosen {
-                        Some((d, p)) => (d, Some(p)),
-                        None => (Dir::East, None),
-                    }
-                };
+                // It hands its product to the container in front of it, or throws it out there.
+                let front = pos.offset(out_dir);
+                let target_dst = (!chest_closed_to_hoppers(&self.blocks, front, self.rules)
+                    && self.blocks.get(&front).and_then(Inventory::slot_spec_for_block).is_some())
+                .then_some(front);
 
                 let mut changed = vec![pos];
                 let mut dst_bs_changed = false;
@@ -10437,6 +10426,7 @@ impl Simulator {
                         self.sync_fast_cell_at(pos);
                         self.schedule_tick(pos, TickKind::SculkCooldownEnd, 10, 0);
                         self.propagate_instant(&[pos], true);
+                        self.propagate_instant_ex(&[pos.offset(Dir::Down)], true, false);
                     }
                     Some(Block::Custom { id, .. })
                         if id == "sculk_sensor" || id == "calibrated_sculk_sensor" =>
@@ -10450,6 +10440,7 @@ impl Simulator {
                         self.sync_fast_cell_at(pos);
                         self.schedule_tick(pos, TickKind::SculkCooldownEnd, 10, 0);
                         self.propagate_instant(&[pos], true);
+                        self.propagate_instant_ex(&[pos.offset(Dir::Down)], true, false);
                     }
                     _ => {}
                 }
@@ -10926,6 +10917,33 @@ impl Simulator {
                 }
             }
             TickKind::EggHatch => self.hatch(pos),
+            TickKind::SensorCheck => {
+                self.sensor_hold_until.remove(&pos);
+                let mut dirty_opt = if self.track_dirty { Some(&mut self.dirty_orig) } else { None };
+                let Some(st) = set_sensor(&mut self.blocks, &self.entities, Some(&self.entity_meta), pos, &mut dirty_opt) else {
+                    return;
+                };
+                if st.on {
+                    self.sensor_hold_until.insert(pos, self.gt + st.recheck_gt);
+                    self.schedule_tick(pos, TickKind::SensorCheck, st.recheck_gt, 0);
+                }
+                let rail = matches!(self.blocks.get(&pos), Some(Block::Rail { .. }));
+                if st.changed {
+                    let mut changed = vec![pos];
+                    if matches!(self.blocks.get(&pos), Some(Block::Tripwire { .. })) {
+                        self.sync_tripwire_hooks_for(pos, &mut changed, true);
+                    }
+                    self.physics_cache_dirty = true;
+                    for &cp in &changed {
+                        self.sync_fast_cell_at(cp);
+                    }
+                    trace_sim!(self, 1, pos, "sensor", format!("on = {}", st.on), causes);
+                    self.propagate_instant(&changed, true);
+                }
+                if rail {
+                    self.propagate_instant_ex(&[pos], true, false);
+                }
+            }
             TickKind::CoralDry => {
                 // Wave 20 Gap #10a: Living coral blocks/fans out of water convert to `dead_*` after 60..=99 GT!
                 let dead_block_opt = match self.blocks.get(&pos) {
@@ -15098,7 +15116,7 @@ impl Simulator {
                 CustomCopperBulb(bool, bool),
                 CustomTnt,
                 CustomLamp(bool),
-                CustomWall(bool),
+                CustomWall,
                 CustomLeaves,
                 CustomScaffolding,
                 CustomNoteBlock(bool, u8),
@@ -15156,7 +15174,7 @@ impl Simulator {
                                         props.get("lit").map(String::as_str) == Some("true"),
                                     )
                                 } else if id.ends_with("_wall") {
-                                    ReactiveSnap::CustomWall(props.get("up").map(String::as_str).unwrap_or("true") == "true")
+                                    ReactiveSnap::CustomWall
                                 } else if id.ends_with("_leaves") {
                                     ReactiveSnap::CustomLeaves
                                 } else if id == "scaffolding" {
@@ -15215,7 +15233,7 @@ impl Simulator {
                                     props.get("lit").map(String::as_str) == Some("true"),
                                 )
                             } else if id.ends_with("_wall") {
-                                ReactiveSnap::CustomWall(props.get("up").map(String::as_str).unwrap_or("true") == "true")
+                                ReactiveSnap::CustomWall
                             } else if id.ends_with("_leaves") {
                                 ReactiveSnap::CustomLeaves
                             } else if id == "scaffolding" {
@@ -15523,35 +15541,21 @@ impl Simulator {
                             self.schedule_tick_caused(tpos, TickKind::LampOff, 4, 0, cause_opt);
                         }
                     }
-                    // Exact 0-GT Instant Vertical Wallstone (`*_wall` pillar `up` state changes immediately down the wall column in 1.16+!)
-                    ReactiveSnap::CustomWall(cur_up) => {
+                    // A wall takes its new shape at once, and a changed post carries on down the column (1.16+).
+                    ReactiveSnap::CustomWall => {
                         if !self.rules.has_wallstone_pillar {
                             continue;
                         }
-                        let mut conn = [false; 4]; // N, E, S, W
-                        for (ci, d) in Dir::HORIZONTAL.iter().enumerate() {
-                            let nb = get_block(&self.blocks, tpos.offset(*d));
-                            conn[ci] = nb.is_collidable()
-                                && !matches!(nb, Block::Glass | Block::Trapdoor { .. } | Block::Door { .. });
-                        }
-                        let straight_ns = conn[0] && conn[2] && !conn[1] && !conn[3];
-                        let straight_ew = conn[1] && conn[3] && !conn[0] && !conn[2];
-                        let above_blk = get_block(&self.blocks, tpos.offset(Dir::Up));
-                        let above_has_post = match above_blk {
-                            Block::Custom { id: aid, props: ap, .. } if aid.ends_with("_wall") => {
-                                ap.get("up").map(String::as_str).unwrap_or("true") == "true"
-                            }
-                            b if b.is_collidable() || b.has_sturdy_face() => true,
-                            _ => false,
-                        };
-                        let want_up = !(straight_ns || straight_ew) || above_has_post;
-                        if want_up != cur_up {
+                        let new = wall_shape(&self.blocks, tpos, self.rules);
+                        let Some(Block::Custom { props, .. }) = self.blocks.get(&tpos) else { continue };
+                        let old = WallShape::from_props(props, WallShape { up: true, sides: [0; 4] });
+                        if new != old {
                             self.note_dirty_before(tpos);
-                            if let Some(Block::Custom { props: cp, .. }) = self.blocks.get_mut(&tpos) {
-                                cp.insert("up".into(), if want_up { "true" } else { "false" }.into());
+                            if let Some(Block::Custom { props, .. }) = self.blocks.get_mut(&tpos) {
+                                new.write(props);
                             }
                             self.sync_fast_cell_at(tpos);
-                            trace_sim!(self, 5, tpos, "wallstone", format!("up {} -> {}", cur_up, want_up), cause_opt.into_iter().collect());
+                            trace_sim!(self, 5, tpos, "wallstone", format!("up {} -> {}", old.up, new.up), cause_opt.into_iter().collect());
                             newly_changed.push(tpos);
                         }
                     }
@@ -17962,14 +17966,18 @@ impl Simulator {
                         | "seeds"
                 ) =>
             {
-                let fp_ticks = {
-                    let meta = self.entity_meta.entry(entity_id).or_default();
-                    meta.parrot_tamed = true;
-                    meta.fatal_poison_ticks
-                };
-                self.entity_meta_flags |= EM_HAS_STATUS;
+                if self.entity_meta.get(&entity_id).is_some_and(|m| m.parrot_tamed) {
+                    return Ok(("noop", None, true, 0, true));
+                }
+                // One seed in ten tames it.
+                let won = splitmix64(&mut self.world_rng_state) % 10 == 0;
+                let meta = self.entity_meta.entry(entity_id).or_default();
+                let action = if won { "tamed" } else { "fed" };
+                meta.parrot_tamed = won;
+                let fp_ticks = meta.fatal_poison_ticks;
+                self.entity_meta_flags |= EM_HAS_STATUS | EM_HAS_LIVING;
                 self.emit_vibration(bp, VIB_SHEAR);
-                Ok(("tamed", None, true, fp_ticks, true))
+                Ok((action, None, won, fp_ticks, true))
             }
             (MobKind::Rabbit, "carrot" | "golden_carrot" | "dandelion") => {
                 let action = self.feed_animal(idx, mob_type, &clean).unwrap_or("noop");

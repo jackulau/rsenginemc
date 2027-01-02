@@ -4,6 +4,7 @@ pub mod decompile;
 pub mod drc;
 pub mod enchanting;
 pub mod fast_hash;
+pub mod fluids;
 pub mod item_work;
 pub mod json;
 pub mod library;
@@ -20,6 +21,7 @@ pub mod trials;
 pub mod types;
 pub mod verify;
 pub mod versions;
+pub mod walls;
 pub mod world_logic;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_api;
@@ -5058,10 +5060,14 @@ mod tests {
 
         // 4. Fluid Parity: Floating Water Vertical-Only Column + Falling Water Horizontal Fallback + 2x2 Infinite Source on level==8 + Nether Lava 4-Slope!
         {
-            // 4a. Water source at (2, 4, 2) over Air -> flows DOWN only, NEVER spreads horizontally in mid-air at y=3!
+            // 4a. Water source at (2, 4, 2) over Air, walled in on its own level (a source also runs off to the sides):
+            // the falling water below it goes DOWN only and NEVER spreads in mid-air at y=3!
             let mut fw = Circuit::new("floating_water_column");
             fw.set(Pos::new(2, 0, 2), Block::solid());
             fw.set(Pos::new(2, 4, 2), Block::Fluid { kind: FluidKind::Water, level: 0 });
+            for d in Dir::HORIZONTAL {
+                fw.set(Pos::new(2, 4, 2).offset(d), Block::solid());
+            }
             let mut fsim = Simulator::from_circuit_version(&fw, MinecraftVersion::Java1_21_4);
             fsim.step_ticks(25);
             assert!(matches!(fsim.blocks.get(&Pos::new(2, 3, 2)), Some(Block::Fluid { kind: FluidKind::Water, level: 8 })));
@@ -8804,6 +8810,146 @@ mod tests {
         assert!(far.entities.is_empty());
         let mut old = Simulator::from_circuit_version(&lawn, crate::versions::MinecraftVersion::Java1_13);
         assert!(old.spawn_wandering_trader([0.5, 1.0, 0.5]).is_err());
+    }
+
+    #[test]
+    fn test_wave25_water_runs_around_fences() {
+        use crate::world_logic::Dimension;
+        let level = |sim: &Simulator, x: i32, z: i32| match sim.blocks.get(&Pos::new(x, 1, z)) {
+            Some(Block::Fluid { kind: FluidKind::Water, level }) => Some(*level),
+            _ => None,
+        };
+        let mut c = w24_lawn(8, WorldEnvironment::default());
+        c.set(Pos::new(0, 1, 0), Block::Fluid { kind: FluidKind::Water, level: 0 });
+        c.set(Pos::new(1, 1, 0), Block::custom("oak_fence", BTreeMap::new()));
+        c.set(Pos::new(-2, 1, 0), Block::custom("oak_pressure_plate", BTreeMap::new()));
+        let mut sim = w21_open(&c);
+        sim.step_ticks(60);
+        assert!(!sim.waterlogged.contains(&Pos::new(1, 1, 0)), "flowing water does not enter a fence");
+        assert_eq!(level(&sim, 2, 0), Some(4), "it goes around it");
+        assert_eq!(level(&sim, -1, 0), Some(1));
+        assert!(level(&sim, -2, 0).is_none(), "a pressure plate holds it back");
+
+        // Lava loses two levels a block in the Overworld and one in the Nether.
+        for (dimension, want) in [(Dimension::Overworld, 2), (Dimension::Nether, 1)] {
+            let mut c = w24_lawn(4, WorldEnvironment { dimension, ..WorldEnvironment::default() });
+            c.set(Pos::new(0, 1, 0), Block::Fluid { kind: FluidKind::Lava, level: 0 });
+            let mut sim = w21_open(&c);
+            sim.step_ticks(40);
+            assert!(matches!(sim.blocks.get(&Pos::new(1, 1, 0)), Some(Block::Fluid { kind: FluidKind::Lava, level }) if *level == want));
+        }
+    }
+
+    #[test]
+    fn test_wave25_wall_posts() {
+        use crate::versions::MinecraftVersion;
+        use crate::walls::wall_shape;
+        let rules = MinecraftVersion::Java1_21_4.rules();
+        let wall = || Block::custom("cobblestone_wall", BTreeMap::new());
+        let mut blocks: BTreeMap<Pos, Block> = (-1..=1).map(|x| (Pos::new(x, 0, 0), wall())).collect();
+        let shape = |blocks: &BTreeMap<Pos, Block>, x| wall_shape(blocks, Pos::new(x, 0, 0), rules);
+        assert_eq!((shape(&blocks, 0).up, shape(&blocks, 0).sides), (false, [0, 1, 0, 1]), "no post in a straight wall");
+        assert!(shape(&blocks, 1).up, "but at its end");
+        for x in -1..=1 {
+            blocks.insert(Pos::new(x, 1, 0), Block::solid());
+        }
+        assert_eq!((shape(&blocks, 0).up, shape(&blocks, 0).sides), (false, [0, 2, 0, 2]), "full blocks above make the sides tall");
+    }
+
+    #[test]
+    fn test_wave25_crafter_looks_north_unless_told() {
+        use crate::storage::{Inventory, ItemStack};
+        let crafter = |json: &str| crate::json::block_from_json(&crate::json::Json::parse(json).unwrap()).unwrap();
+        for (block, out) in [
+            (crafter(r#"{"type":"crafter"}"#), Pos::new(1, 1, 0)),
+            (crafter(r#"{"type":"crafter","orientation":"east_up"}"#), Pos::new(2, 1, 1)),
+            (crafter(r#"{"type":"crafter","facing":"south"}"#), Pos::new(1, 1, 2)),
+        ] {
+            let mut c = w21_floor(4, 4);
+            c.set(Pos::new(0, 1, 1), Block::Lever { attached: Dir::Down, powered: false });
+            c.add_input("CRAFT", Pos::new(0, 1, 1), PortKind::Digital);
+            c.set(Pos::new(1, 1, 1), block);
+            let mut grid = Inventory::new(9);
+            (0..9).for_each(|slot| grid.set_slot(slot, Some(ItemStack::new("iron_ingot", 1))));
+            c.set_inventory(Pos::new(1, 1, 1), grid);
+            let sides = [Pos::new(1, 1, 0), Pos::new(2, 1, 1), Pos::new(1, 1, 2)];
+            for side in sides {
+                c.set(side, Block::Container { kind: ContainerKind::Barrel, signal: 0, items: 0 });
+                c.set_inventory(side, Inventory::new(27));
+            }
+            let mut sim = w21_open(&c);
+            sim.set_input("CRAFT", 1).unwrap();
+            sim.step_ticks(6);
+            let got: Vec<Pos> = sides.into_iter().filter(|p| sim.inventories[p].count_item("iron_block") == 1).collect();
+            assert_eq!(got, vec![out]);
+        }
+    }
+
+    #[test]
+    fn test_wave25_plates_look_again_every_20_ticks() {
+        let mut c = w24_lawn(4, WorldEnvironment::default());
+        let plate = Pos::new(0, 1, 0);
+        c.set(plate, Block::PressurePlate { kind: PlateKind::Stone, power: 0 });
+        let pig = w21_mob(&mut c, [0.5, 1.0, 0.5], MobKind::Pig);
+        c.entity_meta.insert(pig, EntityMeta { no_ai: true, ..EntityMeta::default() });
+        let on = |sim: &Simulator| matches!(sim.blocks[&plate], Block::PressurePlate { power, .. } if power > 0);
+        // Whenever the pig leaves within the first 20 ticks, the plate lets go at the same moment.
+        let releases: Vec<u64> = [3, 15].into_iter().map(|leaves| {
+            let mut sim = w21_open(&c);
+            sim.step_ticks(leaves);
+            assert!(on(&sim));
+            sim.entities.iter_mut().find(|e| e.id == pig).unwrap().pos = [3.5, 1.0, 3.5];
+            (leaves + 1..60).find(|_| { sim.step_ticks(1); !on(&sim) }).unwrap()
+        }).collect();
+        assert_eq!(releases[0], releases[1]);
+        assert!((20..=22).contains(&releases[0]), "{releases:?}");
+    }
+
+    #[test]
+    fn test_wave25_silent_inputs() {
+        let mut c = w24_lawn(4, WorldEnvironment::default());
+        c.set(Pos::new(0, 1, 0), Block::Lever { attached: Dir::Down, powered: false });
+        c.add_input("A", Pos::new(0, 1, 0), PortKind::Digital);
+        c.set(Pos::new(3, 1, 0), Block::SculkSensor { calibrated: false, facing: Dir::North, power: 0, frequency: 0, cooldown: 0 });
+        for silent in [false, true] {
+            let mut sim = w21_open(&c);
+            sim.silent_inputs = silent;
+            sim.step_ticks(4);
+            sim.set_input("A", 1).unwrap();
+            let heard = (0..12).any(|_| {
+                sim.step_ticks(1);
+                matches!(sim.blocks[&Pos::new(3, 1, 0)], Block::SculkSensor { power, .. } if power > 0)
+            });
+            assert_eq!(heard, !silent);
+        }
+    }
+
+    #[test]
+    fn test_wave25_parrots_follow_and_walkers_are_faster_on_26_1() {
+        use crate::versions::MinecraftVersion;
+        let env = || WorldEnvironment { player_pos: Some([0.5, 1.0, 0.5]), ..WorldEnvironment::default() };
+        let at = |sim: &Simulator, id: u32| sim.entities.iter().find(|e| e.id == id).unwrap().pos;
+        let mut c = w24_lawn(16, env());
+        let parrot = w21_mob(&mut c, [9.5, 1.0, 0.5], MobKind::Parrot);
+        let sits = w21_mob(&mut c, [0.5, 1.0, 9.5], MobKind::Parrot);
+        for (id, pet_sitting) in [(parrot, false), (sits, true)] {
+            c.entity_meta.insert(id, EntityMeta { parrot_tamed: true, pet_sitting, owner: Some("a".into()), ..EntityMeta::default() });
+        }
+        let mut sim = w21_open(&c);
+        sim.step_ticks(50);
+        let p = at(&sim, parrot);
+        assert!((4.0..7.0).contains(&p[0]) && (1.8..2.1).contains(&p[1]), "it flies a block above the ground: {p:?}");
+        assert_eq!(at(&sim, sits), [0.5, 1.0, 9.5]);
+
+        let mut c = w24_lawn(16, env());
+        let wolf = w21_mob(&mut c, [11.5, 1.0, 0.5], MobKind::Wolf);
+        c.entity_meta.insert(wolf, EntityMeta { tamed: true, owner: Some("a".into()), ..EntityMeta::default() });
+        let way = [MinecraftVersion::Java1_21_4, MinecraftVersion::Java26_1].map(|version| {
+            let mut sim = Simulator::from_circuit_version(&c, version);
+            sim.step_ticks(30);
+            11.5 - at(&sim, wolf)[0]
+        });
+        assert!((way[1] / way[0] - 1.0 / 0.98).abs() < 1e-3, "{way:?}");
     }
 
     #[test]

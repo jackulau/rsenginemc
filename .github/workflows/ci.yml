@@ -40,7 +40,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Syntax check Studio JS & run WASM + NBT suite (36 suites)
+      - name: Syntax check Studio JS & run WASM + NBT suite (37 suites)
         run: |
           node --check studio/app.js
           node --check studio/renderer3d.js

@@ -1876,6 +1876,7 @@ fn dispatch_stateless(method: &str, params: &Json) -> Result<Json, String> {
             let schedule = parse_schedule(params.get("schedule"))?;
 
             let mut sim = Simulator::from_circuit_version(&c, ver).with_events(true);
+            sim.silent_inputs = params.get("silent_inputs").and_then(Json::as_bool).unwrap_or(false);
             if let Some(bseed) = params.get("bedrock_seed").and_then(Json::as_u64) {
                 if bseed != 0 {
                     sim = sim.with_bedrock_seed(bseed);
